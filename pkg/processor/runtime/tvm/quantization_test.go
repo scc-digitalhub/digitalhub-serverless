@@ -52,6 +52,7 @@ func TestToTensorDefsMapsDtypeAndCarriesParams(t *testing.T) {
 		{Name: "images", Dtype: "int8", Shape: []int64{1, 224, 224, 3},
 			Scale: []float64{0.00392}, ZeroPoint: []int64{-128}},
 		{Name: "plain", Dtype: "float32", Shape: []int64{1, 3}},
+		{Name: "legacy", Shape: []int64{1}},
 	})
 
 	assert.Equal(t, "INT8", defs[0].DataType)
@@ -59,5 +60,6 @@ func TestToTensorDefsMapsDtypeAndCarriesParams(t *testing.T) {
 	assert.Equal(t, []int64{-128}, defs[0].ZeroPoint)
 
 	assert.Equal(t, "FP32", defs[1].DataType)
+	assert.Equal(t, "FP32", defs[2].DataType)
 	assert.Empty(t, defs[1].Scale, "un tensore float non deve acquisire parametri")
 }

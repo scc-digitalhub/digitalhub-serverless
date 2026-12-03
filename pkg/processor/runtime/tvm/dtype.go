@@ -74,6 +74,14 @@ func v2ToDLPack(datatype string) (code, bits uint8, err error) {
 	return info.code, info.bits, nil
 }
 
+// Older manifests omit dtype for FP32 tensors.
+func (s tensorSpec) v2Datatype() string {
+	if s.Dtype == "" {
+		return "FP32"
+	}
+	return tvmToV2Name[s.Dtype]
+}
+
 // supportedTvmDtype reports whether a metadata.json TVM dtype name is serveable.
 func supportedTvmDtype(dt string) bool {
 	_, ok := tvmToV2Name[dt]

@@ -123,7 +123,7 @@ type RESTInferInputTensor struct {
 
 type RESTInferOutputTensor struct {
 	Name       string         `json:"name"`
-	Shape      []int64        `json:"shape,omitempty"`
+	Shape      []int64        `json:"shape,omitzero"`
 	Datatype   string         `json:"datatype,omitempty"`
 	Parameters map[string]any `json:"parameters,omitempty"`
 	Data       any            `json:"data,omitempty"`
