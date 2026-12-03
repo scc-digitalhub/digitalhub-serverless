@@ -29,40 +29,44 @@ type modelTarget struct {
 
 var cudaArchitecture = regexp.MustCompile(`^sm_[0-9]+[a-z]?$`)
 
-func validateModelCompatibility(metadata modelMetadata, modelPath string) error {
+func validateModelCompatibility(metadata modelMetadata, modelPath string) (string, error) {
 	if runtimeTVMVersion == "" || runtimeTVMVersion == "unknown" {
-		return fmt.Errorf("serve image has no embedded TVM version")
+		return "", fmt.Errorf("serve image has no embedded TVM version")
 	}
 	if runtimeTVMGitCommit == "" || runtimeTVMGitCommit == "unknown" {
-		return fmt.Errorf("serve image has no embedded TVM source revision")
+		return "", fmt.Errorf("serve image has no embedded TVM source revision")
 	}
 	if metadata.TVMVersion == "" {
-		return fmt.Errorf("model metadata has no tvm_version")
+		return "", fmt.Errorf("model metadata has no tvm_version")
 	}
 	if metadata.TVMVersion != runtimeTVMVersion {
-		return fmt.Errorf(
+		return "", fmt.Errorf(
 			"model TVM version %q is incompatible with serve image version %q",
 			metadata.TVMVersion,
 			runtimeTVMVersion,
 		)
 	}
 	if metadata.TVMGitCommit == "" {
-		return fmt.Errorf("model metadata has no tvm_git_commit; recompile it with an attested toolkit")
+		return "", fmt.Errorf("model metadata has no tvm_git_commit; recompile it with an attested toolkit")
 	}
 	if metadata.TVMGitCommit != runtimeTVMGitCommit {
-		return fmt.Errorf(
+		return "", fmt.Errorf(
 			"model TVM revision %q is incompatible with serve image revision %q",
 			metadata.TVMGitCommit,
 			runtimeTVMGitCommit,
 		)
 	}
-	if _, err := validateModelTarget(metadata.Target, runtime.GOARCH); err != nil {
-		return err
+	backend, err := validateModelTarget(metadata.Target, runtime.GOARCH)
+	if err != nil {
+		return "", err
 	}
 	if err := validateTargetTriple(metadata.TargetTriple, runtime.GOARCH); err != nil {
-		return err
+		return "", err
 	}
-	return validateELFArchitecture(modelPath, runtime.GOARCH)
+	if err := validateELFArchitecture(modelPath, runtime.GOARCH); err != nil {
+		return "", err
+	}
+	return backend, nil
 }
 
 func validateLLVMTarget(targetText, runtimeArch string) error {

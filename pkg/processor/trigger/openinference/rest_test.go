@@ -156,6 +156,15 @@ func TestRESTJSONSerialization(t *testing.T) {
 		assert.Len(t, decoded.Data, 3)
 	})
 
+	t.Run("ScalarAndRequestedOutput", func(t *testing.T) {
+		scalar, err := json.Marshal(RESTInferOutputTensor{Name: "y", Shape: []int64{}, Datatype: "FP32", Data: []float32{1}})
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"name":"y","shape":[],"datatype":"FP32","data":[1]}`, string(scalar))
+		requested, err := json.Marshal(RESTInferOutputTensor{Name: "y"})
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"name":"y"}`, string(requested))
+	})
+
 	t.Run("InferenceOutputTensor", func(t *testing.T) {
 		tensor := RESTInferOutputTensor{
 			Name:     "output",

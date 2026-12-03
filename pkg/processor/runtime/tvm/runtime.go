@@ -94,10 +94,10 @@ func NewRuntime(parentLogger logger.Logger,
 		}
 	}
 	modelPath := filepath.Join(modelDir, "model.so")
-	if err := validateModelCompatibility(r.metadata, modelPath); err != nil {
+	r.backend, err = validateModelCompatibility(r.metadata, modelPath)
+	if err != nil {
 		return nil, errors.Wrap(err, "Incompatible TVM model")
 	}
-	r.backend, _ = validateModelTarget(r.metadata.Target, goruntime.GOARCH)
 
 	// load + run on ONE dedicated OS thread (VM/ffi handles are not thread-safe).
 	ready := make(chan error, 1)
@@ -131,7 +131,7 @@ func toTensorDefs(specs []tensorSpec) []openinference.TensorDef {
 	for _, s := range specs {
 		defs = append(defs, openinference.TensorDef{
 			Name:               s.Name,
-			DataType:           tvmToV2Name[s.Dtype],
+			DataType:           s.v2Datatype(),
 			Shape:              s.Shape,
 			Scale:              s.Scale,
 			ZeroPoint:          s.ZeroPoint,
@@ -214,12 +214,8 @@ func (r *tvmRuntime) buildInputs(in []openinference.RESTInferInputTensor) ([]tvm
 		}
 		if i < len(r.metadata.Inputs) {
 			spec := r.metadata.Inputs[i]
-			expected := spec.Dtype
-			if expected == "" {
-				expected = "float32"
-			}
-			if datatype != tvmToV2Name[expected] {
-				return nil, errors.Errorf("input %q: expected datatype %s, got %s", spec.Name, tvmToV2Name[expected], datatype)
+			if expected := spec.v2Datatype(); datatype != expected {
+				return nil, errors.Errorf("input %q: expected datatype %s, got %s", spec.Name, expected, datatype)
 			}
 			if spec.Shape != nil {
 				if len(t.Shape) != len(spec.Shape) {

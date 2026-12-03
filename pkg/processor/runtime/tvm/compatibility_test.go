@@ -98,19 +98,25 @@ func TestValidateModelCompatibilityIdentity(t *testing.T) {
 		TVMGitCommit: "c7b458e",
 		Target:       "llvm",
 	}
-	assert.NoError(t, validateModelCompatibility(metadata, executable))
+	backend, err := validateModelCompatibility(metadata, executable)
+	assert.NoError(t, err)
+	assert.Equal(t, "llvm", backend)
 	metadata.TargetTriple = "aarch64-linux-gnu"
 	if runtime.GOARCH == "arm64" {
 		metadata.TargetTriple = "x86_64-linux-gnu"
 	}
-	assert.ErrorContains(t, validateModelCompatibility(metadata, executable), "incompatible")
+	_, err = validateModelCompatibility(metadata, executable)
+	assert.ErrorContains(t, err, "incompatible")
 	metadata.TargetTriple = ""
 
 	metadata.TVMVersion = "0.25.0"
-	assert.ErrorContains(t, validateModelCompatibility(metadata, executable), "version")
+	_, err = validateModelCompatibility(metadata, executable)
+	assert.ErrorContains(t, err, "version")
 	metadata.TVMVersion = "0.26.0"
 	metadata.TVMGitCommit = "different"
-	assert.ErrorContains(t, validateModelCompatibility(metadata, executable), "revision")
+	_, err = validateModelCompatibility(metadata, executable)
+	assert.ErrorContains(t, err, "revision")
 	metadata.TVMGitCommit = ""
-	assert.ErrorContains(t, validateModelCompatibility(metadata, executable), "recompile")
+	_, err = validateModelCompatibility(metadata, executable)
+	assert.ErrorContains(t, err, "recompile")
 }
