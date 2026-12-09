@@ -33,7 +33,7 @@ dhcli download model -p my-project -n my-model-amd64 -d ./my-model   # model.so 
 docker run --rm -p 8080:8080 -p 9000:9000 \
   -v "$PWD/my-model:/shared/model" \
   -e TVM_MODEL_NAME=my-model \
-  ghcr.io/scc-digitalhub/tvm-runtime-go:0.16.1-dev.d029e960cab3-tvm0.26.0
+  ghcr.io/scc-digitalhub/tvm-runtime-go:0.16.2-tvm0.26.0
 
 curl http://localhost:8080/v2/models/my-model
 ```
@@ -200,7 +200,7 @@ validation. See the [CUDA guide](https://scc-digitalhub.github.io/docs/0.16/runt
 ## Use from DigitalHub CORE
 
 Go is CORE's default `RUNTIME_TVM_SERVE` image. To select this release, set
-`RUNTIME_TVM_SERVE=ghcr.io/scc-digitalhub/tvm-runtime-go:0.16.1-dev.d029e960cab3-tvm0.26.0` on CORE or set
+`RUNTIME_TVM_SERVE=ghcr.io/scc-digitalhub/tvm-runtime-go:0.16.2-tvm0.26.0` on CORE or set
 `image` on one serve Run. TVM-specific settings belong to the **Run**, while the
 Task supplies common Kubernetes settings.
 
@@ -213,7 +213,7 @@ kind: tvm+serve:run
 spec:
   task: tvm+serve://my-project/<task-id>
   so_model_path: store://my-project/model/tvm-so/my-model-amd64:<compiled-model-id>
-  image: ghcr.io/scc-digitalhub/tvm-runtime-go:0.16.1-dev.d029e960cab3-tvm0.26.0
+  image: ghcr.io/scc-digitalhub/tvm-runtime-go:0.16.2-tvm0.26.0
   served_name: my-model
   workers: 1
   resources: {cpu: "4", mem: 2Gi}

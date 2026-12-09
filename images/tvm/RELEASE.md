@@ -2,7 +2,7 @@
 
 ## Project releases and image tags
 
-A project Git tag such as `0.16.1` identifies this repository's source release.
+A project Git tag such as `0.16.2` identifies this repository's source release.
 It is independent of Apache TVM (`0.26.0`) and CUDA (`13.2.1`). The supported
 TVM/FFI commits and dependency versions are recorded in `images/tvm/release-images.json`.
 Changing CUDA requires updating and validating its pinned build recipes as well.
@@ -11,8 +11,8 @@ Pushing a project tag `X.Y.Z` starts `tvm-runtime-go-image.yml`. It builds CPU a
 images from the exact source tag and generates these tags automatically:
 
 ```text
-ghcr.io/scc-digitalhub/tvm-runtime-go:0.16.1-tvm0.26.0
-ghcr.io/scc-digitalhub/tvm-runtime-go-cuda:0.16.1-tvm0.26.0-cuda13.2.1
+ghcr.io/scc-digitalhub/tvm-runtime-go:0.16.2-tvm0.26.0
+ghcr.io/scc-digitalhub/tvm-runtime-go-cuda:0.16.2-tvm0.26.0-cuda13.2.1
 ```
 
 Each tag is a multi-architecture index. Individual images have `-amd64` and
