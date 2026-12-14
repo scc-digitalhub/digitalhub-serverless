@@ -76,21 +76,11 @@ func NewRuntime(parentLogger logger.Logger,
 	if r.metadata.Entry == "" {
 		r.metadata.Entry = "main"
 	}
-	// fail fast if a model declares a dtype this image can't serve (mirrors rust).
-	checkDtype := func(t tensorSpec) error {
-		if t.Dtype != "" && !supportedTvmDtype(t.Dtype) {
-			return errors.Errorf("model tensor %q declares dtype %q: not supported by this serve image (FP16/others deferred)", t.Name, t.Dtype)
-		}
-		return nil
-	}
-	for _, t := range r.metadata.Inputs {
-		if err := checkDtype(t); err != nil {
-			return nil, err
-		}
-	}
-	for _, t := range r.metadata.Outputs {
-		if err := checkDtype(t); err != nil {
-			return nil, err
+	for _, tensors := range [][]tensorSpec{r.metadata.Inputs, r.metadata.Outputs} {
+		for _, t := range tensors {
+			if t.Dtype != "" && !supportedTvmDtype(t.Dtype) {
+				return nil, errors.Errorf("model tensor %q declares dtype %q: not supported by this serve image (FP16/others deferred)", t.Name, t.Dtype)
+			}
 		}
 	}
 	modelPath := filepath.Join(modelDir, "model.so")
