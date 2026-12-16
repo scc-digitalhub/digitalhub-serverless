@@ -64,7 +64,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 COPY --from=onbuild /home/nuclio/bin/py/requirements/common.txt /requirements/nuclio.txt
 # cleanup nuclio dependencies to avoid conflicts, these will be added when needed at install time
 RUN sed -i -e '/^mock==/d' -e '/^pip==/d' -e '/^setuptools==/d' -e '/^wheel==/d' /requirements/nuclio.txt
-RUN python -m pip download --dest /whl --exists-action i --only-binary=:all: --requirement /requirements/nuclio.txt
+RUN python -m pip download --dest /whl --exists-action i --only-binary=:all: --requirement /requirements/nuclio.txt pip
 COPY pkg/processor/runtime/python/py/requirements/common.txt /requirements/common.txt
 RUN printf '%s\n' \
   "digitalhub[full]==${DH_SDK_VERSION}" \
