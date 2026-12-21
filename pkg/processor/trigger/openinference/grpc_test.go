@@ -9,6 +9,7 @@ package openinference
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"math"
 	"testing"
 
@@ -136,7 +137,8 @@ func TestConvertRESTToGRPCResponseMetadata(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			response := server.convertRESTToGRPCResponse(&test.response, "request-id")
+			response, err := server.convertRESTToGRPCResponse(&test.response, "request-id", false)
+			assert.NoError(t, err)
 			assert.Equal(t, test.modelName, response.ModelName)
 			assert.Equal(t, test.modelVersion, response.ModelVersion)
 			assert.Equal(t, test.id, response.Id)
@@ -346,11 +348,15 @@ func TestConvertTensorContentsWithRawContents(t *testing.T) {
 	})
 
 	t.Run("BYTES", func(t *testing.T) {
-		rawData := []byte("hello world")
+		// Each raw BYTES element is a 4-byte little-endian length, then the bytes.
+		rawData := binary.LittleEndian.AppendUint32(nil, 5)
+		rawData = append(rawData, "hello"...)
+		rawData = binary.LittleEndian.AppendUint32(rawData, 5)
+		rawData = append(rawData, "world"...)
 		rawInputContents := [][]byte{rawData}
-		result, err := server.convertTensorContents(nil, rawInputContents, 0, "BYTES", []int64{1, 11})
+		result, err := server.convertTensorContents(nil, rawInputContents, 0, "BYTES", []int64{1, 2})
 		assert.NoError(t, err)
-		assert.Equal(t, [][]byte{[]byte("hello world")}, result)
+		assert.Equal(t, [][]byte{[]byte("hello"), []byte("world")}, result)
 	})
 
 	t.Run("NilContents", func(t *testing.T) {
@@ -368,110 +374,51 @@ func TestConvertTensorContentsWithRawContents(t *testing.T) {
 }
 
 func TestConvertDataToTensorContents(t *testing.T) {
-	oi := createTestOpenInferenceTrigger(t)
-	server := &grpcInferenceServer{trigger: oi}
-
-	t.Run("BOOL", func(t *testing.T) {
-		data := []bool{true, false, true}
-		result := server.convertDataToTensorContents(data, "BOOL")
-		assert.Equal(t, []bool{true, false, true}, result.BoolContents)
-	})
-
-	t.Run("INT32_NativeType", func(t *testing.T) {
-		data := []int32{1, 2, 3}
-		result := server.convertDataToTensorContents(data, "INT32")
-		assert.Equal(t, []int32{1, 2, 3}, result.IntContents)
-	})
-
-	t.Run("INT32_Float64Array", func(t *testing.T) {
-		data := []float64{1.0, 2.0, 3.0}
-		result := server.convertDataToTensorContents(data, "INT32")
-		assert.Equal(t, []int32{1, 2, 3}, result.IntContents)
-	})
-
-	t.Run("INT32_AnyArray", func(t *testing.T) {
-		data := []any{float64(10), float64(20), float64(30)}
-		result := server.convertDataToTensorContents(data, "INT32")
-		assert.Equal(t, []int32{10, 20, 30}, result.IntContents)
-	})
-
-	t.Run("INT64_NativeType", func(t *testing.T) {
-		data := []int64{100, 200, 300}
-		result := server.convertDataToTensorContents(data, "INT64")
-		assert.Equal(t, []int64{100, 200, 300}, result.Int64Contents)
-	})
-
-	t.Run("INT64_Float64Array", func(t *testing.T) {
-		data := []float64{100.0, 200.0, 300.0}
-		result := server.convertDataToTensorContents(data, "INT64")
-		assert.Equal(t, []int64{100, 200, 300}, result.Int64Contents)
-	})
-
-	t.Run("INT64_AnyArray", func(t *testing.T) {
-		data := []any{float64(1000), float64(2000), float64(3000)}
-		result := server.convertDataToTensorContents(data, "INT64")
-		assert.Equal(t, []int64{1000, 2000, 3000}, result.Int64Contents)
-	})
-
-	t.Run("UINT32_NativeType", func(t *testing.T) {
-		data := []uint32{10, 20, 30}
-		result := server.convertDataToTensorContents(data, "UINT32")
-		assert.Equal(t, []uint32{10, 20, 30}, result.UintContents)
-	})
-
-	t.Run("UINT32_AnyArray", func(t *testing.T) {
-		data := []any{float64(10), float64(20), float64(30)}
-		result := server.convertDataToTensorContents(data, "UINT32")
-		assert.Equal(t, []uint32{10, 20, 30}, result.UintContents)
-	})
-
-	t.Run("UINT64_NativeType", func(t *testing.T) {
-		data := []uint64{1000, 2000, 3000}
-		result := server.convertDataToTensorContents(data, "UINT64")
-		assert.Equal(t, []uint64{1000, 2000, 3000}, result.Uint64Contents)
-	})
-
-	t.Run("UINT64_AnyArray", func(t *testing.T) {
-		data := []any{float64(1000), float64(2000), float64(3000)}
-		result := server.convertDataToTensorContents(data, "UINT64")
-		assert.Equal(t, []uint64{1000, 2000, 3000}, result.Uint64Contents)
-	})
-
-	t.Run("FP32_NativeType", func(t *testing.T) {
-		data := []float32{1.5, 2.5, 3.5}
-		result := server.convertDataToTensorContents(data, "FP32")
-		assert.Equal(t, []float32{1.5, 2.5, 3.5}, result.Fp32Contents)
-	})
-
-	t.Run("FP32_Float64Array", func(t *testing.T) {
-		data := []float64{1.5, 2.5, 3.5}
-		result := server.convertDataToTensorContents(data, "FP32")
-		assert.Equal(t, []float32{1.5, 2.5, 3.5}, result.Fp32Contents)
-	})
-
-	t.Run("FP32_AnyArray", func(t *testing.T) {
-		data := []any{float64(1.5), float64(2.5), float64(3.5)}
-		result := server.convertDataToTensorContents(data, "FP32")
-		assert.Equal(t, []float32{1.5, 2.5, 3.5}, result.Fp32Contents)
-	})
-
-	t.Run("FP64_NativeType", func(t *testing.T) {
-		data := []float64{1.123, 2.456, 3.789}
-		result := server.convertDataToTensorContents(data, "FP64")
-		assert.Equal(t, []float64{1.123, 2.456, 3.789}, result.Fp64Contents)
-	})
-
-	t.Run("FP64_AnyArray", func(t *testing.T) {
-		data := []any{float64(1.123), float64(2.456), float64(3.789)}
-		result := server.convertDataToTensorContents(data, "FP64")
-		assert.Equal(t, []float64{1.123, 2.456, 3.789}, result.Fp64Contents)
-	})
-
-	t.Run("BYTES", func(t *testing.T) {
-		data := [][]byte{[]byte("hello"), []byte("world")}
-		result := server.convertDataToTensorContents(data, "BYTES")
-		assert.Equal(t, [][]byte{[]byte("hello"), []byte("world")}, result.BytesContents)
-	})
+	// The function's response is decoded with UseNumber, so production data is
+	// []any of json.Number; native slices come from Go runtimes and tests.
+	n := func(values ...string) []any {
+		out := make([]any, len(values))
+		for i, v := range values {
+			out[i] = json.Number(v)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name     string
+		datatype string
+		data     any
+		expected *pb.InferTensorContents
+	}{
+		{"BOOL native", "BOOL", []bool{true, false, true}, &pb.InferTensorContents{BoolContents: []bool{true, false, true}}},
+		{"BOOL json", "BOOL", []any{true, false, true}, &pb.InferTensorContents{BoolContents: []bool{true, false, true}}},
+		{"INT8 json", "INT8", n("-128", "127"), &pb.InferTensorContents{IntContents: []int32{-128, 127}}},
+		{"INT16 json", "INT16", n("-32768", "32767"), &pb.InferTensorContents{IntContents: []int32{-32768, 32767}}},
+		{"INT32 native", "INT32", []int32{1, 2, 3}, &pb.InferTensorContents{IntContents: []int32{1, 2, 3}}},
+		{"INT32 float64", "INT32", []float64{1, 2, 3}, &pb.InferTensorContents{IntContents: []int32{1, 2, 3}}},
+		{"INT32 json integral float", "INT32", n("10", "2.0", "1e2"), &pb.InferTensorContents{IntContents: []int32{10, 2, 100}}},
+		{"INT64 native", "INT64", []int64{100, 200, 300}, &pb.InferTensorContents{Int64Contents: []int64{100, 200, 300}}},
+		{"INT64 json full range", "INT64", n("-9223372036854775808", "9223372036854775807"), &pb.InferTensorContents{Int64Contents: []int64{math.MinInt64, math.MaxInt64}}},
+		{"UINT8 json", "UINT8", n("0", "255"), &pb.InferTensorContents{UintContents: []uint32{0, 255}}},
+		{"UINT16 json", "UINT16", n("65535"), &pb.InferTensorContents{UintContents: []uint32{65535}}},
+		{"UINT32 native", "UINT32", []uint32{10, 20, 30}, &pb.InferTensorContents{UintContents: []uint32{10, 20, 30}}},
+		{"UINT32 json", "UINT32", n("4294967295"), &pb.InferTensorContents{UintContents: []uint32{math.MaxUint32}}},
+		{"UINT64 native", "UINT64", []uint64{1000, 2000}, &pb.InferTensorContents{Uint64Contents: []uint64{1000, 2000}}},
+		{"UINT64 json full range", "UINT64", n("18446744073709551615"), &pb.InferTensorContents{Uint64Contents: []uint64{math.MaxUint64}}},
+		{"FP32 native", "FP32", []float32{1.5, 2.5}, &pb.InferTensorContents{Fp32Contents: []float32{1.5, 2.5}}},
+		{"FP32 float64", "FP32", []float64{1.5, 2.5}, &pb.InferTensorContents{Fp32Contents: []float32{1.5, 2.5}}},
+		{"FP32 json", "FP32", n("1.5", "2", "-0.25"), &pb.InferTensorContents{Fp32Contents: []float32{1.5, 2, -0.25}}},
+		{"FP64 native", "FP64", []float64{1.123, 2.456}, &pb.InferTensorContents{Fp64Contents: []float64{1.123, 2.456}}},
+		{"FP64 json", "FP64", n("1.123", "1e-300"), &pb.InferTensorContents{Fp64Contents: []float64{1.123, 1e-300}}},
+		{"BYTES native", "BYTES", [][]byte{[]byte("hello"), []byte("world")}, &pb.InferTensorContents{BytesContents: [][]byte{[]byte("hello"), []byte("world")}}},
+		{"BYTES json", "BYTES", []any{"hello", "wörld"}, &pb.InferTensorContents{BytesContents: [][]byte{[]byte("hello"), []byte("wörld")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := RESTInferOutputTensor{Name: "y", Datatype: tc.datatype, Data: tc.data}
+			values, err := checkOutputTensor(&output, true)
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expected, values.contents())
+		})
+	}
 }
 
 func TestBytesToTensor(t *testing.T) {
@@ -618,10 +565,28 @@ func TestBytesToTensor(t *testing.T) {
 	})
 
 	t.Run("BYTES", func(t *testing.T) {
-		data := []byte("hello world")
-		result, err := BytesToTensor("BYTES", data, []int64{1, 11})
+		data := binary.LittleEndian.AppendUint32(nil, 11)
+		data = append(data, "hello world"...)
+		data = binary.LittleEndian.AppendUint32(data, 0)
+		result, err := BytesToTensor("BYTES", data, []int64{2})
 		assert.NoError(t, err)
-		assert.Equal(t, [][]byte{[]byte("hello world")}, result)
+		assert.Equal(t, [][]byte{[]byte("hello world"), {}}, result)
+	})
+
+	t.Run("BYTES_Truncated", func(t *testing.T) {
+		for _, data := range [][]byte{{1, 0}, {5, 0, 0, 0, 'a'}} {
+			_, err := BytesToTensor("BYTES", data, []int64{1})
+			assert.Error(t, err)
+		}
+	})
+
+	t.Run("BF16", func(t *testing.T) {
+		// 0x3F80 = 1.0, 0xC040 = -3.0 in BF16
+		data := binary.LittleEndian.AppendUint16(nil, 0x3F80)
+		data = binary.LittleEndian.AppendUint16(data, 0xC040)
+		result, err := BytesToTensor("BF16", data, []int64{2})
+		assert.NoError(t, err)
+		assert.Equal(t, []float32{1, -3}, result)
 	})
 
 	t.Run("FP16", func(t *testing.T) {

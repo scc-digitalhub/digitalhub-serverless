@@ -256,7 +256,33 @@ A TVM scalar response includes an empty shape array (`"shape":[]`). For CPU and 
 
 **Supported Data Types:**
 
-`BOOL`, `UINT8`, `UINT16`, `UINT32`, `UINT64`, `INT8`, `INT16`, `INT32`, `INT64`, `FP16`, `FP32`, `FP64`, `BYTES`
+`BOOL`, `UINT8`, `UINT16`, `UINT32`, `UINT64`, `INT8`, `INT16`, `INT32`, `INT64`, `FP16`, `BF16`, `FP32`, `FP64`, `BYTES`
+
+Datatype names are upper-case. `FP16` and `BF16` have no typed field in the gRPC
+`InferTensorContents`, so gRPC clients send them in `raw_input_contents` and receive them in
+`raw_output_contents`.
+
+**Tensor data in the handler:**
+
+The handler always sees tensors in the REST (JSON) form, whichever protocol the client used:
+
+- Requests are validated before the handler runs: the datatype must be supported, every element
+  must fit it (e.g. `INT8` in -128..127), and the element count must match the shape.
+- `data` from gRPC clients is a flat, row-major array. From REST clients it is passed as sent,
+  flat or nested.
+- Output `data` may be flat or nested (e.g. `ndarray.tolist()`), or a single value for a scalar.
+  Each output needs a `datatype`. The `shape`, when given, must match the element count;
+  when omitted, it is inferred. Outputs that do not fit their datatype or shape fail the request
+  instead of reaching the client.
+- Non-finite floats may be written as `"NaN"`, `"Infinity"` and `"-Infinity"`, as nuclio's
+  JSON encoder does.
+- `BYTES` elements are strings: plain text when the bytes are valid UTF-8, otherwise base64,
+  marked by the tensor parameter `"content_type": "base64"`. To return binary `BYTES`,
+  base64 them and set that parameter on the output tensor. gRPC clients receive the decoded
+  bytes; REST clients receive the strings and parameter as returned.
+- A response with an error status (400 or above) is relayed as an error: over REST with the
+  same status and the body `{"error": "<message>"}`; over gRPC with the matching status code.
+  The message is the `error` field of a JSON body, or the body text.
 
 **Handler Function:**
 

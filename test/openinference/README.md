@@ -1,6 +1,61 @@
 # OpenInference Trigger Test
 
-This directory contains integration tests for the OpenInference trigger.
+This directory contains example services and integration tests for the OpenInference trigger.
+
+## Example Services
+
+Three Python services in [examples/](examples/), each with its handler and `processor.yaml`:
+
+| Service | Model | REST | gRPC | Shows |
+|---|---|---|---|---|
+| [tensor_echo](examples/tensor_echo/echo.py) | `echo` | 18080 | 19080 | Every datatype round trip; error and non-finite paths, selected by the `op` parameter |
+| [linear_classifier](examples/linear_classifier/classifier.py) | `classifier` | 18081 | 19081 | A numpy model: nested `tolist()` outputs, FP16 (raw over gRPC), INT64, BYTES, requested outputs, a `temperature` parameter |
+| [text_service](examples/text_service/text.py) | `text` | 18082 | 19082 | BYTES: UTF-8 text as strings, binary data as base64 with `"content_type": "base64"` |
+
+[examples/platform.yaml](examples/platform.yaml) disables the web admin (:8081) and health check
+(:8082) servers each processor starts by default, so the services can run side by side.
+
+Run one in the foreground (the processor is built without cgo, which leaves out the TVM runtime):
+
+```bash
+PYTHON=/path/to/venv/bin/python test/openinference/examples/run.sh linear_classifier
+
+curl -s localhost:18081/v2/models/classifier/infer -d '{"inputs":[{"name":"features",
+  "datatype":"FP32","shape":[1,4],"data":[5.1,3.5,1.4,0.2]}]}'
+```
+
+`PYTHON` runs the handler; it needs `nuclio-sdk`, `msgpack` and `numpy`.
+
+## Integration Tests
+
+[integration/](integration/) is a pytest suite that builds the processor, starts the three example
+services and tests them over REST, over gRPC (typed and raw contents) and with Triton's clients
+(`tritonclient` HTTP and gRPC):
+
+```bash
+python -m venv .venv-oi && .venv-oi/bin/pip install -r test/openinference/integration/requirements.txt
+.venv-oi/bin/python -m pytest test/openinference/integration
+```
+
+| File | Covers |
+|---|---|
+| `test_protocol.py` | Health, server and model metadata, model readiness, routing, request validation on both protocols |
+| `test_echo.py` | Exact round trip of every datatype (boundary values) over REST, gRPC contents and gRPC raw; scalar, empty and high-rank shapes; binary BYTES; parameters; NaN/Infinity; function errors and exceptions; 4.9MB tensors; concurrent requests |
+| `test_classifier.py` | Model outputs against the model's own `predict`; FP16 raw replies; requested outputs; `tritonclient` interoperability |
+| `test_text.py` | BYTES text, binary and mixed, through every path, `tritonclient` included |
+
+Environment variables:
+
+- `OI_PROCESSOR_BIN` - use this processor binary instead of building one
+- `OI_PYTHON` - interpreter running the handlers (default: the one running pytest)
+- `OI_EXTERNAL=1` - test services that are already running (e.g. via `examples/run.sh`)
+
+The services' logs are attached to failing tests. The `tritonclient.grpc` checks run in a
+subprocess ([integration/triton_grpc_client.py](integration/triton_grpc_client.py)): its protobuf
+modules and this directory's `grpc_service_pb2` both define `grpc_service.proto`, which protobuf
+allows only once per process.
+
+The rest of this document describes the earlier manual test scripts.
 
 ## Test Structure
 
@@ -151,28 +206,30 @@ triggers:
   openinference:
     kind: openinference
     attributes:
-      modelName: "test-model"
-      modelVersion: "1.0"
-      enableREST: true
-      enableGRPC: true
-      restPort: 8080
-      grpcPort: 9000
-      inputTensors:
+      model_name: "test-model"
+      model_version: "1.0"
+      enable_rest: true
+      enable_grpc: true
+      rest_port: 8080
+      grpc_port: 9000
+      input_tensors:
         - name: "input"
-          dataType: "FP32"
+          datatype: "FP32"
           shape: [1, 224, 224, 3]
         - name: "text_input"
-          dataType: "BYTES"
+          datatype: "BYTES"
           shape: [1]
-      outputTensors:
+      output_tensors:
         - name: "output_input"
-          dataType: "FP32"
+          datatype: "FP32"
           shape: [1, 224, 224, 3]
         - name: "output_text_input"
-          dataType: "BYTES"
+          datatype: "BYTES"
           shape: [1]
-    maxWorkers: 4
 ```
+
+Attribute keys are snake_case (`model_name`, `input_tensors`, `datatype`); keys spelled
+differently are ignored without an error.
 
 ## Troubleshooting
 

@@ -24,4 +24,4 @@ echo "  - Health: curl http://localhost:8080/v2/health/live"
 echo "  - Metadata: curl http://localhost:8080/v2/models/test-model"
 echo ""
 
-go run ./cmd/processor --config=${CURRENT_DIR}/test/openinference/openinference-processor.yaml
+CGO_ENABLED=0 go run ./cmd/processor --config=${CURRENT_DIR}/test/openinference/openinference-processor.yaml

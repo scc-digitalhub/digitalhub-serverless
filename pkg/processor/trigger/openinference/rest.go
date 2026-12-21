@@ -11,7 +11,6 @@ package openinference
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -31,20 +30,36 @@ type RESTInferenceRequest struct {
 	Outputs    []RESTInferOutputTensor `json:"outputs,omitempty"`
 }
 
+// Serialize renders a request as the function's JSON event body. BYTES data given
+// as []byte (a scalar) or [][]byte becomes JSON strings: plain text when valid
+// UTF-8, otherwise base64 with the "content_type": "base64" tensor parameter.
 func Serialize(r *RESTInferenceRequest) ([]byte, error) {
-	// iterate over inputs and convert any []byte data to base64 string for JSON compatibility
-	for i, input := range r.Inputs {
-		if input.Datatype == "BYTES" {
-			// expect data to be [][]byte or []byte
-			if dataBytes, ok := input.Data.([]byte); ok {
-				r.Inputs[i].Data = base64.StdEncoding.EncodeToString(dataBytes)
-			} else if dataBytesArray, ok := input.Data.([][]byte); ok {
-				strArray := make([]string, len(dataBytesArray))
-				for j, b := range dataBytesArray {
-					strArray[j] = base64.StdEncoding.EncodeToString(b)
-				}
-				r.Inputs[i].Data = strArray
+	for i := range r.Inputs {
+		input := &r.Inputs[i]
+		if input.Datatype != "BYTES" {
+			continue
+		}
+		var elements [][]byte
+		scalar := false
+		switch data := input.Data.(type) {
+		case []byte:
+			elements, scalar = [][]byte{data}, true
+		case [][]byte:
+			elements = data
+		default:
+			continue
+		}
+		strs, encoded := bytesToJSONStrings(elements)
+		if scalar {
+			input.Data = strs[0]
+		} else {
+			input.Data = strs
+		}
+		if encoded {
+			if input.Parameters == nil {
+				input.Parameters = map[string]any{}
 			}
+			input.Parameters[ContentTypeParameter] = ContentTypeBase64
 		}
 	}
 	return json.Marshal(r)
@@ -74,43 +89,20 @@ func decodeJSON(data []byte, value any) error {
 	return nil
 }
 
+// Deserialize parses the function's JSON response. Numbers stay json.Number so
+// 64-bit integers keep their precision; BYTES elements stay strings, and are
+// decoded only when converted for gRPC (see checkOutputTensor).
 func Deserialize(data []byte) (*RESTInferenceResponse, error) {
-	// expect data to be JSON with base64-encoded strings for BYTES datatype, need to decode them back to []byte
-	var temp RESTInferenceResponse
-	if err := decodeJSON(data, &temp); err != nil {
+	var response RESTInferenceResponse
+	if err := decodeJSON(data, &response); err != nil {
 		return nil, err
 	}
+	return &response, nil
+}
 
-	// iterate over outputs and decode any base64 strings back to []byte for BYTES datatype
-	for i, output := range temp.Outputs {
-		if output.Datatype == "BYTES" {
-			// expect data to be string or []string
-			if dataStr, ok := output.Data.(string); ok {
-				decodedData, err := base64.StdEncoding.DecodeString(dataStr)
-				if err != nil {
-					return nil, err
-				}
-				temp.Outputs[i].Data = decodedData
-			} else if dataAnyArray, ok := output.Data.([]any); ok {
-				// JSON decoding always yields []any (never []string): decode each
-				// base64 element so gRPC clients get real bytes, not base64 text.
-				byteArray := make([][]byte, len(dataAnyArray))
-				for j, e := range dataAnyArray {
-					s, isStr := e.(string)
-					if !isStr {
-						return nil, fmt.Errorf("BYTES output %q element %d is not a string", output.Name, j)
-					}
-					decodedData, err := base64.StdEncoding.DecodeString(s)
-					if err != nil {
-						return nil, err
-					}
-					byteArray[j] = decodedData
-				}
-				temp.Outputs[i].Data = byteArray
-			}
-		}
-	}
-	return &temp, nil
+// ErrorResponse is the protocol's REST error body.
+type ErrorResponse struct {
+	Error string `json:"error"`
 }
 
 type RESTInferInputTensor struct {
@@ -199,7 +191,7 @@ func (oi *openInference) handleModelEndpoints(w http.ResponseWriter, r *http.Req
 	// segment like gRPC ModelReady does, instead of accepting any name.
 	if strings.HasSuffix(path, "/ready") || strings.HasSuffix(path, "/infer") {
 		if name := modelNameFromPath(path); name != oi.configuration.ModelName {
-			http.Error(w, "Model not found", http.StatusNotFound)
+			oi.writeError(w, http.StatusNotFound, "Model not found")
 			return
 		}
 	}
@@ -210,7 +202,7 @@ func (oi *openInference) handleModelEndpoints(w http.ResponseWriter, r *http.Req
 	} else if strings.HasSuffix(path, "/models/"+oi.configuration.ModelName) || strings.HasSuffix(path, "/models/"+oi.configuration.ModelName+"/versions/"+oi.configuration.ModelVersion) {
 		oi.handleModelMetadata(w, r)
 	} else {
-		http.Error(w, "Not found", http.StatusNotFound)
+		oi.writeError(w, http.StatusNotFound, "Not found")
 	}
 }
 
@@ -229,7 +221,7 @@ func modelNameFromPath(path string) string {
 
 func (oi *openInference) handleServerMetadata(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/v2" {
-		http.Error(w, "Not found", http.StatusNotFound)
+		oi.writeError(w, http.StatusNotFound, "Not found")
 		return
 	}
 
@@ -300,7 +292,14 @@ func (oi *openInference) handleModelReady(w http.ResponseWriter, _ *http.Request
 
 func (oi *openInference) handleModelInfer(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		oi.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+
+	// The binary data extension appends raw tensors after the JSON header, whose
+	// length this header carries (Triton's HTTP client does so by default).
+	if r.Header.Get("Inference-Header-Content-Length") != "" {
+		oi.writeError(w, http.StatusBadRequest, "the binary data extension is not supported: send tensor data as JSON")
 		return
 	}
 
@@ -310,11 +309,11 @@ func (oi *openInference) handleModelInfer(w http.ResponseWriter, r *http.Request
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		if _, tooLarge := err.(*http.MaxBytesError); tooLarge {
-			http.Error(w, "Request body too large (max 512MB)", http.StatusRequestEntityTooLarge)
+			oi.writeError(w, http.StatusRequestEntityTooLarge, "Request body too large (max 512MB)")
 			return
 		}
 		oi.Logger.WarnWith("Failed to read request body", "error", err)
-		http.Error(w, "Failed to read request", http.StatusBadRequest)
+		oi.writeError(w, http.StatusBadRequest, "Failed to read request")
 		return
 	}
 	defer r.Body.Close()
@@ -323,15 +322,24 @@ func (oi *openInference) handleModelInfer(w http.ResponseWriter, r *http.Request
 	var inferRequest RESTInferenceRequest
 	if err := decodeJSON(body, &inferRequest); err != nil {
 		oi.Logger.WarnWith("Failed to parse inference request", "error", err)
-		http.Error(w, "Invalid request format", http.StatusBadRequest)
+		oi.writeError(w, http.StatusBadRequest, "Invalid request format")
 		return
 	}
 
-	// extra conversion, serialize the request again to ensure any []byte data is properly base64-encoded for JSON compatibility when passing through nuclio event
+	// Reject malformed tensors here, as the gRPC path does, rather than leaving
+	// each runtime to fail on them.
+	for i := range inferRequest.Inputs {
+		input := &inferRequest.Inputs[i]
+		if err := checkInputTensor(input); err != nil {
+			oi.writeError(w, http.StatusBadRequest, fmt.Sprintf("input[%d] %q: %v", i, input.Name, err))
+			return
+		}
+	}
+
 	body, err = Serialize(&inferRequest)
 	if err != nil {
 		oi.Logger.WarnWith("Failed to serialize inference request", "error", err)
-		http.Error(w, "Failed to process request", http.StatusInternalServerError)
+		oi.writeError(w, http.StatusInternalServerError, "Failed to process request")
 		return
 	}
 
@@ -339,11 +347,11 @@ func (oi *openInference) handleModelInfer(w http.ResponseWriter, r *http.Request
 	inferRequest.Inputs = nil
 	event := &Event{
 		body: body,
-		headers: map[string]any{
+		headers: withTraceHeaders(map[string]any{
 			"X-Model-Name":    oi.configuration.ModelName,
 			"X-Model-Version": oi.configuration.ModelVersion,
 			"X-Request-ID":    inferRequest.ID,
-		},
+		}, httpTraceHeaders(r)),
 		timestamp:    time.Now(),
 		modelName:    oi.configuration.ModelName,
 		modelVersion: oi.configuration.ModelVersion,
@@ -363,27 +371,42 @@ func (oi *openInference) handleModelInfer(w http.ResponseWriter, r *http.Request
 	if submitError != nil {
 		oi.Logger.WarnWith("Failed to submit event", "error", submitError)
 		code, message := inferenceHTTPError(submitError)
-		http.Error(w, message, code)
+		oi.writeError(w, code, message)
 		return
 	}
 
 	if processError != nil {
 		oi.Logger.WarnWith("Failed to process event", "error", processError)
 		code, message := inferenceHTTPError(processError)
-		http.Error(w, message, code)
+		oi.writeError(w, code, message)
 		return
 	}
 
 	// Handle response
 	switch typedResponse := response.(type) {
 	case nuclio.Response:
-		// Parse the response body as inference response
-		var inferResponse *RESTInferenceResponse
-		var err error
-		if inferResponse, err = Deserialize(typedResponse.Body); err != nil {
-			oi.Logger.WarnWith("Failed to parse function response", "error", err)
-			http.Error(w, "Invalid function response", http.StatusInternalServerError)
+		// An error status keeps the function's own message instead of reshaping
+		// its body into an (empty) inference response.
+		if code, message, failed := functionError(typedResponse); failed {
+			oi.writeError(w, code, message)
 			return
+		}
+
+		inferResponse, err := Deserialize(typedResponse.Body)
+		if err != nil {
+			oi.Logger.WarnWith("Failed to parse function response", "error", err)
+			oi.writeError(w, http.StatusInternalServerError, "Invalid function response: "+err.Error())
+			return
+		}
+		// Same checks as the gRPC conversion, so both protocols accept the same
+		// responses. The data itself is written back as the function returned it.
+		for i := range inferResponse.Outputs {
+			output := &inferResponse.Outputs[i]
+			if _, err := checkOutputTensor(output, false); err != nil {
+				oi.Logger.WarnWith("Invalid function response", "output", output.Name, "error", err)
+				oi.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Invalid function response: output %q: %v", output.Name, err))
+				return
+			}
 		}
 
 		// Set model name and version if not present
@@ -397,12 +420,21 @@ func (oi *openInference) handleModelInfer(w http.ResponseWriter, r *http.Request
 			inferResponse.ID = inferRequest.ID
 		}
 
-		oi.writeJSONResponse(w, typedResponse.StatusCode, inferResponse)
+		statusCode := typedResponse.StatusCode
+		if statusCode == 0 {
+			statusCode = http.StatusOK
+		}
+		oi.writeJSONResponse(w, statusCode, inferResponse)
 
 	default:
 		// If response is not a nuclio.Response, convert it to JSON
 		oi.writeJSONResponse(w, http.StatusOK, response)
 	}
+}
+
+// writeError writes the protocol's JSON error body.
+func (oi *openInference) writeError(w http.ResponseWriter, statusCode int, message string) {
+	oi.writeJSONResponse(w, statusCode, ErrorResponse{Error: message})
 }
 
 func (oi *openInference) writeJSONResponse(w http.ResponseWriter, statusCode int, data any) {

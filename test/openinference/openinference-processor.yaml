@@ -18,16 +18,16 @@ spec:
         grpc_port: 9000
         input_tensors:
           - name: "input"
-            data_type: "FP32"
+            datatype: "FP32"
             shape: [1, 224, 224, 3]
           - name: "text_input"
-            data_type: "BYTES"
+            datatype: "BYTES"
             shape: [1]
         output_tensors:
           - name: "output_input"
-            data_type: "FP32"
+            datatype: "FP32"
             shape: [1, 224, 224, 3]
           - name: "output_text_input"
-            data_type: "BYTES"
+            datatype: "BYTES"
             shape: [1]
       max_workers: 4

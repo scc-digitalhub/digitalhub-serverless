@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -133,22 +134,22 @@ func (s *grpcInferenceServer) ModelInfer(ctx context.Context, req *pb.ModelInfer
 	body, err := Serialize(restRequest)
 	if err != nil {
 		s.trigger.Logger.WarnWith("Failed to marshal request", "error", err)
-		return nil, status.Error(codes.InvalidArgument, "invalid tensor values")
+		return nil, status.Errorf(codes.InvalidArgument, "invalid tensor values: %v", err)
 	}
 
 	// Create nuclio event
 	event := &Event{
 		body: body,
-		headers: map[string]any{
+		headers: withTraceHeaders(map[string]any{
 			"X-Model-Name":    s.trigger.configuration.ModelName,
 			"X-Model-Version": s.trigger.configuration.ModelVersion,
 			"X-Request-ID":    req.Id,
 			"X-Protocol":      "grpc",
-		},
+		}, grpcTraceHeaders(ctx)),
 		timestamp:    time.Now(),
 		modelName:    req.ModelName,
 		modelVersion: s.trigger.configuration.ModelVersion,
-		parameters:   convertParametersToMap(req.Parameters),
+		parameters:   grpcParametersToMap(req.Parameters),
 	}
 
 	// Submit to worker
@@ -172,34 +173,115 @@ func (s *grpcInferenceServer) ModelInfer(ctx context.Context, req *pb.ModelInfer
 	// Convert response to gRPC format
 	switch typedResponse := response.(type) {
 	case nuclio.Response:
-		// Parse the response body
+		// An error status is the function's error, not an inference response.
+		if code, message, failed := functionError(typedResponse); failed {
+			return nil, status.Error(grpcCodeFromHTTP(code), message)
+		}
+
 		restResponse, err := Deserialize(typedResponse.Body)
 		if err != nil {
 			s.trigger.Logger.WarnWith("Failed to parse function response", "error", err)
-			return nil, err
+			return nil, status.Errorf(codes.Internal, "invalid function response: %v", err)
 		}
 
-		return s.convertRESTToGRPCResponse(restResponse, req.Id), nil
+		// Answer raw when the client sent raw, as Triton and KServe do: clients
+		// such as tritonclient read outputs from raw_output_contents.
+		grpcResponse, err := s.convertRESTToGRPCResponse(restResponse, req.Id, len(req.RawInputContents) > 0)
+		if err != nil {
+			s.trigger.Logger.WarnWith("Invalid function response", "error", err)
+			return nil, status.Errorf(codes.Internal, "invalid function response: %v", err)
+		}
+		return grpcResponse, nil
 
 	default:
-		s.trigger.Logger.WarnWith("Unexpected response type", "type", typedResponse)
-		return nil, nil
+		s.trigger.Logger.WarnWith("Unexpected response type", "type", fmt.Sprintf("%T", response))
+		return nil, status.Errorf(codes.Internal, "unexpected function response type %T", response)
 	}
 }
 
-func convertParametersToMap(params map[string]*pb.InferParameter) map[string]any {
-	result := make(map[string]any)
+// grpcParametersToMap converts protocol parameters to their JSON values.
+func grpcParametersToMap(params map[string]*pb.InferParameter) map[string]any {
+	result := make(map[string]any, len(params))
 	for key, param := range params {
-		switch p := param.ParameterChoice.(type) {
+		switch p := param.GetParameterChoice().(type) {
 		case *pb.InferParameter_BoolParam:
 			result[key] = p.BoolParam
 		case *pb.InferParameter_Int64Param:
 			result[key] = p.Int64Param
 		case *pb.InferParameter_StringParam:
 			result[key] = p.StringParam
+		case *pb.InferParameter_DoubleParam:
+			result[key] = p.DoubleParam
+		case *pb.InferParameter_Uint64Param:
+			result[key] = p.Uint64Param
 		}
 	}
 	return result
+}
+
+// mapToGRPCParameters converts the function's JSON parameters to protocol ones:
+// integers to int64 (uint64 beyond its range), other numbers to double. Values the
+// protocol cannot type (arrays, objects) are passed as their JSON text; nulls are
+// dropped.
+func mapToGRPCParameters(params map[string]any) map[string]*pb.InferParameter {
+	result := make(map[string]*pb.InferParameter, len(params))
+	for key, value := range params {
+		if param := toGRPCParameter(value); param != nil {
+			result[key] = param
+		}
+	}
+	return result
+}
+
+func toGRPCParameter(value any) *pb.InferParameter {
+	int64Param := func(n int64) *pb.InferParameter {
+		return &pb.InferParameter{ParameterChoice: &pb.InferParameter_Int64Param{Int64Param: n}}
+	}
+	uint64Param := func(n uint64) *pb.InferParameter {
+		if n <= math.MaxInt64 {
+			return int64Param(int64(n))
+		}
+		return &pb.InferParameter{ParameterChoice: &pb.InferParameter_Uint64Param{Uint64Param: n}}
+	}
+	doubleParam := func(f float64) *pb.InferParameter {
+		return &pb.InferParameter{ParameterChoice: &pb.InferParameter_DoubleParam{DoubleParam: f}}
+	}
+	stringParam := func(s string) *pb.InferParameter {
+		return &pb.InferParameter{ParameterChoice: &pb.InferParameter_StringParam{StringParam: s}}
+	}
+
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case bool:
+		return &pb.InferParameter{ParameterChoice: &pb.InferParameter_BoolParam{BoolParam: v}}
+	case string:
+		return stringParam(v)
+	case json.Number:
+		if n, err := strconv.ParseInt(string(v), 10, 64); err == nil {
+			return int64Param(n)
+		}
+		if n, err := strconv.ParseUint(string(v), 10, 64); err == nil {
+			return uint64Param(n)
+		}
+		if f, err := v.Float64(); err == nil {
+			return doubleParam(f)
+		}
+		return stringParam(string(v))
+	}
+	reflected := reflect.ValueOf(value)
+	switch reflected.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return int64Param(reflected.Int())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return uint64Param(reflected.Uint())
+	case reflect.Float32, reflect.Float64:
+		return doubleParam(reflected.Float())
+	}
+	if encoded, err := json.Marshal(value); err == nil {
+		return stringParam(string(encoded))
+	}
+	return stringParam(fmt.Sprint(value))
 }
 
 // Helper to convert gRPC request to REST request
@@ -209,46 +291,29 @@ func (s *grpcInferenceServer) convertGRPCToRESTRequest(req *pb.ModelInferRequest
 	}
 	restReq := &RESTInferenceRequest{
 		ID:         req.Id,
-		Parameters: make(map[string]any),
+		Parameters: grpcParametersToMap(req.Parameters),
 		Inputs:     make([]RESTInferInputTensor, len(req.Inputs)),
 		Outputs:    make([]RESTInferOutputTensor, len(req.Outputs)),
 	}
 
-	// Convert parameters
-	for key, param := range req.Parameters {
-		switch p := param.ParameterChoice.(type) {
-		case *pb.InferParameter_BoolParam:
-			restReq.Parameters[key] = p.BoolParam
-		case *pb.InferParameter_Int64Param:
-			restReq.Parameters[key] = p.Int64Param
-		case *pb.InferParameter_StringParam:
-			restReq.Parameters[key] = p.StringParam
-		}
-	}
-
-	// Convert input tensors
+	// Convert input tensors. BYTES data stays [][]byte here: Serialize renders it
+	// as strings for the function.
 	for i, input := range req.Inputs {
 		data, err := s.convertTensorContents(input.Contents, req.RawInputContents, i, input.Datatype, input.Shape)
 		if err != nil {
 			return nil, fmt.Errorf("input[%d]: %w", i, err)
 		}
+		shape := input.Shape
+		if shape == nil {
+			// An empty repeated field decodes as nil: keep a scalar's shape [] rather than null.
+			shape = []int64{}
+		}
 		restReq.Inputs[i] = RESTInferInputTensor{
 			Name:       input.Name,
-			Shape:      input.Shape,
+			Shape:      shape,
 			Datatype:   input.Datatype,
-			Parameters: make(map[string]any),
+			Parameters: grpcParametersToMap(input.Parameters),
 			Data:       data,
-		}
-
-		for key, param := range input.Parameters {
-			switch p := param.ParameterChoice.(type) {
-			case *pb.InferParameter_BoolParam:
-				restReq.Inputs[i].Parameters[key] = p.BoolParam
-			case *pb.InferParameter_Int64Param:
-				restReq.Inputs[i].Parameters[key] = p.Int64Param
-			case *pb.InferParameter_StringParam:
-				restReq.Inputs[i].Parameters[key] = p.StringParam
-			}
 		}
 	}
 
@@ -256,31 +321,24 @@ func (s *grpcInferenceServer) convertGRPCToRESTRequest(req *pb.ModelInferRequest
 	for i, output := range req.Outputs {
 		restReq.Outputs[i] = RESTInferOutputTensor{
 			Name:       output.Name,
-			Parameters: make(map[string]any),
-		}
-
-		for key, param := range output.Parameters {
-			switch p := param.ParameterChoice.(type) {
-			case *pb.InferParameter_BoolParam:
-				restReq.Outputs[i].Parameters[key] = p.BoolParam
-			case *pb.InferParameter_Int64Param:
-				restReq.Outputs[i].Parameters[key] = p.Int64Param
-			case *pb.InferParameter_StringParam:
-				restReq.Outputs[i].Parameters[key] = p.StringParam
-			}
+			Parameters: grpcParametersToMap(output.Parameters),
 		}
 	}
 
 	return restReq, nil
 }
 
-// Helper to convert REST response to gRPC response
-func (s *grpcInferenceServer) convertRESTToGRPCResponse(resp *RESTInferenceResponse, requestID string) *pb.ModelInferResponse {
+// convertRESTToGRPCResponse converts the function's response. Every output is
+// validated against its datatype and shape first, so a malformed response fails
+// instead of reaching the client as wrong values. Outputs go in
+// raw_output_contents when raw is set or when a datatype has no typed contents
+// field (FP16, BF16); the protocol then requires raw for every output.
+func (s *grpcInferenceServer) convertRESTToGRPCResponse(resp *RESTInferenceResponse, requestID string, raw bool) (*pb.ModelInferResponse, error) {
 	grpcResp := &pb.ModelInferResponse{
 		ModelName:    resp.ModelName,
 		ModelVersion: resp.ModelVersion,
 		Id:           resp.ID,
-		Parameters:   make(map[string]*pb.InferParameter),
+		Parameters:   mapToGRPCParameters(resp.Parameters),
 		Outputs:      make([]*pb.ModelInferResponse_InferOutputTensor, len(resp.Outputs)),
 	}
 
@@ -294,63 +352,37 @@ func (s *grpcInferenceServer) convertRESTToGRPCResponse(resp *RESTInferenceRespo
 		grpcResp.Id = requestID
 	}
 
-	// Convert parameters
-	for key, value := range resp.Parameters {
-		switch v := value.(type) {
-		case bool:
-			grpcResp.Parameters[key] = &pb.InferParameter{
-				ParameterChoice: &pb.InferParameter_BoolParam{BoolParam: v},
-			}
-		case int64:
-			grpcResp.Parameters[key] = &pb.InferParameter{
-				ParameterChoice: &pb.InferParameter_Int64Param{Int64Param: v},
-			}
-		case float64, json.Number:
-			grpcResp.Parameters[key] = &pb.InferParameter{
-				ParameterChoice: &pb.InferParameter_Int64Param{Int64Param: numberInt64(v)},
-			}
-		case string:
-			grpcResp.Parameters[key] = &pb.InferParameter{
-				ParameterChoice: &pb.InferParameter_StringParam{StringParam: v},
-			}
+	values := make([]*tensorValues, len(resp.Outputs))
+	for i := range resp.Outputs {
+		output := &resp.Outputs[i]
+		parsed, err := checkOutputTensor(output, true)
+		if err != nil {
+			return nil, fmt.Errorf("output %q: %w", output.Name, err)
 		}
+		values[i] = parsed
+		raw = raw || parsed.datatype.needsRaw()
 	}
 
-	// Convert output tensors
 	for i, output := range resp.Outputs {
 		tensor := &pb.ModelInferResponse_InferOutputTensor{
 			Name:       output.Name,
 			Datatype:   output.Datatype,
 			Shape:      output.Shape,
-			Parameters: make(map[string]*pb.InferParameter),
-			Contents:   s.convertDataToTensorContents(output.Data, output.Datatype),
+			Parameters: mapToGRPCParameters(output.Parameters),
 		}
-
-		for key, value := range output.Parameters {
-			switch v := value.(type) {
-			case bool:
-				tensor.Parameters[key] = &pb.InferParameter{
-					ParameterChoice: &pb.InferParameter_BoolParam{BoolParam: v},
-				}
-			case int64:
-				tensor.Parameters[key] = &pb.InferParameter{
-					ParameterChoice: &pb.InferParameter_Int64Param{Int64Param: v},
-				}
-			case float64, json.Number:
-				tensor.Parameters[key] = &pb.InferParameter{
-					ParameterChoice: &pb.InferParameter_Int64Param{Int64Param: numberInt64(v)},
-				}
-			case string:
-				tensor.Parameters[key] = &pb.InferParameter{
-					ParameterChoice: &pb.InferParameter_StringParam{StringParam: v},
-				}
-			}
+		// gRPC carries the decoded bytes: the base64 marker no longer applies.
+		if output.Datatype == "BYTES" && isBase64Bytes(output.Parameters) {
+			delete(tensor.Parameters, ContentTypeParameter)
 		}
-
+		if raw {
+			grpcResp.RawOutputContents = append(grpcResp.RawOutputContents, values[i].raw())
+		} else {
+			tensor.Contents = values[i].contents()
+		}
 		grpcResp.Outputs[i] = tensor
 	}
 
-	return grpcResp
+	return grpcResp, nil
 }
 
 // Helper to convert tensor contents from protobuf to generic data
@@ -358,34 +390,54 @@ func (s *grpcInferenceServer) convertTensorContents(contents *pb.InferTensorCont
 	if contents != nil && len(rawInputContents) != 0 {
 		return nil, fmt.Errorf("contents and raw_input_contents are mutually exclusive")
 	}
-	if contents != nil {
-		switch datatype {
-		case "BOOL":
-			return validatedTensorContents(contents, contents.BoolContents, datatype)
-		case "INT8", "INT16", "INT32":
-			return validatedTensorContents(contents, contents.IntContents, datatype)
-		case "INT64":
-			return validatedTensorContents(contents, contents.Int64Contents, datatype)
-		case "UINT8", "UINT16", "UINT32":
-			return validatedTensorContents(contents, contents.UintContents, datatype)
-		case "UINT64":
-			return validatedTensorContents(contents, contents.Uint64Contents, datatype)
-		case "FP32":
-			return validatedTensorContents(contents, contents.Fp32Contents, datatype)
-		case "FP64":
-			return validatedTensorContents(contents, contents.Fp64Contents, datatype)
-		case "BYTES":
-			return validatedTensorContents(contents, contents.BytesContents, datatype)
-		default:
-			return nil, fmt.Errorf("unsupported datatype %q", datatype)
-		}
-	} else if index >= 0 && index < len(rawInputContents) {
-		// If contents is nil, try to convert raw input byte array contents based on datatype
-		rawData := rawInputContents[index]
-		return BytesToTensor(datatype, rawData, shape)
+	dt, err := lookupDatatype(datatype)
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("no contents and no raw_input_contents")
+	var data any
+	if contents != nil {
+		switch dt.name {
+		case "BOOL":
+			data, err = validatedTensorContents(contents, contents.BoolContents, datatype)
+		case "INT8", "INT16", "INT32":
+			var values []int32
+			if values, err = validatedTensorContents(contents, contents.IntContents, datatype); err == nil {
+				err = checkIntRange(values, dt)
+			}
+			data = values
+		case "INT64":
+			data, err = validatedTensorContents(contents, contents.Int64Contents, datatype)
+		case "UINT8", "UINT16", "UINT32":
+			var values []uint32
+			if values, err = validatedTensorContents(contents, contents.UintContents, datatype); err == nil {
+				err = checkIntRange(values, dt)
+			}
+			data = values
+		case "UINT64":
+			data, err = validatedTensorContents(contents, contents.Uint64Contents, datatype)
+		case "FP32":
+			data, err = validatedTensorContents(contents, contents.Fp32Contents, datatype)
+		case "FP64":
+			data, err = validatedTensorContents(contents, contents.Fp64Contents, datatype)
+		case "BYTES":
+			data, err = validatedTensorContents(contents, contents.BytesContents, datatype)
+		default:
+			return nil, fmt.Errorf("unsupported datatype %q in contents: %s tensors must use raw_input_contents", datatype, datatype)
+		}
+	} else if index >= 0 && index < len(rawInputContents) {
+		data, err = BytesToTensor(dt.name, rawInputContents[index], shape)
+	} else {
+		return nil, fmt.Errorf("no contents and no raw_input_contents")
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if err := checkElementCount(shape, reflect.ValueOf(data).Len()); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 func validatedTensorContents[T any](contents *pb.InferTensorContents, selected []T, datatype string) ([]T, error) {
@@ -403,159 +455,9 @@ func validatedTensorContents[T any](contents *pb.InferTensorContents, selected [
 	return selected, nil
 }
 
-// Helper to convert generic data to tensor contents protobuf
-func (s *grpcInferenceServer) convertDataToTensorContents(data any, datatype string) *pb.InferTensorContents {
-	contents := &pb.InferTensorContents{}
-
-	switch datatype {
-	case "BOOL":
-		if bools, ok := data.([]bool); ok {
-			contents.BoolContents = bools
-		}
-	case "INT8", "INT16", "INT32":
-		if ints, ok := data.([]int32); ok {
-			contents.IntContents = ints
-		} else if floats, ok := data.([]float64); ok {
-			// Convert from float64 (JSON default) to int32
-			ints := make([]int32, len(floats))
-			for i, f := range floats {
-				ints[i] = int32(f)
-			}
-			contents.IntContents = ints
-		} else if arr, ok := data.([]any); ok {
-			// Handle JSON array
-			ints := make([]int32, len(arr))
-			for i, v := range arr {
-				ints[i] = int32(numberInt64(v))
-			}
-			contents.IntContents = ints
-		}
-	case "INT64":
-		if ints, ok := data.([]int64); ok {
-			contents.Int64Contents = ints
-		} else if floats, ok := data.([]float64); ok {
-			// Convert from float64 (JSON default) to int64
-			ints := make([]int64, len(floats))
-			for i, f := range floats {
-				ints[i] = int64(f)
-			}
-			contents.Int64Contents = ints
-		} else if arr, ok := data.([]any); ok {
-			// Handle JSON array
-			ints := make([]int64, len(arr))
-			for i, v := range arr {
-				ints[i] = numberInt64(v)
-			}
-			contents.Int64Contents = ints
-		}
-	case "UINT8", "UINT16", "UINT32":
-		if uints, ok := data.([]uint32); ok {
-			contents.UintContents = uints
-		} else if arr, ok := data.([]any); ok {
-			// Handle JSON array
-			uints := make([]uint32, len(arr))
-			for i, v := range arr {
-				uints[i] = uint32(numberUint64(v))
-			}
-			contents.UintContents = uints
-		}
-	case "UINT64":
-		if uints, ok := data.([]uint64); ok {
-			contents.Uint64Contents = uints
-		} else if arr, ok := data.([]any); ok {
-			// Handle JSON array
-			uints := make([]uint64, len(arr))
-			for i, v := range arr {
-				uints[i] = numberUint64(v)
-			}
-			contents.Uint64Contents = uints
-		}
-	case "FP32":
-		if floats, ok := data.([]float32); ok {
-			contents.Fp32Contents = floats
-		} else if floats64, ok := data.([]float64); ok {
-			// Convert from float64 (JSON default) to float32
-			floats := make([]float32, len(floats64))
-			for i, f := range floats64 {
-				floats[i] = float32(f)
-			}
-			contents.Fp32Contents = floats
-		} else if arr, ok := data.([]any); ok {
-			// Handle JSON array
-			floats := make([]float32, len(arr))
-			for i, v := range arr {
-				floats[i] = float32(numberFloat64(v))
-			}
-			contents.Fp32Contents = floats
-		}
-	case "FP64":
-		if floats, ok := data.([]float64); ok {
-			contents.Fp64Contents = floats
-		} else if arr, ok := data.([]any); ok {
-			// Handle JSON array
-			floats := make([]float64, len(arr))
-			for i, v := range arr {
-				floats[i] = numberFloat64(v)
-			}
-			contents.Fp64Contents = floats
-		}
-	case "BYTES":
-		// Handle [][]byte directly
-		if bArr, ok := data.([][]byte); ok {
-			contents.BytesContents = bArr
-			// Convert from single []byte to [][]byte
-		} else if bytes, ok := data.([]byte); ok {
-			contents.BytesContents = [][]byte{bytes}
-			// if array of any, convert to [][]byte if elements are strings or []byte
-		} else if arr, ok := data.([]any); ok {
-			contents.BytesContents = make([][]byte, len(arr))
-			for i, v := range arr {
-				switch vt := v.(type) {
-				case string:
-					contents.BytesContents[i] = []byte(vt)
-				case []byte:
-					contents.BytesContents[i] = vt
-				}
-			}
-		}
-	}
-
-	return contents
-}
-
-func numberInt64(value any) int64 {
-	if n, ok := value.(json.Number); ok {
-		if integer, err := n.Int64(); err == nil {
-			return integer
-		}
-	}
-	return int64(numberFloat64(value))
-}
-
-func numberUint64(value any) uint64 {
-	if n, ok := value.(json.Number); ok {
-		if integer, err := strconv.ParseUint(string(n), 10, 64); err == nil {
-			return integer
-		}
-	}
-	return uint64(numberFloat64(value))
-}
-
-func numberFloat64(value any) float64 {
-	switch n := value.(type) {
-	case json.Number:
-		f, _ := n.Float64()
-		return f
-	case float64:
-		return n
-	default:
-		return 0
-	}
-}
-
+// BytesToTensor decodes one raw_input_contents entry (little-endian, row-major).
+// The element count is checked against the shape by the caller.
 func BytesToTensor(dataType string, data []byte, shape []int64) (any, error) {
-	// TODO: consider shape for validating the data length matches the expected tensor size based on datatype and shape dimensions
-
 	// Normalize data type to uppercase
 	dataType = strings.ToUpper(dataType)
 
@@ -567,8 +469,8 @@ func BytesToTensor(dataType string, data []byte, shape []int64) (any, error) {
 		}
 		return result, nil
 	case "BYTES":
-		// TODO: manage better the scenario of multiple byte arrays (e.g. for sequence of strings) - currently we return a single byte array wrapped in a 2D array
-		return [][]byte{data}, nil
+		// Each element is a 4-byte little-endian length followed by its bytes.
+		return splitRawBytes(data)
 
 	case "UINT8":
 		// Convert to []int to avoid base64 encoding in JSON
@@ -657,6 +559,17 @@ func BytesToTensor(dataType string, data []byte, shape []int64) (any, error) {
 		}
 		return result, nil
 
+	case "BF16":
+		// BF16 - the upper half of an FP32, widened to float32 for JSON
+		if len(data)%2 != 0 {
+			return nil, fmt.Errorf("tensor: data length %d is not a multiple of 2 for BF16", len(data))
+		}
+		result := make([]float32, len(data)/2)
+		for i := range result {
+			result[i] = bfloat16ToFloat32(binary.LittleEndian.Uint16(data[i*2 : i*2+2]))
+		}
+		return result, nil
+
 	case "FP32":
 		if len(data)%4 != 0 {
 			return nil, fmt.Errorf("tensor: data length %d is not a multiple of 4 for FP32", len(data))
@@ -680,7 +593,7 @@ func BytesToTensor(dataType string, data []byte, shape []int64) (any, error) {
 		return result, nil
 
 	default:
-		return nil, fmt.Errorf("tensor: unsupported data type '%s'. Supported types: BOOL, UINT8, INT8, UINT16, INT16, UINT32, INT32, UINT64, INT64, FP16, FP32, FP64, BYTES", dataType)
+		return nil, fmt.Errorf("tensor: unsupported data type '%s'. Supported types: BOOL, UINT8, INT8, UINT16, INT16, UINT32, INT32, UINT64, INT64, FP16, BF16, FP32, FP64, BYTES", dataType)
 	}
 }
 
