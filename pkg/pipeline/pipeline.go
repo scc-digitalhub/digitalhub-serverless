@@ -4,8 +4,7 @@
 // Package pipeline defines the common functions the gateway applies to every
 // call, whether it is turned into an event or relayed: admission, deadline,
 // telemetry, access log, error attribution. It is the frozen contract of
-// docs/design/nuclio-free-processor.md, section 6.5; the implementation
-// arrives with phase 1.
+// docs/design/serverless-gateway.md, section 6.5. Gateway implements it.
 package pipeline
 
 import (
@@ -28,6 +27,9 @@ type Call struct {
 	Operation string
 	// Attributes are added to the span of the call.
 	Attributes []attribute.KeyValue
+	// StatusAttribute names the span attribute that receives the status of
+	// the answer, for example "http.response.status_code"; empty for none.
+	StatusAttribute string
 	// Carrier holds the incoming trace context. The pipeline reads the parent
 	// from it and writes the context of its own span back, so the interface
 	// can forward the carrier to the workload.

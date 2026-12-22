@@ -1,0 +1,8 @@
+# The configuration format of the previous processor is not accepted.
+apiVersion: v1beta1
+kind: Function
+spec:
+  runtime: python
+  handler: handler:handler
+  triggers:
+    http: {kind: http, maxWorkers: 2}

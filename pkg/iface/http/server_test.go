@@ -1,0 +1,174 @@
+// SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+// SPDX-License-Identifier: Apache-2.0
+
+package http
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
+)
+
+// fakePipeline answers with what invoke returns and keeps the last event.
+type fakePipeline struct {
+	invoke func(ev *core.Event) (*core.Response, error)
+	last   *core.Event
+	call   pipeline.Call
+}
+
+func (f *fakePipeline) Invoke(_ context.Context, call pipeline.Call, ev *core.Event) (*core.Response, error) {
+	f.last, f.call = ev, call
+	return f.invoke(ev)
+}
+
+func (f *fakePipeline) TryInvoke(ctx context.Context, call pipeline.Call, ev *core.Event) (*core.Response, error) {
+	return f.Invoke(ctx, call, ev)
+}
+
+func (f *fakePipeline) Stream(context.Context, pipeline.Call, func(context.Context) (int, error)) error {
+	return errors.New("not used")
+}
+
+func serve(t *testing.T, fake *fakePipeline, maxBodySize int64) string {
+	t.Helper()
+	server, err := New(Options{Name: "api", Address: "127.0.0.1:0", MaxBodySize: maxBodySize, Pipeline: fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Shutdown(context.Background()) }) // nolint: errcheck
+	return "http://" + server.Addr()
+}
+
+func TestRequestBecomesAnEvent(t *testing.T) {
+	fake := &fakePipeline{invoke: func(*core.Event) (*core.Response, error) {
+		return &core.Response{StatusCode: 201, ContentType: "application/json", Headers: map[string]string{"X-Reply": "yes"}, Body: []byte(`{}`)}, nil
+	}}
+	url := serve(t, fake, 1024)
+	request, _ := http.NewRequest(http.MethodPost, url+"/items/7?a=1&b=two&a=again", strings.NewReader("payload"))
+	request.Header.Set("Content-Type", "text/plain")
+	request.Header.Add("X-Multi", "one")
+	request.Header.Add("X-Multi", "two")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	if response.StatusCode != 201 || response.Header.Get("Content-Type") != "application/json" || response.Header.Get("X-Reply") != "yes" || string(body) != "{}" {
+		t.Errorf("Unexpected response: %d %v %q", response.StatusCode, response.Header, body)
+	}
+
+	ev := fake.last
+	if ev.Interface != "http" || ev.Name != "api" || ev.Method != "POST" || ev.Path != "/items/7" || ev.URL != "/items/7?a=1&b=two&a=again" ||
+		ev.ContentType != "text/plain" || string(ev.Body) != "payload" || len(ev.ID) != 32 || ev.Timestamp.IsZero() {
+		t.Errorf("Unexpected event: %+v", ev)
+	}
+	if ev.Fields["a"] != "1" || ev.Fields["b"] != "two" || ev.Headers["X-Multi"] != "one, two" {
+		t.Errorf("Unexpected fields %v or headers %v", ev.Fields, ev.Headers)
+	}
+	if fake.call.Operation != "POST" || fake.call.StatusAttribute != "http.response.status_code" || fake.call.Carrier == nil {
+		t.Errorf("Unexpected call: %+v", fake.call)
+	}
+}
+
+func TestBodyOfRequestsWithoutOne(t *testing.T) {
+	fake := &fakePipeline{invoke: func(*core.Event) (*core.Response, error) { return &core.Response{StatusCode: 200}, nil }}
+	url := serve(t, fake, 1024)
+	for method, hasBody := range map[string]bool{http.MethodGet: false, http.MethodDelete: true, http.MethodPost: true} {
+		request, _ := http.NewRequest(method, url+"/", nil)
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if (fake.last.Body != nil) != hasBody || len(fake.last.Body) != 0 {
+			t.Errorf("%s without a body: expected a body %v, got %#v", method, hasBody, fake.last.Body)
+		}
+	}
+}
+
+func TestGatewayErrorsAreNamed(t *testing.T) {
+	var failure error
+	fake := &fakePipeline{invoke: func(*core.Event) (*core.Response, error) { return nil, failure }}
+	url := serve(t, fake, 1024)
+	for err, expected := range map[error]struct {
+		status int
+		reason string
+	}{
+		core.ErrBusy:           {503, "busy"},
+		core.ErrTimeout:        {504, "timeout"},
+		core.ErrUpstream:       {502, "upstream"},
+		core.ErrShutdown:       {503, "shutdown"},
+		errors.New("internal"): {500, ""},
+	} {
+		failure = err
+		response, getErr := http.Get(url + "/")
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		body, _ := io.ReadAll(response.Body)
+		response.Body.Close()
+		if response.StatusCode != expected.status || response.Header.Get(core.GatewayErrorHeader) != expected.reason || len(body) != 0 {
+			t.Errorf("%v: expected %d %q with no body, got %d %q %q", err, expected.status, expected.reason,
+				response.StatusCode, response.Header.Get(core.GatewayErrorHeader), body)
+		}
+	}
+}
+
+func TestBodyOverTheLimit(t *testing.T) {
+	called := false
+	fake := &fakePipeline{invoke: func(*core.Event) (*core.Response, error) {
+		called = true
+		return &core.Response{StatusCode: 200}, nil
+	}}
+	url := serve(t, fake, 16)
+	response, err := http.Post(url+"/", "text/plain", strings.NewReader(strings.Repeat("x", 1000)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusRequestEntityTooLarge || called {
+		t.Errorf("Expected 413 without calling the workload, got %d, called %v", response.StatusCode, called)
+	}
+}
+
+func TestStreamedResponse(t *testing.T) {
+	var streamErr error
+	fake := &fakePipeline{invoke: func(*core.Event) (*core.Response, error) {
+		chunks := make(chan []byte, 2)
+		chunks <- []byte("one,")
+		chunks <- []byte("two")
+		close(chunks)
+		return &core.Response{StatusCode: 200, ContentType: "text/plain", Stream: chunks, StreamErr: func() error { return streamErr }}, nil
+	}}
+	url := serve(t, fake, 1024)
+	response, err := http.Get(url + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	if string(body) != "one,two" {
+		t.Errorf("Unexpected stream %q", body)
+	}
+
+	// a stream that ends early cuts the connection: the client must not take it for complete
+	streamErr = core.ErrUpstream
+	response, err = http.Get(url + "/")
+	if err == nil {
+		_, err = io.ReadAll(response.Body)
+		response.Body.Close()
+	}
+	if err == nil {
+		t.Error("Expected the client to see a broken response for a stream that ended early")
+	}
+}

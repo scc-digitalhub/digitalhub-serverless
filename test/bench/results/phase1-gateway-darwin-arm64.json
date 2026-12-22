@@ -1,0 +1,98 @@
+{
+  "target": "gateway",
+  "label": "phase1-gateway-darwin-arm64",
+  "started": "2026-12-22T19:55:18Z",
+  "machine": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go": "go1.27.1",
+    "python": "3.10.15"
+  },
+  "settings": {
+    "duration": "10s",
+    "warmup": "2s",
+    "log_level": "info",
+    "model_mb": 500,
+    "job_runs": 3
+  },
+  "scenarios": [
+    {
+      "name": "http-echo-1k",
+      "description": "POST 1 KB, handler returns the body as bytes",
+      "workers": 2,
+      "concurrency": 8,
+      "body_bytes": 1024,
+      "requests": 260435,
+      "requests_per_sec": 26043.5,
+      "p50_ms": 0.283,
+      "p90_ms": 0.418,
+      "p99_ms": 0.609,
+      "max_ms": 2.263,
+      "cpu_ms_per_request": 0.143
+    },
+    {
+      "name": "http-echo-1m",
+      "description": "POST 1 MB, handler returns the body as bytes",
+      "workers": 2,
+      "concurrency": 8,
+      "body_bytes": 1048576,
+      "requests": 5295,
+      "requests_per_sec": 529.5,
+      "p50_ms": 14.754,
+      "p90_ms": 16.41,
+      "p99_ms": 21.224,
+      "max_ms": 28.921,
+      "cpu_ms_per_request": 6.155
+    },
+    {
+      "name": "http-json-1k",
+      "description": "POST 1 KB of JSON, decoded for the handler, returned in a JSON object",
+      "workers": 2,
+      "concurrency": 8,
+      "body_bytes": 998,
+      "requests": 247564,
+      "requests_per_sec": 24756.4,
+      "p50_ms": 0.3,
+      "p90_ms": 0.431,
+      "p99_ms": 0.625,
+      "max_ms": 3.111,
+      "cpu_ms_per_request": 0.148
+    },
+    {
+      "name": "http-async-io",
+      "description": "async handler awaiting 100 ms of simulated I/O",
+      "workers": 2,
+      "concurrency": 64,
+      "requests": 196,
+      "requests_per_sec": 19.6,
+      "p50_ms": 3252.679,
+      "p90_ms": 3263.07,
+      "p99_ms": 3266.166,
+      "max_ms": 3267.154,
+      "cpu_ms_per_request": 1.02
+    },
+    {
+      "name": "job-noop",
+      "description": "wall time from start to exit of a job whose handler does nothing",
+      "wall_seconds": [
+        0.126,
+        0.102,
+        0.095
+      ],
+      "median_wall_seconds": 0.102
+    },
+    {
+      "name": "idle-rss",
+      "description": "resident memory of an idle service, each worker holding 500 MB allocated in init_context",
+      "workers": 2,
+      "rss_mb": 1063.3,
+      "processes": 3
+    },
+    {
+      "name": "binary-size",
+      "description": "size of the executable, built without cgo, symbols stripped",
+      "size_mb": 18.3
+    }
+  ]
+}

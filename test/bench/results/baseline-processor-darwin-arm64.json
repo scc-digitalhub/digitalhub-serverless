@@ -1,6 +1,6 @@
 {
-  "target": "nuclio",
-  "label": "baseline-nuclio-darwin-arm64",
+  "target": "processor",
+  "label": "baseline-processor-darwin-arm64",
   "started": "2026-12-22T18:42:38Z",
   "machine": {
     "os": "darwin",

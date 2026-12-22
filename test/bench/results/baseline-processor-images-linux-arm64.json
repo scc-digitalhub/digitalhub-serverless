@@ -1,0 +1,35 @@
+{
+  "target": "processor",
+  "label": "baseline-processor-images-linux-arm64",
+  "started": "2026-12-22T18:55:05Z",
+  "machine": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go": "go1.27.1",
+    "python": "3.10.15"
+  },
+  "settings": {
+    "duration": "10s",
+    "warmup": "2s",
+    "log_level": "info",
+    "model_mb": 500,
+    "job_runs": 3
+  },
+  "scenarios": [
+    {
+      "name": "image-size-layer",
+      "description": "size of the layer image dh-bench/layer:processor: on disk, and gzip-compressed as exported by docker save",
+      "size_mb": 302.9,
+      "compressed_size_mb": 237,
+      "layers": 7
+    },
+    {
+      "name": "image-size-handler",
+      "description": "size of the handler image dh-bench/handler:processor: on disk, and gzip-compressed as exported by docker save",
+      "size_mb": 2264.1,
+      "compressed_size_mb": 882.7,
+      "layers": 18
+    }
+  ]
+}

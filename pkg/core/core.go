@@ -3,7 +3,7 @@
 
 // Package core defines what the gateway's interfaces and workloads exchange:
 // events, responses, the Workload contract and its optional capabilities.
-// It is the frozen contract of docs/design/nuclio-free-processor.md, section
+// It is the frozen contract of docs/design/serverless-gateway.md, section
 // 6.4, and depends on nothing else in this repository.
 package core
 
@@ -35,8 +35,10 @@ type Event struct {
 	// interface-specific attributes of other events (frame_num, ...).
 	Fields      map[string]any
 	ContentType string
-	Body        []byte
-	Timestamp   time.Time
+	// Body is nil when the input had no body at all, which a workload may
+	// present differently from an empty body.
+	Body      []byte
+	Timestamp time.Time
 }
 
 // Response is the answer of a workload to an event.
@@ -48,6 +50,9 @@ type Response struct {
 	// Stream is non-nil for a streamed response: Body is then empty and the
 	// chunks arrive on the channel, which the workload closes at the end.
 	Stream <-chan []byte
+	// StreamErr, when not nil, tells after Stream is closed whether the
+	// stream ended early: the rest of the response is missing.
+	StreamErr func() error
 }
 
 // Workload is what every workload implements.

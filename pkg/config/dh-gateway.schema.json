@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "dhgateway configuration, version 1",
-  "description": "Configuration file of the DigitalHub serverless gateway (dh-gateway.yaml). See docs/design/nuclio-free-processor.md, section 6.9.",
+  "description": "Configuration file of the DigitalHub serverless gateway (dh-gateway.yaml). See docs/design/serverless-gateway.md, section 6.9.",
   "type": "object",
   "properties": {
     "version": {

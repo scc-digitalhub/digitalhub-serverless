@@ -1,0 +1,84 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Layer image of the serverless gateway: the content of /opt/dh, to be
+# mounted as an image volume into any image that has Python.
+# See docs/design/serverless-gateway.md, section 4.1.
+#
+#   bin/dhgateway            the gateway, a static binary
+#   bin/uv, bin/uvx          as in the current layer
+#   python/dhserverless/     the Python worker: standard library only, nothing to install
+#   whl/                     wheels of the DigitalHub SDK and runtimes
+#   requirements/common.txt  what those wheels are for
+ARG PYTHON_VERSION=3.12
+
+ARG UV_IMAGE_TAG=latest
+ARG GIT_TAG=dev
+ARG DH_SDK_VERSION=0.16.2b3
+ARG DH_PYTHON_VERSION=0.16.2b1
+ARG DH_CONTAINER_VERSION=0.16.2b1
+ARG DH_MODELSERVE_VERSION=0.16.2b2
+ARG DH_DBT_VERSION=0.16.2b1
+ARG DH_HERA_VERSION=0.16.2b2
+ARG DH_FLOWER_VERSION=0.16.2b1
+ARG DH_SERVICEGRAPH_VERSION=0.16.2b1
+ARG DH_TVM_VERSION=0.16.3b1
+ARG DH_HYDRA_VERSION=0.16.2b1
+ARG DH_RAY_VERSION=0.16.2b1
+
+# --- gateway binary ---
+FROM golang:1.27 AS go-builder
+ARG GIT_TAG
+WORKDIR /src/digitalhub-serverless
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . ./
+RUN CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${GIT_TAG}" -o /out/dhgateway ./cmd/dhgateway
+
+# --- Python files: the worker package and the DigitalHub handler helpers ---
+FROM scratch AS python-files
+COPY py/dhserverless /python/dhserverless
+COPY py/run_handler.py py/observable_executor.py /python/
+
+# --- uv ---
+FROM ghcr.io/astral-sh/uv:${UV_IMAGE_TAG} AS uv
+
+# --- wheels ---
+FROM python:${PYTHON_VERSION}-slim AS python-wheels
+ARG DH_SDK_VERSION
+ARG DH_PYTHON_VERSION
+ARG DH_CONTAINER_VERSION
+ARG DH_MODELSERVE_VERSION
+ARG DH_DBT_VERSION
+ARG DH_HERA_VERSION
+ARG DH_FLOWER_VERSION
+ARG DH_SERVICEGRAPH_VERSION
+ARG DH_TVM_VERSION
+ARG DH_HYDRA_VERSION
+ARG DH_RAY_VERSION
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+COPY pkg/processor/runtime/python/py/requirements/common.txt /requirements/common.txt
+RUN printf '%s\n' \
+  "digitalhub[full]==${DH_SDK_VERSION}" \
+  "digitalhub-runtime-python==${DH_PYTHON_VERSION}" \
+  "digitalhub-runtime-container==${DH_CONTAINER_VERSION}" \
+  "digitalhub-runtime-modelserve==${DH_MODELSERVE_VERSION}" \
+  "digitalhub-runtime-dbt==${DH_DBT_VERSION}" \
+  "digitalhub-runtime-hera==${DH_HERA_VERSION}" \
+  "digitalhub-runtime-flower==${DH_FLOWER_VERSION}" \
+  "digitalhub-runtime-servicegraph==${DH_SERVICEGRAPH_VERSION}" \
+  "digitalhub-runtime-tvm==${DH_TVM_VERSION}" \
+  "digitalhub-runtime-hydra==${DH_HYDRA_VERSION}" \
+  "digitalhub-runtime-ray==${DH_RAY_VERSION}" \
+  >> /requirements/common.txt
+RUN python -m pip install wheel && python -m pip wheel -w /whl --requirement /requirements/common.txt
+
+# --- the layer ---
+FROM scratch
+LABEL org.opencontainers.image.source=https://github.com/scc-digitalhub/digitalhub-serverless
+COPY --from=go-builder /out/dhgateway /opt/dh/bin/dhgateway
+COPY --from=uv /uv /uvx /opt/dh/bin/
+COPY --from=python-files /python /opt/dh/python
+COPY --from=python-wheels /whl /opt/dh/whl/
+COPY --from=python-wheels /requirements/common.txt /opt/dh/requirements/common.txt

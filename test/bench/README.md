@@ -7,13 +7,13 @@ SPDX-License-Identifier: Apache-2.0
 # Benchmarks
 
 `bench` measures one serverless implementation on one machine with the scenarios of the
-[design](../../docs/design/nuclio-free-processor.md), section 10. The same command
+[design](../../docs/design/serverless-gateway.md), section 10. The same command
 measures today's processor now and the gateway later, so the two can be compared on the
 same machine.
 
 There are two families of scenarios:
 
-- **Function scenarios** run a Python function under the target (`nuclio` today,
+- **Function scenarios** run a Python function under the target (`processor` today,
   `gateway` from phase 1).
 - **Pass-through scenarios** put the target in front of a mock server that is part of
   this command and has a fixed, known timing. With `-target direct` there is nothing in
@@ -40,7 +40,7 @@ is `<target>-<os>-<arch>`.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-target` | `nuclio` | `nuclio`, `gateway` or `direct` |
+| `-target` | `processor` | `processor`, `gateway` or `direct` |
 | `-scenario` | all | comma-separated names; scenarios that do not apply to the target are skipped |
 | `-duration` | `10s` | measured time of each load scenario |
 | `-warmup` | `2s` | load applied before measuring |
@@ -138,8 +138,8 @@ requests answered in it; the load generator is not counted but runs on the same 
 Both were taken on the same 14-core Apple-silicon laptop. They are useful for comparing
 the gateway on that laptop, not as a statement about production hardware.
 
-[results/baseline-nuclio-darwin-arm64.json](results/baseline-nuclio-darwin-arm64.json):
-today's processor (Nuclio 1.14.2, `nuclio-sdk` 0.5.15), Python 3.10.
+[results/baseline-processor-darwin-arm64.json](results/baseline-processor-darwin-arm64.json):
+today's processor, with the Python packages of the released image, Python 3.10.
 
 | Scenario | Result |
 |---|---|
@@ -169,7 +169,39 @@ the pass-through references, client connected straight to the mock server.
 | `openai-chat-image-5m` | 551 req/s, p50 7.24 ms, p99 8.46 ms |
 | `extproc-phases` | 29 445 exchanges/s, p50 0.25 ms, p99 0.67 ms |
 
-IMAGE_SIZES_PLACEHOLDER
+[results/baseline-processor-images-linux-arm64.json](results/baseline-processor-images-linux-arm64.json):
+the images of the committed tree, built locally for linux/arm64 with the Dockerfiles of
+this repository.
+
+| Image | On disk | Compressed | Layers |
+|---|---|---|---|
+| layer (`Dockerfile.layer`) | 303 MB | 237 MB | 7 |
+| handler (`Dockerfile.handler`) | 2 264 MB | 883 MB | 18 |
+
+Most of both is the Python wheels of the DigitalHub SDK and runtimes; the processor
+binary is about 60 MB of it.
+
+## The gateway after phase 1
+
+[results/phase1-gateway-darwin-arm64.json](results/phase1-gateway-darwin-arm64.json):
+`go run ./test/bench -target gateway` for the scenarios the gateway implements so far,
+on the same laptop as the baselines.
+
+| Scenario | Today's processor | Gateway |
+|---|---|---|
+| `http-echo-1k` | 17 303 req/s, p50 0.45 ms, 0.165 CPU ms/req | 26 044 req/s, p50 0.28 ms, 0.143 CPU ms/req |
+| `http-echo-1m` | 179 req/s, p50 44.3 ms, 13.7 CPU ms/req | 530 req/s, p50 14.8 ms, 6.2 CPU ms/req |
+| `http-json-1k` | 16 837 req/s, p50 0.47 ms, 0.164 CPU ms/req | 24 756 req/s, p50 0.30 ms, 0.148 CPU ms/req |
+| `http-async-io` | 19.6 req/s | 19.6 req/s |
+| `job-noop` | 16.2 s | 0.10 s |
+| `idle-rss` | 1 096 MB in 3 processes | 1 063 MB in 3 processes |
+| `binary-size` | 70.8 MB | 18.3 MB |
+| layer image (`Dockerfile.gateway-layer`, linux/arm64) | 303 MB, 237 MB compressed | 252 MB, 222 MB compressed |
+
+`http-async-io` does not change because both run one request at a time per process; the
+gateway's `concurrency` setting, which the benchmark does not set yet, is what lets an
+async handler overlap its requests.
+
 ## Not covered
 
 - TVM: the runtime needs its native libraries and a cgo build. This covers

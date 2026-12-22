@@ -28,10 +28,10 @@ import (
 type Target string
 
 const (
-	// TargetNuclio is today's processor (cmd/processor).
-	TargetNuclio Target = "nuclio"
-	// TargetGateway is the Nuclio-free gateway (cmd/dhgateway), from phase 1 of
-	// docs/design/nuclio-free-processor.md.
+	// TargetProcessor is today's processor (cmd/processor).
+	TargetProcessor Target = "processor"
+	// TargetGateway is the serverless gateway (cmd/dhgateway), from phase 1 of
+	// docs/design/serverless-gateway.md.
 	TargetGateway Target = "gateway"
 	// TargetDirect is no implementation at all: the client talks straight to
 	// the workload. It is the reference for the overhead of pass-through.
@@ -105,7 +105,9 @@ func RepoRoot() string {
 
 // ResolvePython returns the interpreter to run functions with: DH_TEST_PYTHON,
 // else INTEGRATION_PYTHON, else a virtual environment of the repository, else
-// python3 from PATH. For TargetNuclio it must have nuclio-sdk and msgpack.
+// python3 from PATH. For TargetProcessor it must have the packages of the processor's Python
+// wrapper (nuclio-sdk and msgpack);
+// TargetGateway needs nothing installed.
 func ResolvePython() (string, error) {
 	for _, name := range []string{"DH_TEST_PYTHON", "INTEGRATION_PYTHON"} {
 		if value := os.Getenv(name); value != "" {
@@ -155,10 +157,10 @@ func BuildBinaryWith(target Target, dir string, opts BuildOptions) (string, erro
 	}
 	var pkg, name string
 	switch target {
-	case TargetNuclio:
+	case TargetProcessor:
 		pkg, name = "./cmd/processor", "processor"
 	case TargetGateway:
-		return "", errors.New("target gateway is not built yet: cmd/dhgateway arrives with phase 1")
+		pkg, name = "./cmd/dhgateway", "dhgateway"
 	case TargetDirect:
 		return "", nil // nothing to build
 	default:
@@ -175,7 +177,7 @@ func BuildBinaryWith(target Target, dir string, opts BuildOptions) (string, erro
 	if len(opts.Tags) > 0 {
 		args = append(args, "-tags", strings.Join(opts.Tags, ","))
 	}
-	if opts.WithoutTVM && target == TargetNuclio {
+	if opts.WithoutTVM && target == TargetProcessor {
 		// the TVM runtime is linked in by one file of cmd/processor that is
 		// compiled only with cgo: build with an empty file in its place
 		stub := filepath.Join(dir, name+"-runtime_tvm.go")
@@ -220,18 +222,73 @@ func Start(opts Options, fn Function) (*Instance, error) {
 		opts.LogLevel = "info"
 	}
 	switch opts.Target {
-	case TargetNuclio:
-		return startNuclio(opts, fn)
+	case TargetProcessor:
+		return startProcessor(opts, fn)
 	case TargetGateway:
-		return nil, errors.New("target gateway is not implemented yet: it arrives with phase 1")
+		return startGateway(opts, fn)
 	default:
 		return nil, fmt.Errorf("unknown target %q", opts.Target)
 	}
 }
 
-// nuclioPlatformConfig disables the web admin (:8081) and health check (:8082)
+// startGateway writes a dh-gateway.yaml for the function and runs dhgateway.
+func startGateway(opts Options, fn Function) (*Instance, error) {
+	healthPort, err := freePort()
+	if err != nil {
+		return nil, err
+	}
+	workload := map[string]any{"kind": "python", "handler": fn.Handler}
+	iface := map[string]any{"kind": string(fn.Kind)}
+	instance := &Instance{LogPath: filepath.Join(opts.WorkDir, "target.log")}
+	switch fn.Kind {
+	case KindHTTP:
+		port, err := freePort()
+		if err != nil {
+			return nil, err
+		}
+		iface["port"] = port
+		instance.URL = fmt.Sprintf("http://127.0.0.1:%d", port)
+		workload["workers"] = fn.Workers
+		if fn.QueueTimeout > 0 {
+			workload["queueTimeout"] = fn.QueueTimeout.String()
+		}
+	case KindJob:
+		if fn.JobInput != "" {
+			iface["input"] = fn.JobInput
+		}
+	default:
+		return nil, fmt.Errorf("the gateway does not implement the %s interface yet", fn.Kind)
+	}
+	config := map[string]any{
+		"version":    1,
+		"workload":   workload,
+		"interfaces": []any{iface},
+		"health":     map[string]any{"address": fmt.Sprintf("127.0.0.1:%d", healthPort)},
+		"log":        map[string]any{"level": opts.LogLevel},
+	}
+	configData, err := yaml.Marshal(config)
+	if err != nil {
+		return nil, err
+	}
+	configPath := filepath.Join(opts.WorkDir, "dh-gateway.yaml")
+	if err := os.WriteFile(configPath, configData, 0o644); err != nil {
+		return nil, err
+	}
+	env := os.Environ()
+	env = append(env,
+		// the function, and the worker package of this repository
+		"PYTHONPATH="+opts.FunctionsDir+string(os.PathListSeparator)+filepath.Join(RepoRoot(), "py"),
+		"DH_PYTHON="+opts.Python,
+		"PATH="+filepath.Dir(opts.Python)+string(os.PathListSeparator)+os.Getenv("PATH"),
+	)
+	env = append(env, fn.Env...)
+	cmd := exec.Command(opts.Binary, "run", "--config", configPath)
+	return instance, instance.run(cmd, env)
+}
+
+// processorPlatformConfig disables the web admin (:8081) and health check (:8082)
 // servers every processor starts by default, so no fixed port is bound.
-const nuclioPlatformConfig = `webAdmin:
+const processorPlatformConfig = `webAdmin:
   enabled: false
 healthCheck:
   enabled: false
@@ -247,10 +304,9 @@ logger:
       sink: stdout
 `
 
-func startNuclio(opts Options, fn Function) (*Instance, error) {
-	// numWorkers, not maxWorkers: the standalone processor of Nuclio 1.14.2
-	// ignores maxWorkers (only Nuclio's platform layer converts it) and would
-	// start one worker.
+func startProcessor(opts Options, fn Function) (*Instance, error) {
+	// numWorkers, not maxWorkers: the standalone processor ignores maxWorkers
+	// and would start one worker.
 	trigger := map[string]any{
 		"kind":       string(fn.Kind),
 		"numWorkers": fn.Workers,
@@ -274,10 +330,11 @@ func startNuclio(opts Options, fn Function) (*Instance, error) {
 	default:
 		return nil, fmt.Errorf("unsupported kind %q", fn.Kind)
 	}
+	// the configuration format and the environment variables the processor reads
 	config := map[string]any{
 		"apiVersion": "nuclio.io/v1",
 		"kind":       "NuclioFunction",
-		"metadata":   map[string]any{"name": "harness", "namespace": "nuclio"},
+		"metadata":   map[string]any{"name": "harness", "namespace": "default"},
 		"spec": map[string]any{
 			"runtime":  "python:3.10",
 			"handler":  fn.Handler,
@@ -293,7 +350,7 @@ func startNuclio(opts Options, fn Function) (*Instance, error) {
 		return nil, err
 	}
 	platformPath := filepath.Join(opts.WorkDir, "platform.yaml")
-	platform := fmt.Sprintf(nuclioPlatformConfig, opts.LogLevel)
+	platform := fmt.Sprintf(processorPlatformConfig, opts.LogLevel)
 	if err := os.WriteFile(platformPath, []byte(platform), 0o644); err != nil {
 		return nil, err
 	}
@@ -420,7 +477,7 @@ func StartPassthrough(opts Options, p Passthrough) (*Front, error) {
 		return &Front{HTTP: p.UpstreamHTTP, GRPC: p.UpstreamGRPC}, nil
 	case TargetGateway:
 		return nil, errors.New("target gateway has no pass-through yet: it arrives with phase 5")
-	case TargetNuclio:
+	case TargetProcessor:
 		return nil, errors.New("today's processor cannot be put in front of a server")
 	default:
 		return nil, fmt.Errorf("unknown target %q", opts.Target)

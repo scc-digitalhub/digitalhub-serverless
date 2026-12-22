@@ -1,0 +1,28 @@
+{
+  "target": "gateway",
+  "label": "phase1-gateway-images-linux-arm64",
+  "started": "2026-12-22T21:06:15Z",
+  "machine": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go": "go1.27.1",
+    "python": "3.10.15"
+  },
+  "settings": {
+    "duration": "10s",
+    "warmup": "2s",
+    "log_level": "info",
+    "model_mb": 500,
+    "job_runs": 3
+  },
+  "scenarios": [
+    {
+      "name": "image-size-layer",
+      "description": "size of the layer image dh-bench/layer:gateway: on disk, and gzip-compressed as exported by docker save",
+      "size_mb": 251.6,
+      "compressed_size_mb": 222.1,
+      "layers": 5
+    }
+  ]
+}

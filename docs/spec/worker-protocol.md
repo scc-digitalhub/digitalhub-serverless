@@ -11,7 +11,7 @@ serve a network protocol of its own. The gateway sends events; the worker answer
 `dhserverless` (Python) is the reference worker. Any executable that follows this document
 can be used as a `worker` workload.
 
-Design context: [nuclio-free-processor.md](../design/nuclio-free-processor.md), section
+Design context: [serverless-gateway.md](../design/serverless-gateway.md), section
 6.6.1. Jobs do not use this protocol (section 6.6.5).
 
 Test vectors: [worker-protocol-vectors.json](worker-protocol-vectors.json).
@@ -120,8 +120,10 @@ Body: the event payload.
 | `t` | `"cancel"` | |
 | `id` | string | the event the client is no longer waiting for |
 
-Best effort. The worker may stop the work; whatever it still sends for that `id` is
-discarded by the gateway. A worker that cannot cancel ignores the frame.
+Best effort. The worker may stop the work. It still sends the last frame of the event
+(`response`, `end` or `error`), now or when the work ends: the gateway discards it, but
+counts the event against the worker's `concurrency` until it arrives. A worker that
+cannot cancel ignores the frame and answers as usual.
 
 ### `drain`
 

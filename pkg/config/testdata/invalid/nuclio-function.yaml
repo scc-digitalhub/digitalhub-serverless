@@ -1,8 +1,0 @@
-# The Nuclio format is not accepted.
-apiVersion: nuclio.io/v1beta1
-kind: NuclioFunction
-spec:
-  runtime: python
-  handler: handler:handler
-  triggers:
-    http: {kind: http, maxWorkers: 2}

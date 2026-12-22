@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Command bench measures a serverless implementation with the scenarios of
-// docs/design/nuclio-free-processor.md, section 10, that run on one machine
+// docs/design/serverless-gateway.md, section 10, that run on one machine
 // without a cluster. See README.md.
 package main
 
@@ -133,7 +133,7 @@ type loadScenario struct {
 }
 
 func main() {
-	target := flag.String("target", string(harness.TargetNuclio), "implementation to measure: nuclio or gateway")
+	target := flag.String("target", string(harness.TargetProcessor), "implementation to measure: processor, gateway or direct")
 	only := flag.String("scenario", "", "comma-separated scenario names; all when empty")
 	duration := flag.Duration("duration", 10*time.Second, "measured time of each load scenario")
 	warmup := flag.Duration("warmup", 2*time.Second, "load applied before measuring")
@@ -189,7 +189,7 @@ func main() {
 	jsonBody, _ := json.Marshal(map[string]any{"id": 1, "text": strings.Repeat("x", 980)})
 	// function scenarios run a Python function under the target; pass-through
 	// scenarios put the target in front of a mock server of this command
-	function := []harness.Target{harness.TargetNuclio, harness.TargetGateway}
+	function := []harness.Target{harness.TargetProcessor, harness.TargetGateway}
 	passthrough := []harness.Target{harness.TargetDirect, harness.TargetGateway}
 	scenarios := []struct {
 		name    string

@@ -9,7 +9,7 @@ SPDX-License-Identifier: Apache-2.0
 These tests pin down what a user function sees and what a client gets back: the content
 of `event` and `context`, how return values become responses, how failures are reported,
 how a job ends. The expected results are **golden files recorded from today's processor**
-(`testdata/golden/`). The Nuclio-free gateway has to reproduce them, apart from the
+(`testdata/golden/`). The gateway has to reproduce them, apart from the
 deliberate differences listed below.
 
 ## Run
@@ -21,7 +21,8 @@ From this directory:
 The tests build the processor without cgo and run the functions in `functions/` with the
 interpreter found by the harness: `DH_TEST_PYTHON`, else `INTEGRATION_PYTHON`, else
 `venv/bin/python` or `.venv/bin/python` of the repository, else `python3`. The
-interpreter needs `nuclio-sdk==0.5.15` and `msgpack`, the versions of the released image:
+interpreter needs the packages of the processor's Python wrapper, in the versions of the
+released image:
 
     python3 -m venv venv && venv/bin/pip install nuclio-sdk==0.5.15 msgpack
 
@@ -29,9 +30,9 @@ interpreter needs `nuclio-sdk==0.5.15` and `msgpack`, the versions of the releas
 
 | Flag | Meaning |
 |---|---|
-| `-target=nuclio` | today's processor (default) |
-| `-target=gateway` | the gateway; available from phase 1 of the [design](../../docs/design/nuclio-free-processor.md) |
-| `-update` | record the golden files again; only with `-target=nuclio` |
+| `-target=processor` | today's processor (default) |
+| `-target=gateway` | the serverless gateway (`cmd/dhgateway`) of the [design](../../docs/design/serverless-gateway.md); it needs only a Python interpreter, nothing installed |
+| `-update` | record the golden files again; only with `-target=processor` |
 
 ## What is covered
 
@@ -47,7 +48,7 @@ are compared as values. For error texts only the status is compared.
 
 ## What the recording shows
 
-Facts that differ from what the Nuclio documentation or a first reading suggests:
+Facts that differ from what the documentation or a first reading suggests:
 
 - `event.body` is decoded from JSON only when the content type is exactly
   `application/json` and the body parses. The result is any JSON value, a string included.

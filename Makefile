@@ -249,3 +249,22 @@ modules: ensure-gopath
 .PHONY: targets
 targets:
 	@awk -F: '/^[^ \t="]+:/ && !/PHONY/ {print $$1}' Makefile | sort -u
+
+#
+# Serverless gateway (docs/design/serverless-gateway.md)
+#
+
+.PHONY: dhgateway
+dhgateway:
+	CGO_ENABLED=0 go build -ldflags="$(GO_LINK_FLAGS) -X main.version=$(SERVERLESS_LABEL)" -o .bin/dhgateway ./cmd/dhgateway
+
+# Unit and end-to-end tests of the gateway, the Python worker, and the
+# behaviour recorded from the processor. PYTHON is the interpreter: the worker
+# needs nothing installed, its own tests need pytest.
+PYTHON ?= python3
+
+.PHONY: test-gateway
+test-gateway:
+	DH_TEST_PYTHON=$(PYTHON) go test ./cmd/dhgateway/ ./pkg/config/ ./pkg/core/ ./pkg/pipeline/ ./pkg/obs/ ./pkg/supervisor/ ./pkg/workload/... ./pkg/iface/...
+	cd py && $(PYTHON) -m pytest -q tests
+	cd test/behaviour && DH_TEST_PYTHON=$(PYTHON) go test ./... -target=gateway

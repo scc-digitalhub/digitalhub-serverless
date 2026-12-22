@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Design: serverless gateway (Nuclio-free processor)
+# Design: serverless gateway
 
 | | |
 |---|---|
@@ -163,6 +163,7 @@ mount path is Core's choice. `/opt/dh` is used in this document.
 | `bin/dhgateway` | the gateway (static binary) |
 | `bin/uv`, `bin/uvx` | as today |
 | `python/dhserverless/` | the Python worker, as source, standard library only |
+| `python/run_handler.py`, `python/observable_executor.py` | the DigitalHub handler helpers that today's layer ships next to the processor, taking their types from `dhserverless` (`py/` in this repository) |
 | `whl/` | wheels for the DigitalHub SDK and runtimes, as today |
 | `requirements/common.txt` | DigitalHub SDK and runtime requirements, as today |
 
@@ -215,7 +216,7 @@ interfaces:
 
 Interface attributes (`openinference`, `extproc`, `websocket`, `rtsp`, `mjpeg`, sinks)
 keep the names documented in [README.md](../../README.md). They are this repository's
-own, not Nuclio's. They move one level up: there is no `attributes:` wrapper.
+own. They move one level up: there is no `attributes:` wrapper.
 
 ### 4.3 Python handler API
 
@@ -238,7 +239,7 @@ These rules are not taken from documentation: they are **recorded from today's p
 by [test/behaviour](../../test/behaviour/README.md) and the gateway is tested against the
 recording. New in the gateway: a `warning` alias on the logger; a generator return value is
 streamed. Two results are deliberately not reproduced: a returned `list` is sent as JSON
-(today the first element is sent as text, an accident of Nuclio's batching), and a job
+(today the first element is sent as text, an accident of the wrapper's batching), and a job
 fails only on a status outside 2xx (today on any status other than 200).
 
 The types are owned by `dhserverless`. `nuclio_sdk` is not installed and no alias for it
@@ -436,7 +437,7 @@ var (
 ```
 
 Interfaces are registered by kind with a factory that receives its configuration, the
-workload and the pipeline. The per-trigger `event.go` implementations of `nuclio.Event`
+workload and the pipeline. The per-trigger `event.go` implementations of the SDK's event interface
 are replaced by building a `core.Event` directly.
 
 ### 6.5 Pipeline: the common functions
@@ -568,8 +569,11 @@ every user image. The frame codec is about a hundred lines on each side.
 
 - `workers`: number of processes. One pool for the whole gateway, shared by all
   interfaces (today: one pool per trigger).
-- `concurrency` (default 1): requests in flight per process. Sync handlers run on a
-  thread pool of that size; `async def` handlers run on the process' asyncio loop.
+- `concurrency` (default 1): requests in flight per process. A plain function with
+  `concurrency` 1, the usual case, is served by a blocking loop with no event loop and no
+  thread hand-over, which is what makes small requests cheaper than today. With a higher
+  `concurrency` plain functions run on a thread pool of that size; `async def` handlers
+  always run on the process' asyncio loop.
 - `preload` (default `false`): run `init_context` once, `gc.freeze()`, then `fork` the
   workers so the model is shared copy-on-write. Opt-in: CUDA contexts and threads started
   during init do not survive a fork.
@@ -1166,7 +1170,7 @@ Topologies:
 | S5 | Isolation | User code is out of the gateway process. A crash is reported as 502 and the workload restarted; the gateway keeps answering health while a model loads. |
 | S6 | Efficiency where it counts | Raw bodies on the Python path, multiplexed requests, one worker pool, no per-request telemetry in Python, typed tensors for TVM, frame relay without decoding for gRPC pass-through. |
 | S7 | Clean contract with Core | One config file with a schema and a `validate` command, a relocatable layer, a worker with nothing to install, no inherited names. |
-| S8 | Incremental | The capability interfaces let Nuclio removal ship first (event path, Python) and pass-through arrive later with no rework. |
+| S8 | Incremental | The capability interfaces let the replacement of today's processor ship first (event path, Python) and pass-through arrive later with no rework. |
 | S9 | Jobs are trivial | Start a process, wait, exit with its code. No pool, socket, event, completion message or delay. The failure modes of a job are those of a process. |
 | S10 | LLM serving without an API to maintain | `openai` relays every path and only observes. New endpoints work without a gateway release; GenAI telemetry comes without touching the server. |
 
@@ -1188,7 +1192,7 @@ Topologies:
 | W12 | **A public worker protocol must be kept stable.** External implementers and version skew between gateway and worker. | Breaking changes become costly. | Version in `hello`/`ready`, unknown keys ignored, a conformance test for workers. Only the Python worker is supported by us; it ships in the same layer as the gateway, so the two cannot skew. |
 | W13 | **Blast radius.** Every workload kind depends on one component. | A gateway bug affects all runtimes. | Small core, high coverage on pipeline and supervisor, behaviour tests recorded from today's processor, images pinned per Core version, T3 as an escape. |
 | W14 | **Security surface.** The gateway parses untrusted input and can start commands and dial addresses from config. | Misconfiguration could expose or reach unintended endpoints. | Config comes from Core only. Loopback and Unix-socket addresses by default; no TLS termination and no credentials handled; credential headers never logged; Unix sockets created 0600 in a private directory; no privilege changes. |
-| W15 | **Scope and schedule.** The generalization could delay the original goal. | Nuclio stays longer. | Phases 0–4 deliver Nuclio removal with today's features only; pass-through and `openai` are later, additive phases (section 9). The interfaces of sections 6.4 and 6.5 are fixed in phase 0 so later phases add code without changing earlier work. |
+| W15 | **Scope and schedule.** The generalization could delay the original goal. | The current processor stays longer. | Phases 0–4 deliver the replacement with today's features only; pass-through and `openai` are later, additive phases (section 9). The interfaces of sections 6.4 and 6.5 are fixed in phase 0 so later phases add code without changing earlier work. |
 | W16 | **User code that depends on Nuclio** (`from nuclio_sdk import …` at run time, `call_function`). | Breakage on upgrade. | Decided as a clean break (D2): no alias is shipped. Run-time imports exist (one Core template, this repository's test handlers, at least one user function), so the release notes give the one-line fix: import from `dhserverless`, or add `nuclio-sdk` to the function's requirements, which works because responses are accepted by shape. The failure is an `ImportError` at start, reported through the `workload.initialized` gate and exit code 2, not a silent misbehaviour. `call_function` raises a clear `NotImplementedError`. |
 | W17 | **`fork` after init** breaks CUDA and background threads. | Crashes with `preload`. | Opt-in, `after_fork` hook, documented. |
 | W18 | **A sync Python handler ignores cancellation** and holds a slot. | Capacity lost after client timeouts. | Opt-in `abandonTimeout` recycles the process; metric for abandoned calls. |
@@ -1207,7 +1211,7 @@ answer. The two points that most need discipline are W1 (scope) and W3 (transpar
 both are addressed by not writing protocol code that proven libraries already provide,
 and by measuring pass-through against a direct connection in CI. The `openai` interface
 is where W1 will be tested first, because every LLM gateway feature is a plausible
-request; the non-goals of section 2 are the answer. Dropping Nuclio compatibility removes
+request; the non-goals of section 2 are the answer. Dropping compatibility with the current configuration and paths removes
 shims from the design and makes jobs simple, at the price of a coordinated release with
 Core (W19).
 
@@ -1231,7 +1235,7 @@ Core (W19).
 | Python logs | over socket, re-emitted by Go | direct stdout JSON | – |
 | Python interpreter variable | `NUCLIO_PYTHON_EXE_PATH` | `DH_PYTHON` | if set by Core |
 | OpenAI-compatible servers | outside the processor | `openai` interface | optional adoption in model-serving runtimes |
-| Non-Python workloads | Nuclio runtimes | worker protocol, pass-through, command | optional adoption |
+| Non-Python workloads | the framework's own runtimes | worker protocol, pass-through, command | optional adoption |
 
 ## 9. Implementation plan
 
@@ -1263,20 +1267,44 @@ its `http` and `openai` parts can be done before phases 2 and 3.
 
 ### Phase 1: core, pipeline, Python workload, `job`, `http` (about 3 weeks)
 
-- [ ] `pkg/config` with schema and `validate`; `pkg/core`; `pkg/pipeline` (admission,
+- [x] `pkg/config` with schema and `validate`; `pkg/core`; `pkg/pipeline` (admission,
       deadlines, cancellation, `TryInvoke`, error attribution) with tests.
-- [ ] `pkg/obs`: slog, health server with readiness gates (`/startup`, `/ready`,
-      `/live`), `healthcheck` subcommand, OTel setup.
-- [ ] `pkg/supervisor`: prepare step, managed children, signals, reaping, restart with backoff, exit
-      codes.
-- [ ] `pkg/workload/worker`: codec, managed pool, readiness gates, cancel, drain, stop.
-- [ ] `py/dhserverless`: `worker` (sync and async), `job`, types, conversion, logger,
-      trace context, `context.worker_id`. `pytest` suite; codec fuzz test against the Go codec.
-- [ ] `pkg/iface/job` with `python` and `command` workloads; `pkg/iface/http` (event
+- [x] `pkg/obs`: slog, health server with readiness gates (`/startup`, `/ready`,
+      `/live`), `healthcheck` subcommand, OTel setup (OTLP over HTTP or gRPC from the
+      `OTEL_*` variables, opt-in Prometheus endpoint). Traces and metrics are checked
+      end to end against a stand-in collector over OTLP/HTTP; OTLP/gRPC is wired the
+      same way and has not been exercised.
+- [x] `pkg/supervisor`: prepare step, managed children, signals, restart with backoff,
+      exit codes. Reaping of orphans is written for Linux and compiles; it has not run
+      under a real workload that leaves orphans.
+- [x] `pkg/workload/worker`: codec, managed pool, readiness gates, cancel, drain, stop.
+- [x] `py/dhserverless`: `worker` (sync and async), `job`, types, conversion, logger,
+      trace context, `context.worker_id`. `pytest` suite; codec round trip against the Go
+      codec. `concurrency` is implemented for both kinds of handler.
+- [x] `pkg/iface/job` with `python` and `command` workloads; `pkg/iface/http` (event
       path).
-- [ ] `cmd/dhgateway`; new `Dockerfile.handler` and `Dockerfile.layer` variants.
-- [ ] Behaviour tests pass. Core `python+job` and `python+serve` pass on a dev cluster
-      with a Core branch that emits the new config.
+- [x] `cmd/dhgateway`, with end-to-end tests of the executable.
+- [x] `Dockerfile.gateway-layer`: built for linux/arm64 (252 MB, 222 MB compressed;
+      today's layer is 303 MB and 237 MB). Its `/opt/dh` tree was run inside a plain
+      `python:3.12-slim` image as user 8877, with the configuration at the default path.
+- [ ] `Dockerfile.gateway-handler` (the full image) is written and not built yet.
+- [x] Behaviour tests pass against the gateway (`go test ./test/behaviour -target=gateway`).
+- [ ] Core `python+job` and `python+serve` pass on a dev cluster with a Core branch that
+      emits the new config.
+
+Measured on the reference laptop, same scenarios as the baseline of phase 0
+([test/bench](../../test/bench/README.md)):
+
+| Scenario | Today's processor | Gateway |
+|---|---|---|
+| HTTP echo 1 KB, 2 workers | 17 303 req/s, 0.165 CPU ms/req | 26 044 req/s, 0.143 CPU ms/req |
+| HTTP echo 1 MB, 2 workers | 179 req/s, 13.7 CPU ms/req | 530 req/s, 6.2 CPU ms/req |
+| HTTP JSON 1 KB | 16 837 req/s | 24 756 req/s |
+| Async handler awaiting 100 ms, `concurrency` 1 | 19.6 req/s | 19.6 req/s |
+| No-op job, start to exit | 16.2 s | 0.10 s |
+| Idle, 2 workers × 500 MB | 1 096 MB | 1 063 MB |
+| Stripped binary | 70.8 MB | 18.3 MB |
+| Layer image, on disk / compressed | 303 MB / 237 MB | 252 MB / 222 MB |
 
 ### Phase 2: `openinference`, `tvm`, `extproc` (about 2 weeks)
 
@@ -1367,19 +1395,19 @@ counting the Core changes. These are estimates, not measurements.
 
 | Scenario | Compared with | Measure |
 |---|---|---|
-| `http` + Python echo, 1 KB and 1 MB, 2 workers | Nuclio | p50/p99, requests/s, CPU per request |
-| `http` + async Python handler, 100 ms simulated I/O, `concurrency` 32 | Nuclio | requests/s per process |
-| `openinference` + Python, FP32 1×3×224×224, REST and gRPC | Nuclio | p50/p99, requests/s |
-| `openinference` + `tvm`, raw gRPC and REST | Nuclio | p50/p99, CPU per request |
+| `http` + Python echo, 1 KB and 1 MB, 2 workers | today's processor | p50/p99, requests/s, CPU per request |
+| `http` + async Python handler, 100 ms simulated I/O, `concurrency` 32 | today's processor | requests/s per process |
+| `openinference` + Python, FP32 1×3×224×224, REST and gRPC | today's processor | p50/p99, requests/s |
+| `openinference` + `tvm`, raw gRPC and REST | today's processor | p50/p99, CPU per request |
 | `openinference` + Rust TVM runtime, pass-through | direct, and in-process `tvm` | added p50/p99, CPU |
 | `http` pass-through, 1 KB, 1 MB, token stream | direct | added p50/p99, CPU, time to first byte |
 | `openai` chat stream, mock server at a fixed token rate, 1 and 200 concurrent streams | direct | added time to first token, added delay per chunk, CPU |
 | `openai` chat with a 5 MB inline image | direct | added latency and CPU of body observation, on and off |
 | `extproc` pass-through | direct | added p50/p99 per phase |
-| `mjpeg` 30 fps 720p, JPEG re-encode handler | Nuclio | processed fps, dropped frames, CPU |
-| `job` no-op | Nuclio | wall time from container start to exit |
-| idle service, 2 workers, 500 MB model | Nuclio | RSS, with and without `preload` |
-| image | Nuclio | layer size, binary size, pull time |
+| `mjpeg` 30 fps 720p, JPEG re-encode handler | today's processor | processed fps, dropped frames, CPU |
+| `job` no-op | today's processor | wall time from container start to exit |
+| idle service, 2 workers, 500 MB model | today's processor | RSS, with and without `preload` |
+| image | today's processor | layer size, binary size, pull time |
 
 The runner and the baselines recorded on the reference laptop are in
 [test/bench](../../test/bench/README.md). Two figures from them set the expectations:
@@ -1392,8 +1420,8 @@ REST and 16 ms over gRPC, with a handler that does no inference).
 - No regression on any functional test; the conformance suites show no difference.
 - `job` no-op wall time at least 5 s shorter (the baseline on the reference laptop is
   16.1 s; the target for the gateway is under 1 s there).
-- 1 MB `http` Python response: p50 latency and CPU per request lower than Nuclio.
-- `tvm` raw gRPC: CPU per request lower than Nuclio.
+- 1 MB `http` Python response: p50 latency and CPU per request lower than today's processor.
+- `tvm` raw gRPC: CPU per request lower than today's processor.
 - Pass-through budget, to be confirmed with the first measurements: added p50 latency at
   most 0.3 ms for 1 KB HTTP and unary gRPC on loopback; throughput at most 5% below
   direct; no added delay to the first byte or first token of a stream beyond the same

@@ -4,7 +4,7 @@
 // Package behaviour checks the Python handler API as user functions see it:
 // what an event looks like, how return values become responses, how failures
 // are reported. The expected results are golden files recorded from today's
-// processor (-target=nuclio -update); the Nuclio-free gateway must reproduce
+// processor (-target=processor -update); the gateway must reproduce
 // them, apart from the differences listed in README.md.
 package behaviour
 
@@ -29,8 +29,8 @@ import (
 )
 
 var (
-	targetFlag = flag.String("target", string(harness.TargetNuclio), "implementation under test: nuclio or gateway")
-	updateFlag = flag.Bool("update", false, "record the golden files from the target (nuclio only)")
+	targetFlag = flag.String("target", string(harness.TargetProcessor), "implementation under test: processor or gateway")
+	updateFlag = flag.Bool("update", false, "record the golden files from the target (processor only)")
 )
 
 var (
@@ -42,8 +42,8 @@ var (
 
 func TestMain(m *testing.M) {
 	flag.Parse()
-	if *updateFlag && harness.Target(*targetFlag) != harness.TargetNuclio {
-		fmt.Fprintln(os.Stderr, "-update records the reference behaviour: it needs -target=nuclio")
+	if *updateFlag && harness.Target(*targetFlag) != harness.TargetProcessor {
+		fmt.Fprintln(os.Stderr, "-update records the reference behaviour: it needs -target=processor")
 		os.Exit(2)
 	}
 	buildDir, err := os.MkdirTemp("", "behaviour-")
