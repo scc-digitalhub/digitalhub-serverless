@@ -68,6 +68,34 @@ def job_created(context, event):
     return 201, "created"
 
 
+async def job_async_finally(context, event):
+    """Waits; when the job is stopped, its finally block has to await."""
+    try:
+        with open(os.environ["JOB_OUTPUT"], "w") as output:
+            output.write("started")
+        await asyncio.sleep(30)
+    finally:
+        await asyncio.sleep(0.1)
+        with open(os.environ["JOB_OUTPUT"], "w") as output:
+            output.write("async finally ran")
+
+
+async def job_leaves_a_task(context, event):
+    """Returns while a task it started is still waiting."""
+
+    async def background():
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.sleep(0.05)
+            with open(os.environ["JOB_OUTPUT"], "w") as output:
+                output.write("background task unwound")
+
+    context.background = asyncio.ensure_future(background())
+    await asyncio.sleep(0.05)
+    return "done"
+
+
 def job_finally(context, event):
     try:
         with open(os.environ["JOB_OUTPUT"], "w") as output:

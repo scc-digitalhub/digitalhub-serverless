@@ -199,6 +199,7 @@ on the same laptop as the baselines.
 | `idle-rss` | 1 096 MB in 3 processes | 1 064 MB in 3 processes |
 | `binary-size` | 70.8 MB | 18.3 MB |
 | layer image (`Dockerfile.gateway-layer`, linux/arm64) | 303 MB, 237 MB compressed | 252 MB, 222 MB compressed |
+| full image (`Dockerfile.gateway-handler`, linux/arm64) | 2 264 MB, 883 MB compressed | 1 567 MB, 658 MB compressed |
 
 `http-async-io` does not change because both run one request at a time per process.
 `http-async-io-c32` sets the gateway's `concurrency` to 32, which lets an async handler

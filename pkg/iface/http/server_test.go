@@ -124,6 +124,14 @@ func TestGatewayErrorsAreNamed(t *testing.T) {
 	}
 }
 
+func TestALimitOnTheBodyIsRequired(t *testing.T) {
+	for _, size := range []int64{0, -1} {
+		if _, err := New(Options{Name: "api", Address: "127.0.0.1:0", MaxBodySize: size, Pipeline: &fakePipeline{}}); err == nil {
+			t.Errorf("Expected an interface without a body limit (%d) to be refused", size)
+		}
+	}
+}
+
 func TestBodyOverTheLimit(t *testing.T) {
 	called := false
 	fake := &fakePipeline{invoke: func(*core.Event) (*core.Response, error) {

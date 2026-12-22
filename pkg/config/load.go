@@ -230,6 +230,10 @@ func (c *Config) applyDefaults() error {
 			if err := iface.Decode(&attributes); err != nil {
 				return fmt.Errorf("invalid configuration:\n  at /interfaces/%d: %w", index, err)
 			}
+			if attributes.MaxBodySize != nil && *attributes.MaxBodySize <= 0 {
+				return fmt.Errorf("invalid configuration:\n  at /interfaces/%d/maxBodySize: a request body is read into memory to become an event, so it needs a limit: at least 1, at most %d (63Mi)",
+					index, MaxEventBodySize)
+			}
 			if attributes.MaxBodySize != nil && *attributes.MaxBodySize > MaxEventBodySize {
 				return fmt.Errorf("invalid configuration:\n  at /interfaces/%d/maxBodySize: %d bytes is more than a worker can be sent, at most %d (63Mi)",
 					index, *attributes.MaxBodySize, MaxEventBodySize)

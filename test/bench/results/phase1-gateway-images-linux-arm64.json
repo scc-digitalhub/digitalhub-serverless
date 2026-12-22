@@ -1,7 +1,7 @@
 {
   "target": "gateway",
   "label": "phase1-gateway-images-linux-arm64",
-  "started": "2026-12-22T21:06:15Z",
+  "started": "2026-12-22T21:49:20Z",
   "machine": {
     "os": "darwin",
     "arch": "arm64",
@@ -23,6 +23,13 @@
       "size_mb": 251.6,
       "compressed_size_mb": 222.1,
       "layers": 5
+    },
+    {
+      "name": "image-size-handler",
+      "description": "size of the handler image dh-bench/handler:gateway: on disk, and gzip-compressed as exported by docker save",
+      "size_mb": 1566.7,
+      "compressed_size_mb": 658,
+      "layers": 12
     }
   ]
 }

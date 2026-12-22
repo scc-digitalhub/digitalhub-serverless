@@ -619,16 +619,6 @@ func (p *Pool) acquire(ctx context.Context) (*proc, *link, error) {
 	}
 }
 
-// release gives back a slot taken by acquire for a call that was not sent.
-func (p *Pool) release(worker *proc, connection *link) {
-	p.mu.Lock()
-	if worker.link == connection && worker.inflight > 0 {
-		worker.inflight--
-		p.signalChanged()
-	}
-	p.mu.Unlock()
-}
-
 // maxBody is the largest body that fits a frame, whatever its header.
 func (p *Pool) maxBody() int {
 	return p.opts.MaxFrameSize - MaxHeaderSize

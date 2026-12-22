@@ -1018,7 +1018,7 @@
         },
         "maxBodySize": {
           "$ref": "#/$defs/size",
-          "description": "Largest request body. Default 4Mi for events; unlimited for pass-through."
+          "description": "Largest request body. Default 4Mi for events; unlimited for pass-through. With a python or worker workload a body becomes one event: the value must be between 1 and 63Mi."
         }
       },
       "required": [

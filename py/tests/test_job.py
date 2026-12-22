@@ -72,3 +72,22 @@ def test_a_job_runs_an_async_stream_to_its_end(tmp_path):
     job = run_job("async_loop:stream", tmp_path)
     assert job.wait(timeout=30) == 0, job.stdout.read().decode()
     assert (tmp_path / "output").read_text() == "stream ran to the end"
+
+
+def test_sigterm_lets_an_async_finally_block_await(tmp_path):
+    job = run_job("sample:job_async_finally", tmp_path)
+    deadline = time.time() + 20
+    while not (tmp_path / "output").exists() and time.time() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.2)  # the handler is waiting in its sleep
+    job.send_signal(signal.SIGTERM)
+    assert job.wait(timeout=30) == 128 + signal.SIGTERM
+    output = job.stdout.read().decode()
+    assert (tmp_path / "output").read_text() == "async finally ran", output
+    assert "no running event loop" not in output
+
+
+def test_tasks_left_running_are_unwound_at_the_end(tmp_path):
+    job = run_job("sample:job_leaves_a_task", tmp_path)
+    assert job.wait(timeout=30) == 0, job.stdout.read().decode()
+    assert (tmp_path / "output").read_text() == "background task unwound"

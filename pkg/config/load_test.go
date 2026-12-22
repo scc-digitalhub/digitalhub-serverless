@@ -131,9 +131,12 @@ func TestParseCapsTheBodySizeOfEvents(t *testing.T) {
 	if _, err := Parse([]byte(strings.Replace(config, "SIZE", "63Mi", 1)), noEnv); err != nil {
 		t.Errorf("63Mi fits a frame: %v", err)
 	}
-	_, err := Parse([]byte(strings.Replace(config, "SIZE", "200Mi", 1)), noEnv)
-	if err == nil || !strings.Contains(err.Error(), "/interfaces/0/maxBodySize") {
-		t.Errorf("Expected 200Mi to be refused for a worker, got: %v", err)
+	// too large for a frame, and no limit at all
+	for _, size := range []string{"200Mi", "0"} {
+		_, err := Parse([]byte(strings.Replace(config, "SIZE", size, 1)), noEnv)
+		if err == nil || !strings.Contains(err.Error(), "/interfaces/0/maxBodySize") {
+			t.Errorf("Expected a maxBodySize of %s to be refused for a worker, got: %v", size, err)
+		}
 	}
 }
 

@@ -63,7 +63,28 @@ class _Loop(object):
         if self._loop is None:
             self._loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self._loop)
-        return self._loop.run_until_complete(awaitable)
+        task = asyncio.ensure_future(awaitable, loop=self._loop)
+        try:
+            return self._loop.run_until_complete(task)
+        except BaseException:
+            # The loop was stopped from outside, by SIGTERM, while the task was
+            # waiting. Cancel the task and let it unwind on a running loop, so
+            # that its finally blocks run and may await.
+            self._unwind([task])
+            raise
+
+    def _unwind(self, tasks):
+        """Cancel tasks and run the loop until they are done."""
+        pending = [task for task in tasks if not task.done()]
+        if not pending:
+            return
+        for task in pending:
+            task.cancel()
+        try:
+            self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        except BaseException:
+            # stopped again while unwinding: nothing more can be done for them
+            pass
 
     def drain(self, items):
         """Iterate a generator, plain or async, to its end."""
@@ -80,7 +101,11 @@ class _Loop(object):
     def close(self):
         if self._loop is not None:
             try:
+                # what the function left running ends as it does under asyncio.run
+                self._unwind(asyncio.all_tasks(self._loop))
                 self._loop.run_until_complete(self._loop.shutdown_asyncgens())
+            except BaseException:
+                pass  # stopped while closing
             finally:
                 asyncio.set_event_loop(None)
                 self._loop.close()

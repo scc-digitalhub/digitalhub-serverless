@@ -243,9 +243,13 @@ streamed. Two results are deliberately not reproduced: a returned `list` is sent
 (today the first element is sent as text, an accident of the wrapper's batching), and a job
 fails only on a status outside 2xx (today on any status other than 200).
 
-The types are owned by `dhserverless`. `nuclio_sdk` is not installed and no alias for it
-is shipped (decision D2). Code that imports it at run time fails at import until it is
-changed:
+The types are owned by `dhserverless`. The gateway neither needs nor installs
+`nuclio_sdk`, and no alias for it is shipped (decision D2). Code that imports it at run
+time fails at import, where the package is absent, until it is changed. One caveat: the
+DigitalHub Python runtime package (`digitalhub-runtime-python` 0.16.2b1) still declares
+`nuclio-sdk` as a dependency, so the package is present wherever the SDK is installed,
+the full image included. That goes away when the SDK drops the dependency; nothing here
+should rely on it.
 
 - Core's templates: `guardrail-handler.py` imports it at module level; the others only
   under `TYPE_CHECKING`. All are switched to `dhserverless`.
@@ -543,8 +547,9 @@ The header is small metadata; the body is the payload as is. Unknown header keys
 ignored. Default maximum frame size: 64 MiB, of which 1 MiB is the room of the header. The
 gateway announces the limit in `hello` and neither side sends a frame over it: an event
 whose body does not fit is refused with `ErrTooLarge` (`maxBodySize` of an `http`
-interface is capped at 63 MiB for this reason), and an answer that does not fit becomes an
-`error` for that event only.
+interface is capped at 63 MiB for this reason, and 0, which would mean no limit, is
+refused: a request body is read into memory to become an event), and an answer that does
+not fit becomes an `error` for that event only.
 
 Gateway → worker:
 
@@ -688,7 +693,9 @@ handler:handler`. It does, in one process:
 4. exit 0, or 1 if the handler raised or returned a status outside 2xx.
 
 SIGTERM is turned into an exception in the main thread, so `finally` blocks run; Core's
-job template relies on one to call `end_execution()`.
+job template relies on one to call `end_execution()`. An async handler that is waiting
+when the signal comes is cancelled and unwound on its event loop, so its `finally` blocks
+run too and may `await`; tasks it left running end the same way when the job is over.
 
 Core's job template reads the run from `RUN_ID`, so the event carries nothing. For other
 uses, the optional `input` attribute of the job interface (inline value or file) is made
@@ -1302,7 +1309,11 @@ its `http` and `openai` parts can be done before phases 2 and 3.
 - [x] `Dockerfile.gateway-layer`: built for linux/arm64 (252 MB, 222 MB compressed;
       today's layer is 303 MB and 237 MB). Its `/opt/dh` tree was run inside a plain
       `python:3.12-slim` image as user 8877, with the configuration at the default path.
-- [ ] `Dockerfile.gateway-handler` (the full image) is written and not built yet.
+- [x] `Dockerfile.gateway-handler` (the full image): built for linux/arm64 (1 567 MB,
+      658 MB compressed; today's is 2 264 MB and 883 MB). A function was run in it as a
+      service and as a job, as user 8877, and the container reports healthy. Most of the
+      difference is the package cache of the installer, which today's image keeps in a
+      layer and this one removes in the step that creates it.
 - [x] Behaviour tests pass against the gateway (`go test ./test/behaviour -target=gateway`).
 - [ ] Core `python+job` and `python+serve` pass on a dev cluster with a Core branch that
       emits the new config.
@@ -1321,6 +1332,7 @@ Measured on the reference laptop, same scenarios as the baseline of phase 0
 | Idle, 2 workers × 500 MB | 1 096 MB | 1 064 MB |
 | Stripped binary | 70.8 MB | 18.3 MB |
 | Layer image, on disk / compressed | 303 MB / 237 MB | 252 MB / 222 MB |
+| Full image, on disk / compressed | 2 264 MB / 883 MB | 1 567 MB / 658 MB |
 
 ### Phase 2: `openinference`, `tvm`, `extproc` (about 2 weeks)
 

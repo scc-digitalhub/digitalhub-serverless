@@ -38,6 +38,7 @@ type Options struct {
 	// Address is where to listen, for example ":8080".
 	Address string
 	// MaxBodySize bounds a request body; a larger one is answered with 413.
+	// It is required: a body is read into memory to become an event.
 	MaxBodySize int64
 	Pipeline    pipeline.Pipeline
 	Logger      *slog.Logger
@@ -59,6 +60,9 @@ type Server struct {
 
 // New returns an interface that is not listening yet.
 func New(opts Options) (*Server, error) {
+	if opts.MaxBodySize <= 0 {
+		return nil, fmt.Errorf("http interface %q: MaxBodySize must be positive", opts.Name)
+	}
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
@@ -146,10 +150,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) (status int, requestBytes, responseBytes int64) {
 	var body []byte
 	if r.Body != nil && r.Body != http.NoBody {
-		reader := io.Reader(r.Body)
-		if s.opts.MaxBodySize > 0 {
-			reader = http.MaxBytesReader(w, r.Body, s.opts.MaxBodySize)
-		}
+		reader := http.MaxBytesReader(w, r.Body, s.opts.MaxBodySize)
 		var err error
 		if body, err = io.ReadAll(reader); err != nil {
 			var tooLarge *http.MaxBytesError
