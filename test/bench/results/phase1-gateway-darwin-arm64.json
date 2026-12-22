@@ -1,7 +1,7 @@
 {
   "target": "gateway",
   "label": "phase1-gateway-darwin-arm64",
-  "started": "2026-12-22T19:55:18Z",
+  "started": "2026-12-22T21:34:54Z",
   "machine": {
     "os": "darwin",
     "arch": "arm64",
@@ -23,12 +23,12 @@
       "workers": 2,
       "concurrency": 8,
       "body_bytes": 1024,
-      "requests": 260435,
-      "requests_per_sec": 26043.5,
+      "requests": 262090,
+      "requests_per_sec": 26209,
       "p50_ms": 0.283,
-      "p90_ms": 0.418,
-      "p99_ms": 0.609,
-      "max_ms": 2.263,
+      "p90_ms": 0.416,
+      "p99_ms": 0.585,
+      "max_ms": 2.402,
       "cpu_ms_per_request": 0.143
     },
     {
@@ -37,13 +37,13 @@
       "workers": 2,
       "concurrency": 8,
       "body_bytes": 1048576,
-      "requests": 5295,
-      "requests_per_sec": 529.5,
+      "requests": 5337,
+      "requests_per_sec": 533.7,
       "p50_ms": 14.754,
-      "p90_ms": 16.41,
-      "p99_ms": 21.224,
-      "max_ms": 28.921,
-      "cpu_ms_per_request": 6.155
+      "p90_ms": 16.033,
+      "p99_ms": 21.743,
+      "max_ms": 28.888,
+      "cpu_ms_per_request": 6.112
     },
     {
       "name": "http-json-1k",
@@ -51,42 +51,55 @@
       "workers": 2,
       "concurrency": 8,
       "body_bytes": 998,
-      "requests": 247564,
-      "requests_per_sec": 24756.4,
-      "p50_ms": 0.3,
-      "p90_ms": 0.431,
-      "p99_ms": 0.625,
-      "max_ms": 3.111,
-      "cpu_ms_per_request": 0.148
+      "requests": 250556,
+      "requests_per_sec": 25055.6,
+      "p50_ms": 0.298,
+      "p90_ms": 0.425,
+      "p99_ms": 0.602,
+      "max_ms": 1.87,
+      "cpu_ms_per_request": 0.147
     },
     {
       "name": "http-async-io",
       "description": "async handler awaiting 100 ms of simulated I/O",
       "workers": 2,
       "concurrency": 64,
-      "requests": 196,
-      "requests_per_sec": 19.6,
-      "p50_ms": 3252.679,
-      "p90_ms": 3263.07,
-      "p99_ms": 3266.166,
-      "max_ms": 3267.154,
-      "cpu_ms_per_request": 1.02
+      "requests": 198,
+      "requests_per_sec": 19.8,
+      "p50_ms": 3243.387,
+      "p90_ms": 3251.502,
+      "p99_ms": 3254.858,
+      "max_ms": 3255.108,
+      "cpu_ms_per_request": 0.808
+    },
+    {
+      "name": "http-async-io-c32",
+      "description": "async handler awaiting 100 ms of simulated I/O, each worker handling 32 calls at the same time",
+      "workers": 2,
+      "concurrency": 64,
+      "requests": 6272,
+      "requests_per_sec": 627.2,
+      "p50_ms": 102.159,
+      "p90_ms": 104.285,
+      "p99_ms": 106.917,
+      "max_ms": 109.317,
+      "cpu_ms_per_request": 0.175
     },
     {
       "name": "job-noop",
       "description": "wall time from start to exit of a job whose handler does nothing",
       "wall_seconds": [
-        0.126,
-        0.102,
+        0.098,
+        0.098,
         0.095
       ],
-      "median_wall_seconds": 0.102
+      "median_wall_seconds": 0.098
     },
     {
       "name": "idle-rss",
       "description": "resident memory of an idle service, each worker holding 500 MB allocated in init_context",
       "workers": 2,
-      "rss_mb": 1063.3,
+      "rss_mb": 1063.7,
       "processes": 3
     },
     {

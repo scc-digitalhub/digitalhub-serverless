@@ -49,8 +49,53 @@ def _read_input():
         return source.read()
 
 
+class _Loop(object):
+    """The one event loop of the job, made when something has to be awaited.
+
+    init_context and the handler share it: what an async init_context creates
+    on its loop, a session or a queue, still works in the handler, as it does
+    in a service."""
+
+    def __init__(self):
+        self._loop = None
+
+    def run(self, awaitable):
+        if self._loop is None:
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+        return self._loop.run_until_complete(awaitable)
+
+    def drain(self, items):
+        """Iterate a generator, plain or async, to its end."""
+        if inspect.isasyncgen(items):
+            async def consume():
+                async for _ in items:
+                    pass
+
+            self.run(consume())
+        else:
+            for _ in items:
+                pass
+
+    def close(self):
+        if self._loop is not None:
+            try:
+                self._loop.run_until_complete(self._loop.shutdown_asyncgens())
+            finally:
+                asyncio.set_event_loop(None)
+                self._loop.close()
+
+
 def run(handler_reference):
     """Run the job and return its exit status."""
+    loop = _Loop()
+    try:
+        return _run(handler_reference, loop)
+    finally:
+        loop.close()
+
+
+def _run(handler_reference, loop):
     logger = Logger()
     current_trace.set(loader.parse_traceparent(os.environ.get("TRACEPARENT")))
     trigger = TriggerInfo("job", os.environ.get("DH_INTERFACE_NAME", "job"))
@@ -60,7 +105,7 @@ def run(handler_reference):
         if init_context is not None:
             result = init_context(context)
             if inspect.isawaitable(result):
-                asyncio.run(_wait(result))
+                loop.run(result)
         body = _read_input()
     except Terminated:
         logger.error("Stopped during initialisation")
@@ -73,10 +118,10 @@ def run(handler_reference):
     try:
         output = handler(context, event)
         if inspect.isawaitable(output):
-            output = asyncio.run(_wait(output))
+            output = loop.run(output)
         if convert.is_stream(output):
-            for _ in output.body if isinstance(output, context.Response) else output:
-                pass  # a job has nobody to send a stream to: run it to the end
+            # a job has nobody to send a stream to: run it to the end
+            loop.drain(output.body if isinstance(output, context.Response) else output)
             return EXIT_OK
         status = convert.to_response(output)[0]
     except Terminated:
@@ -89,10 +134,6 @@ def run(handler_reference):
         logger.error("Handler returned status %d", status)
         return EXIT_FAILED
     return EXIT_OK
-
-
-async def _wait(awaitable):
-    return await awaitable
 
 
 def main(argv=None):

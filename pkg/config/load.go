@@ -29,6 +29,9 @@ const (
 	DefaultHealthAddress = ":8082"
 	DefaultHTTPPort      = 8080
 	DefaultMaxBodySize   = 4 << 20
+	// MaxEventBodySize is the largest body an event can carry to a worker: a
+	// frame of the worker protocol, less the room of its header.
+	MaxEventBodySize = (64 - 1) << 20
 )
 
 var compiled = sync.OnceValues(func() (*jsonschema.Schema, error) {
@@ -186,6 +189,13 @@ func override(asJSON []byte, getenv func(string) string) ([]byte, error) {
 		log["level"] = strings.ToLower(level)
 		raw["log"], changed = log, true
 	}
+	if value := getenv("DH_METRICS_PROMETHEUS"); value != "" {
+		enabled, err := strconv.ParseBool(value)
+		if err != nil {
+			return nil, fmt.Errorf("DH_METRICS_PROMETHEUS must be true or false, got %q", value)
+		}
+		raw["metrics"], changed = map[string]any{"prometheus": enabled}, true
+	}
 	if !changed {
 		return asJSON, nil
 	}
@@ -213,6 +223,18 @@ func (c *Config) applyDefaults() error {
 			return fmt.Errorf("invalid configuration:\n  at /interfaces/%d: the name %q is used by another interface", index, iface.Name)
 		}
 		names[iface.Name] = true
+		// an http body reaches a worker as one frame
+		eventPath := c.Workload.Kind == KindPython || c.Workload.Kind == KindWorker
+		if iface.Kind == InterfaceHTTP && eventPath {
+			var attributes HTTPInterface
+			if err := iface.Decode(&attributes); err != nil {
+				return fmt.Errorf("invalid configuration:\n  at /interfaces/%d: %w", index, err)
+			}
+			if attributes.MaxBodySize != nil && *attributes.MaxBodySize > MaxEventBodySize {
+				return fmt.Errorf("invalid configuration:\n  at /interfaces/%d/maxBodySize: %d bytes is more than a worker can be sent, at most %d (63Mi)",
+					index, *attributes.MaxBodySize, MaxEventBodySize)
+			}
+		}
 	}
 	return nil
 }

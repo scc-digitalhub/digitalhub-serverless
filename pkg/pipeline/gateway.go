@@ -145,6 +145,16 @@ func (g *Gateway) admit(ctx context.Context, wait bool) error {
 	}
 }
 
+// queueDeadline is until when a call that began at begin may wait for
+// capacity: the queue timeout bounds the wait for admission and, after it,
+// the wait inside the workload, for a worker that is busy or coming back.
+func (g *Gateway) queueDeadline(begin time.Time, wait bool) time.Time {
+	if !wait || g.opts.QueueTimeout <= 0 {
+		return begin
+	}
+	return begin.Add(g.opts.QueueTimeout)
+}
+
 func (g *Gateway) release() {
 	if g.slots != nil {
 		<-g.slots
@@ -190,6 +200,7 @@ func (g *Gateway) invoke(ctx context.Context, call Call, ev *core.Event, wait bo
 	if g.opts.Timeout > 0 {
 		callCtx, cancel = context.WithTimeout(ctx, g.opts.Timeout)
 	}
+	callCtx = core.WithQueueDeadline(callCtx, g.queueDeadline(begin, wait))
 	upstreamBegin := time.Now()
 	response, err := g.workload.Invoke(callCtx, ev)
 	if err != nil {
@@ -272,6 +283,7 @@ func (g *Gateway) Stream(ctx context.Context, call Call, fn func(ctx context.Con
 		callCtx, cancel = context.WithTimeout(ctx, g.opts.Timeout)
 		defer cancel()
 	}
+	callCtx = core.WithQueueDeadline(callCtx, g.queueDeadline(begin, true))
 	upstreamBegin := time.Now()
 	status, err := fn(callCtx)
 	if err != nil {

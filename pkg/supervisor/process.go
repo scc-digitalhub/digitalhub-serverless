@@ -65,12 +65,19 @@ func Start(spec Spec) (*Process, error) {
 		cmd.Stderr = os.Stderr
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	// The process is recorded as ours before the reaper of orphans can look
+	// at it: a child that exits at once must still be left to its owner.
+	reaping.RLock()
+	err = cmd.Start()
+	if err == nil {
+		started.Store(cmd.Process.Pid, struct{}{})
+	}
+	reaping.RUnlock()
+	if err != nil {
 		return nil, err
 	}
 	p := &Process{cmd: cmd, done: make(chan struct{})}
 	pid := cmd.Process.Pid
-	started.Store(pid, struct{}{})
 	go func() {
 		err := cmd.Wait()
 		started.Delete(pid)
@@ -82,8 +89,13 @@ func Start(spec Spec) (*Process, error) {
 	return p, nil
 }
 
-// started holds the pids of the running processes this package started.
+// started holds the pids of the processes this package started and has not
+// collected yet.
 var started sync.Map
+
+// reaping orders the start of a process, which takes it for reading, and a
+// pass of the reaper of orphans, which takes it for writing.
+var reaping sync.RWMutex
 
 func isStarted(pid int) bool {
 	_, found := started.Load(pid)

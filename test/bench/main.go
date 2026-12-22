@@ -127,7 +127,8 @@ type loadScenario struct {
 	name, description string
 	handler           string
 	workers           int
-	concurrency       int
+	concurrency       int // connections of the client
+	perWorker         int // calls a worker handles at the same time; 0 for the default
 	contentType       string
 	body              []byte
 }
@@ -221,6 +222,12 @@ func main() {
 			return r.load(loadScenario{
 				name: "http-async-io", description: "async handler awaiting 100 ms of simulated I/O",
 				handler: "bench_async:handler", workers: 2, concurrency: 64,
+			})
+		}},
+		{"http-async-io-c32", []harness.Target{harness.TargetGateway}, func() ScenarioResult {
+			return r.load(loadScenario{
+				name: "http-async-io-c32", description: "async handler awaiting 100 ms of simulated I/O, each worker handling 32 calls at the same time",
+				handler: "bench_async:handler", workers: 2, concurrency: 64, perWorker: 32,
 			})
 		}},
 		{"openinference-rest", function, func() ScenarioResult { return r.openInference(false) }},
@@ -331,7 +338,7 @@ func (r *runner) load(s loadScenario) ScenarioResult {
 		Name: s.name, Description: s.description,
 		Workers: s.workers, Concurrency: s.concurrency, BodyBytes: len(s.body),
 	}
-	instance, err := r.start(s.name, harness.Function{Handler: s.handler, Kind: harness.KindHTTP, Workers: s.workers})
+	instance, err := r.start(s.name, harness.Function{Handler: s.handler, Kind: harness.KindHTTP, Workers: s.workers, Concurrency: s.perWorker})
 	if err != nil {
 		result.Error = err.Error()
 		return result

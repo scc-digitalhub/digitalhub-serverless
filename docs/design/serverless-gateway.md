@@ -433,6 +433,7 @@ var (
     ErrTimeout  = errors.New("gateway: deadline exceeded")           // 504 / DEADLINE_EXCEEDED
     ErrUpstream = errors.New("gateway: workload unreachable or died") // 502 / UNAVAILABLE
     ErrShutdown = errors.New("gateway: shutting down")               // 503 / UNAVAILABLE
+    ErrTooLarge = errors.New("gateway: event too large")              // 413 / RESOURCE_EXHAUSTED
 )
 ```
 
@@ -478,14 +479,18 @@ For each call the pipeline does, in order:
    `workers × concurrency`. For `server` workloads the default is **unlimited**, because
    such servers queue and batch on their own (a limit in front of an LLM server would
    defeat its batching). Waiting is bounded by `queueTimeout` (default 10 s); then
-   `ErrBusy`.
+   `ErrBusy`. The bound is one for the whole wait: the time left after admission is given
+   to the workload as a queue deadline, and the worker pool honours it while it waits for
+   a free worker. That wait happens when a caller gave up on a plain handler that goes on
+   running, or when a worker is restarting. If no worker is ready at all when the deadline
+   passes, the error is `ErrUpstream`.
 2. **Deadline.** Optional per-call timeout; client cancellation is propagated to the
    workload (`cancel` frame, closed upstream request, cancelled gRPC stream).
 3. **Telemetry.** One server span and the metrics of section 6.10; trace context injected
    into the call to the workload.
 4. **Access log.** One structured line per call with total and workload duration.
 5. **Error attribution.** Errors produced by the gateway use the statuses of section 6.4
-   and carry `X-DH-Gateway-Error: busy|timeout|upstream|shutdown` (gRPC: the same value in
+   and carry `X-DH-Gateway-Error: busy|timeout|upstream|shutdown|too_large` (gRPC: the same value in
    a trailer). A status produced by the workload is relayed untouched. This keeps "the
    gateway failed" distinguishable from "the workload answered with an error".
 6. **Content capture** (opt-in, `OTEL_TRACING_CONTENT`): request and response bodies as
@@ -534,13 +539,17 @@ uint32 header length | uint32 body length | header (JSON object, UTF-8) | body (
 ```
 
 The header is small metadata; the body is the payload as is. Unknown header keys are
-ignored. Default maximum frame size: 64 MiB.
+ignored. Default maximum frame size: 64 MiB, of which 1 MiB is the room of the header. The
+gateway announces the limit in `hello` and neither side sends a frame over it: an event
+whose body does not fit is refused with `ErrTooLarge` (`maxBodySize` of an `http`
+interface is capped at 63 MiB for this reason), and an answer that does not fit becomes an
+`error` for that event only.
 
 Gateway → worker:
 
 | `t` | Header fields | Body | Meaning |
 |---|---|---|---|
-| `hello` | `v` (protocol version), `worker_id` | – | first frame |
+| `hello` | `v` (protocol version), `worker_id`, `max_frame` | – | first frame |
 | `event` | `id`, `kind`, `name`, `method`, `path`, `url`, `headers`, `fields`, `content_type`, `ts`, `traceparent` | event body | event |
 | `cancel` | `id` | – | best effort |
 | `drain` | | – | stop taking new events |
@@ -673,7 +682,8 @@ handler:handler`. It does, in one process:
 1. import the handler module (failure: exit 2);
 2. build `context`; call `init_context(context)` if defined (failure: exit 2);
 3. call `handler(context, event)` once. `event` is a job event: `trigger.kind == "job"`,
-   empty body. `async def` handlers are run with `asyncio.run`;
+   empty body. An `async def` handler runs on the same event loop as an async
+   `init_context`, as it does in a service;
 4. exit 0, or 1 if the handler raised or returned a status outside 2xx.
 
 SIGTERM is turned into an exception in the main thread, so `finally` blocks run; Core's
@@ -1058,7 +1068,8 @@ drainTimeout: 20s
   startup with exit 125. `dhgateway validate` runs the same checks without starting
   anything, for use in Core's tests.
 - Environment overrides for standalone use: `DH_CONFIG`, `DH_HANDLER`, `DH_UPSTREAM`,
-  `DH_HTTP_PORT`, `DH_WORKERS`, `DH_HEALTH_ADDR`, `DH_LOG_LEVEL`, `DH_PYTHON`.
+  `DH_HTTP_PORT`, `DH_WORKERS`, `DH_HEALTH_ADDR`, `DH_LOG_LEVEL`, `DH_METRICS_PROMETHEUS`,
+  `DH_PYTHON`. The log level also reaches the Python processes.
 - With no config file: `DH_HANDLER` set starts a Python function on an `http` interface;
   `DH_UPSTREAM` set starts a pass-through `http` interface.
 
@@ -1097,7 +1108,7 @@ drainTimeout: 20s
 | token usage by `gen_ai.token.type` | histogram (`openai`); metric name as in the pinned convention |
 | `dh.gateway.upstream.duration` | histogram, time spent in the workload |
 | `dh.gateway.wait.duration` | histogram, time waiting for admission |
-| `dh.gateway.rejected` | counter, by reason (`busy`, `timeout`, `upstream`, `shutdown`) |
+| `dh.gateway.rejected` | counter, by reason (`busy`, `timeout`, `upstream`, `shutdown`, `too_large`) |
 | `dh.gateway.observe.skipped` | counter, bodies that could not be observed |
 | `dh.events.dropped` | counter, media frames dropped |
 | `dh.job.duration` | histogram, with the exit code |
@@ -1275,8 +1286,8 @@ its `http` and `openai` parts can be done before phases 2 and 3.
       end to end against a stand-in collector over OTLP/HTTP; OTLP/gRPC is wired the
       same way and has not been exercised.
 - [x] `pkg/supervisor`: prepare step, managed children, signals, restart with backoff,
-      exit codes. Reaping of orphans is written for Linux and compiles; it has not run
-      under a real workload that leaves orphans.
+      exit codes, reaping of orphans. The reaping is tested on Linux, in a container,
+      with children that exit at once while orphans come and go.
 - [x] `pkg/workload/worker`: codec, managed pool, readiness gates, cancel, drain, stop.
 - [x] `py/dhserverless`: `worker` (sync and async), `job`, types, conversion, logger,
       trace context, `context.worker_id`. `pytest` suite; codec round trip against the Go
@@ -1297,12 +1308,13 @@ Measured on the reference laptop, same scenarios as the baseline of phase 0
 
 | Scenario | Today's processor | Gateway |
 |---|---|---|
-| HTTP echo 1 KB, 2 workers | 17 303 req/s, 0.165 CPU ms/req | 26 044 req/s, 0.143 CPU ms/req |
-| HTTP echo 1 MB, 2 workers | 179 req/s, 13.7 CPU ms/req | 530 req/s, 6.2 CPU ms/req |
-| HTTP JSON 1 KB | 16 837 req/s | 24 756 req/s |
-| Async handler awaiting 100 ms, `concurrency` 1 | 19.6 req/s | 19.6 req/s |
+| HTTP echo 1 KB, 2 workers | 17 303 req/s, 0.165 CPU ms/req | 26 209 req/s, 0.143 CPU ms/req |
+| HTTP echo 1 MB, 2 workers | 179 req/s, 13.7 CPU ms/req | 534 req/s, 6.1 CPU ms/req |
+| HTTP JSON 1 KB | 16 837 req/s | 25 056 req/s |
+| Async handler awaiting 100 ms, one call at a time per process | 19.6 req/s | 19.8 req/s |
+| The same with `concurrency` 32 | no such setting | 627 req/s, p50 102 ms |
 | No-op job, start to exit | 16.2 s | 0.10 s |
-| Idle, 2 workers × 500 MB | 1 096 MB | 1 063 MB |
+| Idle, 2 workers × 500 MB | 1 096 MB | 1 064 MB |
 | Stripped binary | 70.8 MB | 18.3 MB |
 | Layer image, on disk / compressed | 303 MB / 237 MB | 252 MB / 222 MB |
 

@@ -56,6 +56,9 @@ type Function struct {
 	Kind    Kind
 	// Workers is the number of Python processes. Default 1.
 	Workers int
+	// Concurrency is the number of calls a process handles at the same time.
+	// Default 1. Today's processor has no such setting and ignores it.
+	Concurrency int
 	// QueueTimeout is how long a request waits for a free worker before it is
 	// rejected. Zero keeps the target's default (10 s).
 	QueueTimeout time.Duration
@@ -249,6 +252,9 @@ func startGateway(opts Options, fn Function) (*Instance, error) {
 		iface["port"] = port
 		instance.URL = fmt.Sprintf("http://127.0.0.1:%d", port)
 		workload["workers"] = fn.Workers
+		if fn.Concurrency > 1 {
+			workload["concurrency"] = fn.Concurrency
+		}
 		if fn.QueueTimeout > 0 {
 			workload["queueTimeout"] = fn.QueueTimeout.String()
 		}

@@ -290,3 +290,43 @@ func TestStreamPath(t *testing.T) {
 		t.Errorf("Expected a timeout on the stream path, got %v", err)
 	}
 }
+
+func TestTheQueueDeadlineReachesTheWorkload(t *testing.T) {
+	var deadline time.Time
+	var bounded bool
+	gateway := newGateway(t, &fakeWorkload{invoke: func(ctx context.Context, _ *core.Event) (*core.Response, error) {
+		deadline, bounded = core.QueueDeadline(ctx)
+		return &core.Response{StatusCode: 200}, nil
+	}}, Options{QueueTimeout: 2 * time.Second})
+
+	begin := time.Now()
+	if _, err := gateway.Invoke(context.Background(), testCall, &core.Event{}); err != nil {
+		t.Fatal(err)
+	}
+	if !bounded || deadline.Before(begin.Add(1900*time.Millisecond)) || deadline.After(time.Now().Add(2*time.Second)) {
+		t.Errorf("Invoke: expected a queue deadline 2 s after the start of the call, got %v (%v)", deadline.Sub(begin), bounded)
+	}
+	// a call that must not wait gives the workload no time to queue it either
+	if _, err := gateway.TryInvoke(context.Background(), testCall, &core.Event{}); err != nil {
+		t.Fatal(err)
+	}
+	if !bounded || deadline.After(time.Now()) {
+		t.Errorf("TryInvoke: expected a queue deadline that has passed, got %v", time.Until(deadline))
+	}
+}
+
+// busyWorkload honours the queue deadline as a pool does.
+func TestBusyFromTheWorkloadIsCountedAsARejection(t *testing.T) {
+	gateway := newGateway(t, &fakeWorkload{invoke: func(ctx context.Context, _ *core.Event) (*core.Response, error) {
+		deadline, _ := core.QueueDeadline(ctx)
+		time.Sleep(time.Until(deadline))
+		return nil, core.ErrBusy
+	}}, Options{QueueTimeout: 100 * time.Millisecond})
+	begin := time.Now()
+	if _, err := gateway.Invoke(context.Background(), testCall, &core.Event{}); !errors.Is(err, core.ErrBusy) {
+		t.Errorf("Expected busy, got %v", err)
+	}
+	if waited := time.Since(begin); waited < 90*time.Millisecond || waited > time.Second {
+		t.Errorf("Expected to wait the queue timeout, waited %s", waited)
+	}
+}

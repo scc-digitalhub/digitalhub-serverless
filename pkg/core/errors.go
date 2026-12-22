@@ -23,6 +23,8 @@ var (
 	ErrUpstream = errors.New("gateway: workload unreachable or died")
 	// ErrShutdown: the gateway is draining.
 	ErrShutdown = errors.New("gateway: shutting down")
+	// ErrTooLarge: the event does not fit what the workload can be sent.
+	ErrTooLarge = errors.New("gateway: event too large")
 	// ErrUnsupported: the workload has no event path. It is a configuration
 	// error that validation rejects at startup; it does not reach clients.
 	ErrUnsupported = errors.New("gateway: workload does not accept events")
@@ -44,6 +46,8 @@ func Reason(err error) string {
 		return "upstream"
 	case errors.Is(err, ErrShutdown):
 		return "shutdown"
+	case errors.Is(err, ErrTooLarge):
+		return "too_large"
 	default:
 		return ""
 	}
@@ -58,6 +62,8 @@ func HTTPStatus(err error) int {
 		return http.StatusGatewayTimeout
 	case "upstream":
 		return http.StatusBadGateway
+	case "too_large":
+		return http.StatusRequestEntityTooLarge
 	default:
 		return http.StatusInternalServerError
 	}
@@ -66,7 +72,7 @@ func HTTPStatus(err error) int {
 // GRPCCode returns the gRPC status code for an error returned by a call.
 func GRPCCode(err error) codes.Code {
 	switch Reason(err) {
-	case "busy":
+	case "busy", "too_large":
 		return codes.ResourceExhausted
 	case "timeout":
 		return codes.DeadlineExceeded

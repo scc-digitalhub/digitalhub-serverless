@@ -25,6 +25,7 @@ func TestErrorMapping(t *testing.T) {
 		{context.DeadlineExceeded, "timeout", http.StatusGatewayTimeout, codes.DeadlineExceeded},
 		{ErrUpstream, "upstream", http.StatusBadGateway, codes.Unavailable},
 		{ErrShutdown, "shutdown", http.StatusServiceUnavailable, codes.Unavailable},
+		{ErrTooLarge, "too_large", http.StatusRequestEntityTooLarge, codes.ResourceExhausted},
 		{fmt.Errorf("worker 1: %w", ErrUpstream), "upstream", http.StatusBadGateway, codes.Unavailable},
 		{errors.New("something else"), "", http.StatusInternalServerError, codes.Internal},
 	} {

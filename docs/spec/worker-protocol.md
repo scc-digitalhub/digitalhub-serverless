@@ -42,8 +42,11 @@ of the worker are not part of the protocol: the worker logs there.
   does not know are ignored; this is how the protocol grows without a new version.
 - The body is the payload as it is: never base64, never re-encoded. A frame type without
   a payload has body length 0.
-- Limits: header at most 1 MiB; header plus body at most 64 MiB by default
-  (`maxFrameSize`). A receiver that gets a larger frame closes the connection.
+- Limits: header at most 1 MiB; header plus body at most 64 MiB by default. The gateway
+  announces its limit in `hello` (`max_frame`), and a body may be at most that limit less
+  1 MiB. Neither side sends a larger frame: the gateway refuses the event, the worker
+  answers the event with `error`. A receiver that gets a larger frame all the same closes
+  the connection.
 - The JSON text of a header is not canonical. Two encodings of the same object are the
   same frame.
 
@@ -92,6 +95,7 @@ gateway                                   worker
 | `t` | `"hello"` | |
 | `v` | integer | protocol version of the gateway: `1` |
 | `worker_id` | integer | index of this worker in the pool, from 0 |
+| `max_frame` | integer | largest frame, header plus body, either side may send; 64 MiB when absent |
 
 ### `event`
 

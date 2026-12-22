@@ -293,3 +293,131 @@ func TestPoolCloseStopsTheWorkers(t *testing.T) {
 		t.Errorf("Expected a shutdown error after Close, got %v", err)
 	}
 }
+
+// sleepEvent is a call to a plain handler that sleeps and cannot be cancelled.
+func sleepEvent(seconds float64) *core.Event {
+	ev := event("/sleep")
+	ev.Fields = map[string]any{"seconds": seconds}
+	return ev
+}
+
+func TestPoolBoundsTheWaitForABusyWorker(t *testing.T) {
+	pool := startPool(t, "sample:handler", nil)
+
+	// the caller gives up on a 2 s call after 200 ms: the worker stays busy
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := pool.Invoke(ctx, sleepEvent(2)); !errors.Is(err, core.ErrTimeout) {
+		t.Fatalf("Expected a timeout, got %v", err)
+	}
+
+	// a call that may queue for 300 ms is rejected as busy when they pass
+	begin := time.Now()
+	queued := core.WithQueueDeadline(context.Background(), begin.Add(300*time.Millisecond))
+	if _, err := pool.Invoke(queued, event("/")); !errors.Is(err, core.ErrBusy) {
+		t.Fatalf("Expected busy at the queue deadline, got %v", err)
+	}
+	if waited := time.Since(begin); waited < 250*time.Millisecond || waited > time.Second {
+		t.Errorf("Expected to wait about 300 ms, waited %s", waited)
+	}
+
+	// a call that may not wait is rejected at once
+	begin = time.Now()
+	if _, err := pool.Invoke(core.WithQueueDeadline(context.Background(), begin), event("/")); !errors.Is(err, core.ErrBusy) {
+		t.Fatalf("Expected busy without waiting, got %v", err)
+	}
+	if waited := time.Since(begin); waited > 200*time.Millisecond {
+		t.Errorf("Expected no wait, waited %s", waited)
+	}
+
+	// a call that may queue long enough is served when the worker is free
+	patient := core.WithQueueDeadline(context.Background(), time.Now().Add(10*time.Second))
+	if response, err := pool.Invoke(patient, event("/")); err != nil || response.StatusCode != 200 {
+		t.Errorf("Expected the patient call to be served: %+v, %v", response, err)
+	}
+}
+
+func TestPoolRejectsACallWhenNoWorkerIsReady(t *testing.T) {
+	exited := make(chan struct{}, 1)
+	pool := startPool(t, "sample:handler", func(o *Options) {
+		o.Restart = false
+		o.OnExit = func(int, int) { exited <- struct{}{} }
+	})
+	syscall.Kill(pool.Pids()[0], syscall.SIGKILL) // nolint: errcheck
+	<-exited
+	begin := time.Now()
+	ctx := core.WithQueueDeadline(context.Background(), begin.Add(200*time.Millisecond))
+	if _, err := pool.Invoke(ctx, event("/")); !errors.Is(err, core.ErrUpstream) {
+		t.Errorf("Expected an upstream error when no worker is ready, got %v", err)
+	}
+	if waited := time.Since(begin); waited > 2*time.Second {
+		t.Errorf("The call hung for %s", waited)
+	}
+}
+
+func TestPoolKeepsBodiesWithinAFrame(t *testing.T) {
+	// a frame of 1 MiB + 8 KiB leaves 8 KiB for a body
+	pool := startPool(t, "sample:handler", func(o *Options) { o.MaxFrameSize = MaxHeaderSize + 8*1024 })
+
+	large := event("/")
+	large.Body = make([]byte, 9*1024)
+	if _, err := pool.Invoke(context.Background(), large); !errors.Is(err, core.ErrTooLarge) {
+		t.Errorf("Expected a request body over the limit to be refused, got %v", err)
+	}
+
+	// an answer over the limit is an error of that call only
+	big := event("/big")
+	big.Fields = map[string]any{"n": 20000}
+	response := invoke(t, pool, big)
+	if response.StatusCode != 500 || !strings.Contains(string(response.Body), "does not fit a frame") {
+		t.Errorf("Expected a 500 naming the limit, got %d %.120s", response.StatusCode, response.Body)
+	}
+	pids := pool.Pids()
+	fits := event("/big")
+	fits.Fields = map[string]any{"n": 8000}
+	if response := invoke(t, pool, fits); response.StatusCode != 200 || len(response.Body) != 8000 {
+		t.Errorf("Expected the worker to go on: %d, %d bytes", response.StatusCode, len(response.Body))
+	}
+	if again := pool.Pids(); len(again) != 1 || again[0] != pids[0] {
+		t.Errorf("The worker was replaced: had %v, have %v", pids, again)
+	}
+}
+
+func TestPoolDoesNotRestartAWorkerAfterClose(t *testing.T) {
+	pool := startPool(t, "sample:handler", func(o *Options) { o.Workers = 2 })
+	for _, pid := range pool.Pids() {
+		syscall.Kill(pid, syscall.SIGKILL) // nolint: errcheck
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool.Close(ctx) // nolint: errcheck
+	// the restarts that were on their way must find the pool closed
+	time.Sleep(1500 * time.Millisecond)
+	if pids := pool.Pids(); len(pids) != 0 {
+		t.Errorf("Workers were started after Close: %v", pids)
+		for _, pid := range pids {
+			syscall.Kill(pid, syscall.SIGKILL) // nolint: errcheck
+		}
+	}
+}
+
+func TestPoolReportsWhenItsProcessesAreStarted(t *testing.T) {
+	var order []string
+	var mu sync.Mutex
+	startPool(t, "sample:handler", func(o *Options) {
+		o.Workers = 2
+		o.OnStarted = func() { mu.Lock(); order = append(order, "started"); mu.Unlock() }
+		o.OnState = func(s State) {
+			if s.Ready == s.Total {
+				mu.Lock()
+				order = append(order, "ready")
+				mu.Unlock()
+			}
+		}
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) < 2 || order[0] != "started" {
+		t.Errorf("Expected started before ready, got %v", order)
+	}
+}

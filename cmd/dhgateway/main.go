@@ -228,7 +228,8 @@ func runJob(ctx context.Context, cfg *config.Config, env []string, gates *obs.Ga
 	}
 	switch cfg.Workload.Kind {
 	case config.KindPython:
-		opts.Env = worker.PythonEnv(env)
+		// the function logs at the level of the gateway
+		opts.Env = supervisor.SetEnv(worker.PythonEnv(env), "DH_LOG_LEVEL", cfg.Log.Level)
 		opts.Argv = worker.PythonJobCommand(opts.Env, cfg.Workload.Handler)
 	default:
 		opts.Env, opts.Argv = env, cfg.Workload.Command
@@ -242,7 +243,8 @@ func runJob(ctx context.Context, cfg *config.Config, env []string, gates *obs.Ga
 
 func runService(ctx context.Context, cfg *config.Config, env []string, gates *obs.Gates, logger *slog.Logger) int {
 	workload := cfg.Workload
-	env = worker.PythonEnv(env)
+	// the function logs at the level of the gateway
+	env = supervisor.SetEnv(worker.PythonEnv(env), "DH_LOG_LEVEL", cfg.Log.Level)
 	// fatal receives the exit code of the gateway when it cannot go on
 	fatal := make(chan int, 1)
 	pool := worker.NewPool(worker.Options{
@@ -252,6 +254,7 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 		InitTimeout: workload.InitTimeout.Or(0),
 		Restart:     workload.Restart != "never",
 		Logger:      logger,
+		OnStarted:   func() { gates.Set(obs.GateStarted, obs.GatePassed, "") },
 		OnState: func(state worker.State) {
 			switch {
 			case state.Ready == state.Total:
@@ -285,7 +288,6 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 	}
 	started := make(chan error, 1)
 	go func() { started <- pool.Start(ctx) }()
-	gates.Set(obs.GateStarted, obs.GatePassed, "")
 	if err := <-started; err != nil {
 		closePool()
 		var initErr *worker.InitError

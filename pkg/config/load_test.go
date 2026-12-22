@@ -95,7 +95,6 @@ func TestParseReportsProblemsAPersonCanActOn(t *testing.T) {
 		"python-unknown-key.yaml":              "at /workload: additional properties 'maxWorkers' not allowed",
 		"bad-port.yaml":                        "at /interfaces/0/port: maximum",
 		"matrix-server-with-events.yaml":       "at /interfaces/0/kind: value must be one of",
-		"previous-function-format.yaml":        "additional properties 'apiVersion', 'kind', 'spec' not allowed",
 		"interface-attributes-wrapper.yaml":    "additional properties 'attributes' not allowed",
 		"matrix-job-with-other-interface.yaml": "at /interfaces: maxItems",
 	} {
@@ -110,6 +109,34 @@ func TestParseReportsProblemsAPersonCanActOn(t *testing.T) {
 	}
 }
 
+func TestParseNamesEveryUnknownProperty(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "invalid", "previous-function-format.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Parse(data, noEnv)
+	if err == nil {
+		t.Fatal("Expected an error")
+	}
+	// the validator names the properties in no fixed order
+	for _, name := range []string{"'apiVersion'", "'kind'", "'spec'", "not allowed"} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("Expected the error to name %s, got: %v", name, err)
+		}
+	}
+}
+
+func TestParseCapsTheBodySizeOfEvents(t *testing.T) {
+	config := "version: 1\nworkload: {kind: python, handler: 'h:h'}\ninterfaces: [{kind: http, maxBodySize: SIZE}]\n"
+	if _, err := Parse([]byte(strings.Replace(config, "SIZE", "63Mi", 1)), noEnv); err != nil {
+		t.Errorf("63Mi fits a frame: %v", err)
+	}
+	_, err := Parse([]byte(strings.Replace(config, "SIZE", "200Mi", 1)), noEnv)
+	if err == nil || !strings.Contains(err.Error(), "/interfaces/0/maxBodySize") {
+		t.Errorf("Expected 200Mi to be refused for a worker, got: %v", err)
+	}
+}
+
 func TestParseRejectsDuplicateInterfaceNames(t *testing.T) {
 	_, err := Parse([]byte("version: 1\nworkload: {kind: python, handler: 'h:h'}\ninterfaces: [{kind: http}, {kind: http, port: 8081}]\n"), noEnv)
 	if err == nil || !strings.Contains(err.Error(), "used by another interface") {
@@ -118,7 +145,8 @@ func TestParseRejectsDuplicateInterfaceNames(t *testing.T) {
 }
 
 func TestEnvironmentOverrides(t *testing.T) {
-	env := map[string]string{"DH_HANDLER": "other:run", "DH_WORKERS": "3", "DH_HTTP_PORT": "9090", "DH_HEALTH_ADDR": "127.0.0.1:9999", "DH_LOG_LEVEL": "DEBUG"}
+	env := map[string]string{"DH_HANDLER": "other:run", "DH_WORKERS": "3", "DH_HTTP_PORT": "9090", "DH_HEALTH_ADDR": "127.0.0.1:9999",
+		"DH_LOG_LEVEL": "DEBUG", "DH_METRICS_PROMETHEUS": "true"}
 	config, err := Parse([]byte("version: 1\nworkload: {kind: python, handler: 'handler:handler'}\ninterfaces: [{kind: http}]\n"),
 		func(name string) string { return env[name] })
 	if err != nil {
@@ -127,12 +155,16 @@ func TestEnvironmentOverrides(t *testing.T) {
 	var http HTTPInterface
 	config.Interfaces[0].Decode(&http) // nolint: errcheck
 	if config.Workload.Handler != "other:run" || config.Workload.Workers != 3 || http.Port != 9090 ||
-		config.Health.Address != "127.0.0.1:9999" || config.Log.Level != "debug" {
+		config.Health.Address != "127.0.0.1:9999" || config.Log.Level != "debug" || !config.Metrics.Prometheus {
 		t.Errorf("Overrides not applied: %+v, port %d", config, http.Port)
 	}
 	if _, err := Parse([]byte("version: 1\nworkload: {kind: python, handler: 'h:h'}\ninterfaces: [{kind: http}]\n"),
 		func(name string) string { return map[string]string{"DH_WORKERS": "many"}[name] }); err == nil {
 		t.Error("Expected an error for a non-numeric DH_WORKERS")
+	}
+	if _, err := Parse([]byte("version: 1\nworkload: {kind: python, handler: 'h:h'}\ninterfaces: [{kind: http}]\n"),
+		func(name string) string { return map[string]string{"DH_METRICS_PROMETHEUS": "maybe"}[name] }); err == nil {
+		t.Error("Expected an error for a DH_METRICS_PROMETHEUS that is not a boolean")
 	}
 }
 

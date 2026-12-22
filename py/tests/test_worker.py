@@ -19,9 +19,10 @@ from dhserverless import protocol
 class Gateway(object):
     """The gateway side of the protocol, for tests."""
 
-    def __init__(self, handler, concurrency=1):
+    def __init__(self, handler, concurrency=1, hello=None, **environment_changes):
         ours, theirs = socket.socketpair()
         environment = dict(os.environ, PYTHONPATH=os.pathsep.join([PACKAGE_ROOT, HANDLERS]))
+        environment.update(environment_changes)
         self.process = subprocess.Popen(
             [sys.executable, "-u", "-m", "dhserverless.worker", "--handler", handler, "--fd", str(theirs.fileno()),
              "--concurrency", str(concurrency)],
@@ -30,7 +31,7 @@ class Gateway(object):
         theirs.close()
         self.socket = ours
         self.socket.settimeout(20)
-        self.send({"t": "hello", "v": 1, "worker_id": 0})
+        self.send(dict({"t": "hello", "v": 1, "worker_id": 0}, **(hello or {})))
 
     def send(self, header, body=b""):
         self.socket.sendall(protocol.encode(header, body))
@@ -203,3 +204,36 @@ def test_the_end_of_the_connection_stops_the_worker(gateway):
     worker.receive_until("ready")
     worker.socket.close()
     assert worker.process.wait(timeout=20) == 0
+
+
+@pytest.mark.parametrize("handler,concurrency", [("sample:handler", 1), ("sample:handler", 2)])
+def test_an_answer_over_the_frame_limit_becomes_an_error(gateway, handler, concurrency):
+    # the gateway announces its limit in hello: here a body of at most 4096 bytes
+    worker = gateway(handler, concurrency=concurrency, hello={"max_frame": (1 << 20) + 4096})
+    worker.receive_until("ready")
+    worker.event("big", path="/big", fields={"n": 10000})
+    header, _ = worker.receive_until("error")
+    assert header["id"] == "big" and "does not fit a frame" in header["message"]
+    # the connection is intact and the worker goes on
+    worker.event("small", path="/big", fields={"n": 4096})
+    header, body = worker.receive_until("response")
+    assert header["id"] == "small" and len(body) == 4096
+    assert worker.stop()[0] == 0
+
+
+def test_an_async_function_keeps_the_loop_of_init_context(gateway):
+    worker = gateway("async_loop:handler")
+    worker.receive_until("ready")
+    worker.event("1")
+    assert worker.receive_until("response")[1] == b"made in init_context|same loop: True|closed: False"
+    worker.stop()
+
+
+def test_exit_handlers_of_the_function_run_when_the_worker_stops(gateway, tmp_path):
+    marker = tmp_path / "marker"
+    for concurrency in (1, 2):  # the blocking and the asyncio way of serving
+        worker = gateway("exit_hook:handler", concurrency=concurrency, EXIT_MARKER=str(marker))
+        worker.receive_until("ready")
+        assert worker.stop()[0] == 0
+        assert marker.read_text() == "exit handler ran"
+        marker.unlink()

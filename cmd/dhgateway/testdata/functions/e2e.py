@@ -20,6 +20,9 @@ def handler(context, event):
     if event.path == "/slow":
         time.sleep(float(event.fields.get("seconds", 1)))
         return "slow done"
+    if event.path == "/debug":
+        context.logger.debug_with("e2e debug line", marker=event.fields.get("marker", ""))
+        return "logged"
     if event.path == "/log":
         context.logger.info_with("e2e log line", marker=event.fields.get("marker", ""))
         return "logged"

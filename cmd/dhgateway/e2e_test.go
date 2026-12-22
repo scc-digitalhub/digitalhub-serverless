@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -54,12 +55,30 @@ func freePort(t *testing.T) int {
 	return listener.Addr().(*net.TCPAddr).Port
 }
 
+// syncBuffer collects the output of the gateway while the test reads it.
+type syncBuffer struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.String()
+}
+
 // gateway is a running dhgateway.
 type gateway struct {
 	t      *testing.T
 	cmd    *exec.Cmd
 	done   chan struct{}
-	log    *bytes.Buffer
+	log    *syncBuffer
 	URL    string // of the http interface
 	Health string // of the health endpoint
 }
@@ -85,7 +104,7 @@ func start(t *testing.T, config string, env ...string) *gateway {
 	packages, _ := filepath.Abs(filepath.Join("..", "..", "py"))
 
 	g := &gateway{
-		t: t, done: make(chan struct{}), log: &bytes.Buffer{},
+		t: t, done: make(chan struct{}), log: &syncBuffer{},
 		URL: fmt.Sprintf("http://127.0.0.1:%d", httpPort), Health: fmt.Sprintf("http://127.0.0.1:%d", healthPort),
 	}
 	g.cmd = exec.Command(gatewayBinary, "run", "--config", path)
@@ -258,7 +277,7 @@ func TestServiceLifecycle(t *testing.T) {
 	if code := g.exit(15 * time.Second); code != 0 {
 		t.Errorf("Expected exit code 0 after SIGTERM, got %d", code)
 	}
-	for _, expected := range []string{`"gate":"workload.initialized","state":"passed"`, `"msg":"gateway stopped"`} {
+	for _, expected := range []string{`"gate":"workload.started","state":"passed"`, `"gate":"workload.initialized","state":"passed"`, `"msg":"gateway stopped"`} {
 		if !strings.Contains(g.log.String(), expected) {
 			t.Errorf("Expected the log to contain %s", expected)
 		}
@@ -508,5 +527,60 @@ func TestTelemetryExport(t *testing.T) {
 		if !bytes.Contains(metrics, []byte(expected)) {
 			t.Errorf("Expected %q in the exported metrics (%d bytes)", expected, len(metrics))
 		}
+	}
+}
+
+// TestQueueTimeoutBoundsTheWaitForABusyWorker is the case of a caller that
+// gave up on a plain handler: the handler goes on, the worker stays busy, and
+// the next call must be rejected when the queue timeout passes, not served
+// when the worker is free at last.
+func TestQueueTimeoutBoundsTheWaitForABusyWorker(t *testing.T) {
+	g := start(t, strings.Replace(serviceConfig, "workers: 1", "workers: 1, queueTimeout: 500ms", 1))
+	g.waitReady()
+
+	impatient := &http.Client{Timeout: 200 * time.Millisecond}
+	if response, err := impatient.Get(g.URL + "/slow?seconds=4"); err == nil {
+		response.Body.Close()
+		t.Fatal("Expected the client to give up on the slow call")
+	}
+	begin := time.Now()
+	code, header, _ := g.get("/")
+	waited := time.Since(begin)
+	if code != http.StatusServiceUnavailable || header.Get("X-DH-Gateway-Error") != "busy" {
+		t.Errorf("Expected 503 busy, got %d %q", code, header.Get("X-DH-Gateway-Error"))
+	}
+	if waited < 400*time.Millisecond || waited > 2*time.Second {
+		t.Errorf("Expected the rejection after about 500 ms, got it after %s", waited)
+	}
+}
+
+func TestLogLevelReachesTheFunction(t *testing.T) {
+	quiet := start(t, serviceConfig+"log: {level: warn}\n")
+	quiet.waitReady()
+	quiet.get("/log?marker=quiet")
+	verbose := start(t, serviceConfig+"log: {level: debug}\n")
+	verbose.waitReady()
+	verbose.get("/debug?marker=verbose")
+	// the function writes its line before it answers
+	if strings.Contains(quiet.log.String(), `"marker": "quiet"`) {
+		t.Error("An info line of the function was logged at level warn")
+	}
+	if !strings.Contains(verbose.log.String(), `"marker": "verbose"`) {
+		t.Error("A debug line of the function was not logged at level debug")
+	}
+}
+
+func TestPrometheusEndpointFromTheEnvironment(t *testing.T) {
+	g := start(t, serviceConfig, "DH_METRICS_PROMETHEUS=true")
+	g.waitReady()
+	g.get("/")
+	response, err := http.Get(g.Health + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scraped, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(scraped), "http_server_request_duration_seconds") {
+		t.Errorf("Expected the scrape endpoint, got %d: %.200s", response.StatusCode, scraped)
 	}
 }

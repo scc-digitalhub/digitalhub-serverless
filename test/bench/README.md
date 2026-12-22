@@ -58,6 +58,7 @@ is `<target>-<os>-<arch>`.
 | `http-echo-1m` | the same with 1 MB | the same |
 | `http-json-1k` | POST 1 KB of JSON, decoded for the handler and returned in a JSON object | the same |
 | `http-async-io` | `async def` handler awaiting 100 ms; 2 workers, 64 connections | the same |
+| `http-async-io-c32` | the same, each worker handling 32 calls at the same time; gateway only, today's processor has no such setting | the same |
 | `openinference-rest` | an FP32 1×3×224×224 tensor as JSON to a handler that answers 1000 scores; 2 workers, 8 connections | the same |
 | `openinference-grpc` | the same tensor as raw bytes over gRPC | the same |
 | `mjpeg-720p30` | a 1280×720 MJPEG stream at 30 frames/s; the handler decodes and re-encodes each frame; results to a webhook sink | frames processed per second, frames the source had to skip, CPU per frame |
@@ -189,18 +190,19 @@ on the same laptop as the baselines.
 
 | Scenario | Today's processor | Gateway |
 |---|---|---|
-| `http-echo-1k` | 17 303 req/s, p50 0.45 ms, 0.165 CPU ms/req | 26 044 req/s, p50 0.28 ms, 0.143 CPU ms/req |
-| `http-echo-1m` | 179 req/s, p50 44.3 ms, 13.7 CPU ms/req | 530 req/s, p50 14.8 ms, 6.2 CPU ms/req |
-| `http-json-1k` | 16 837 req/s, p50 0.47 ms, 0.164 CPU ms/req | 24 756 req/s, p50 0.30 ms, 0.148 CPU ms/req |
-| `http-async-io` | 19.6 req/s | 19.6 req/s |
+| `http-echo-1k` | 17 303 req/s, p50 0.45 ms, 0.165 CPU ms/req | 26 209 req/s, p50 0.28 ms, 0.143 CPU ms/req |
+| `http-echo-1m` | 179 req/s, p50 44.3 ms, 13.7 CPU ms/req | 534 req/s, p50 14.8 ms, 6.1 CPU ms/req |
+| `http-json-1k` | 16 837 req/s, p50 0.47 ms, 0.164 CPU ms/req | 25 056 req/s, p50 0.30 ms, 0.147 CPU ms/req |
+| `http-async-io` | 19.6 req/s, p50 3 258 ms | 19.8 req/s, p50 3 243 ms |
+| `http-async-io-c32` | no such setting | 627 req/s, p50 102 ms, 0.175 CPU ms/req |
 | `job-noop` | 16.2 s | 0.10 s |
-| `idle-rss` | 1 096 MB in 3 processes | 1 063 MB in 3 processes |
+| `idle-rss` | 1 096 MB in 3 processes | 1 064 MB in 3 processes |
 | `binary-size` | 70.8 MB | 18.3 MB |
 | layer image (`Dockerfile.gateway-layer`, linux/arm64) | 303 MB, 237 MB compressed | 252 MB, 222 MB compressed |
 
-`http-async-io` does not change because both run one request at a time per process; the
-gateway's `concurrency` setting, which the benchmark does not set yet, is what lets an
-async handler overlap its requests.
+`http-async-io` does not change because both run one request at a time per process.
+`http-async-io-c32` sets the gateway's `concurrency` to 32, which lets an async handler
+overlap its requests: the 64 connections of the client are then the limit.
 
 ## Not covered
 

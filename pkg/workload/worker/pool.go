@@ -46,6 +46,9 @@ type Options struct {
 	// OnState is called, without the pool's lock, whenever the readiness of
 	// the pool may have changed.
 	OnState func(State)
+	// OnStarted is called once, when the process of every worker is running,
+	// before any of them is ready.
+	OnStarted func()
 	// OnExit is called when a worker exits and is not restarted.
 	OnExit func(workerID, exitCode int)
 	// OnRestartsExhausted is called when a worker failed to come back
@@ -94,14 +97,27 @@ const (
 	procDead
 )
 
-// proc is one worker process and its connection.
-type proc struct {
-	id      int
-	process *supervisor.Process
+// link is the connection to one incarnation of a worker. A call keeps the
+// link it was sent on, so that nothing of it can reach the process that
+// replaces the worker after a restart.
+type link struct {
 	conn    net.Conn
 	writeMu sync.Mutex
+}
+
+func (l *link) send(header any, body []byte) error {
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+	return writeFrame(l.conn, header, body)
+}
+
+// proc is one worker: a process and its link, replaced when it restarts.
+type proc struct {
+	id int
 
 	// the fields below are guarded by Pool.mu
+	process     *supervisor.Process
+	link        *link
 	state       procState
 	stage       string
 	concurrency int
@@ -114,6 +130,7 @@ type proc struct {
 
 // call is an event waiting for its answer.
 type call struct {
+	link   *link           // where the event was sent
 	first  chan callResult // the response, or the head of a stream
 	stream chan []byte     // the chunks of a streamed response
 	gone   chan struct{}   // closed when the caller stopped waiting
@@ -159,6 +176,9 @@ func (p *Pool) Start(ctx context.Context) error {
 		if err := p.launch(worker); err != nil {
 			return fmt.Errorf("starting worker %d: %w", worker.id, err)
 		}
+	}
+	if p.opts.OnStarted != nil {
+		p.opts.OnStarted()
 	}
 	var deadline <-chan time.Time
 	if p.opts.InitTimeout > 0 {
@@ -210,8 +230,26 @@ func (p *Pool) launch(worker *proc) error {
 		return err
 	}
 
+	// hello is the first frame on the link: it goes out before the link can
+	// be seen by anything else
+	connection := &link{conn: conn}
+	workerID := worker.id
+	hello := outFrame{T: frameHello, V: ProtocolVersion, WorkerID: &workerID, MaxFrame: p.opts.MaxFrameSize}
+	if err := connection.send(hello, nil); err != nil {
+		process.Stop(time.Second)
+		conn.Close()
+		return err
+	}
+
 	p.mu.Lock()
-	worker.process, worker.conn = process, conn
+	if p.closed {
+		// the pool was closed while the process was starting
+		p.mu.Unlock()
+		process.Stop(time.Second)
+		conn.Close()
+		return errClosed
+	}
+	worker.process, worker.link = process, connection
 	worker.state, worker.stage = procStarting, "starting"
 	worker.concurrency, worker.inflight = 1, 0
 	worker.pending = map[string]*call{}
@@ -220,12 +258,6 @@ func (p *Pool) launch(worker *proc) error {
 	initDone := worker.initDone
 	p.mu.Unlock()
 
-	workerID := worker.id
-	if err := worker.send(outFrame{T: frameHello, V: ProtocolVersion, WorkerID: &workerID}, nil); err != nil {
-		process.Stop(time.Second)
-		conn.Close()
-		return err
-	}
 	p.opts.Logger.Debug("worker started", "worker_id", worker.id, "pid", process.Pid())
 	go p.read(worker, conn, process, initDone)
 	go p.watch(worker, conn, process, initDone)
@@ -233,11 +265,8 @@ func (p *Pool) launch(worker *proc) error {
 	return nil
 }
 
-func (w *proc) send(header any, body []byte) error {
-	w.writeMu.Lock()
-	defer w.writeMu.Unlock()
-	return writeFrame(w.conn, header, body)
-}
+// errClosed is returned by launch when the pool is closed.
+var errClosed = errors.New("the pool is closed")
 
 // read handles the frames of one incarnation of a worker until its
 // connection ends.
@@ -442,15 +471,22 @@ func (p *Pool) watch(worker *proc, conn net.Conn, process *supervisor.Process, i
 	if wasReady && failures == 1 {
 		delay = 0 // a worker that was serving comes back at once the first time
 	}
-	time.Sleep(delay)
-	p.mu.Lock()
-	closed = p.closed
-	p.mu.Unlock()
-	if closed {
-		return
-	}
-	if err := p.launch(worker); err != nil {
+	for {
+		time.Sleep(delay)
+		// launch checks, under the lock, that the pool was not closed meanwhile
+		err := p.launch(worker)
+		if err == nil || errors.Is(err, errClosed) {
+			return
+		}
+		// the process could not even be started: try again, more and more slowly
 		p.opts.Logger.Error("worker could not be restarted", "worker_id", worker.id, "error", err.Error())
+		p.mu.Lock()
+		delay = worker.backoff.Next()
+		failures = worker.backoff.Failures()
+		p.mu.Unlock()
+		if failures > maxFailedRestarts && p.opts.OnRestartsExhausted != nil {
+			p.opts.OnRestartsExhausted(worker.id)
+		}
 	}
 }
 
@@ -534,34 +570,68 @@ func (p *Pool) Pids() []int {
 	return pids
 }
 
-// acquire waits for a ready worker with a free slot and takes the slot.
-func (p *Pool) acquire(ctx context.Context) (*proc, error) {
+// acquire waits for a ready worker with a free slot, takes the slot and
+// returns the worker with its current link. The wait ends at the queue
+// deadline of the context, if it has one: with ErrBusy when the workers are
+// busy, with ErrUpstream when none of them is ready at all.
+func (p *Pool) acquire(ctx context.Context) (*proc, *link, error) {
+	var expired <-chan time.Time
+	if deadline, bounded := core.QueueDeadline(ctx); bounded {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		expired = timer.C
+	}
 	for {
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
-			return nil, core.ErrShutdown
+			return nil, nil, core.ErrShutdown
 		}
 		var best *proc
+		ready := 0
 		for _, worker := range p.procs {
-			if worker.state == procReady && worker.inflight < worker.concurrency &&
-				(best == nil || worker.inflight < best.inflight) {
+			if worker.state != procReady {
+				continue
+			}
+			ready++
+			if worker.inflight < worker.concurrency && (best == nil || worker.inflight < best.inflight) {
 				best = worker
 			}
 		}
 		if best != nil {
 			best.inflight++
+			connection := best.link
 			p.mu.Unlock()
-			return best, nil
+			return best, connection, nil
 		}
 		changed := p.changed
 		p.mu.Unlock()
 		select {
 		case <-changed:
+		case <-expired:
+			if ready == 0 {
+				return nil, nil, fmt.Errorf("%w: no worker is ready", core.ErrUpstream)
+			}
+			return nil, nil, core.ErrBusy
 		case <-ctx.Done():
-			return nil, contextError(ctx)
+			return nil, nil, contextError(ctx)
 		}
 	}
+}
+
+// release gives back a slot taken by acquire for a call that was not sent.
+func (p *Pool) release(worker *proc, connection *link) {
+	p.mu.Lock()
+	if worker.link == connection && worker.inflight > 0 {
+		worker.inflight--
+		p.signalChanged()
+	}
+	p.mu.Unlock()
+}
+
+// maxBody is the largest body that fits a frame, whatever its header.
+func (p *Pool) maxBody() int {
+	return p.opts.MaxFrameSize - MaxHeaderSize
 }
 
 func contextError(ctx context.Context) error {
@@ -575,14 +645,18 @@ var traceContext = propagation.TraceContext{}
 
 // Invoke sends the event to a worker and waits for its answer.
 func (p *Pool) Invoke(ctx context.Context, ev *core.Event) (*core.Response, error) {
-	worker, err := p.acquire(ctx)
+	if len(ev.Body) > p.maxBody() {
+		// the worker would have to close the connection on such a frame
+		return nil, fmt.Errorf("%w: a body of %d bytes does not fit a frame of %d", core.ErrTooLarge, len(ev.Body), p.opts.MaxFrameSize)
+	}
+	worker, connection, err := p.acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
-	pending := &call{first: make(chan callResult, 1), stream: make(chan []byte, 16), gone: make(chan struct{})}
+	pending := &call{link: connection, first: make(chan callResult, 1), stream: make(chan []byte, 16), gone: make(chan struct{})}
 	p.mu.Lock()
-	if worker.state != procReady {
-		// the worker died between acquire and now
+	if worker.link != connection || worker.state != procReady {
+		// the worker died between acquire and now, and its slots with it
 		p.mu.Unlock()
 		return nil, fmt.Errorf("%w: the worker exited", core.ErrUpstream)
 	}
@@ -608,14 +682,18 @@ func (p *Pool) Invoke(ctx context.Context, ev *core.Event) (*core.Response, erro
 	if header.Fields == nil {
 		header.Fields = map[string]any{}
 	}
-	if err := worker.send(header, ev.Body); err != nil {
+	if err := connection.send(header, ev.Body); err != nil {
 		p.mu.Lock()
-		if _, still := worker.pending[ev.ID]; still {
+		if current, still := worker.pending[ev.ID]; still && current == pending {
 			delete(worker.pending, ev.ID)
 			worker.inflight--
 			p.signalChanged()
 		}
 		p.mu.Unlock()
+		if errors.Is(err, ErrFrame) {
+			// the header alone is over the limit: nothing was written
+			return nil, fmt.Errorf("%w: %v", core.ErrTooLarge, err)
+		}
 		return nil, fmt.Errorf("%w: %v", core.ErrUpstream, err)
 	}
 
@@ -653,7 +731,7 @@ func (p *Pool) abandon(worker *proc, id string, pending *call) {
 	}
 	p.mu.Unlock()
 	close(pending.gone)
-	worker.send(outFrame{T: frameCancel, ID: id}, nil) // nolint: errcheck
+	pending.link.send(outFrame{T: frameCancel, ID: id}, nil) // nolint: errcheck
 }
 
 // Ready returns nil when at least one worker can take events.
@@ -681,7 +759,8 @@ func (p *Pool) Close(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for _, worker := range procs {
 		p.mu.Lock()
-		process, alive := worker.process, worker.state != procDead && worker.process != nil
+		process, connection := worker.process, worker.link
+		alive := worker.state != procDead && process != nil
 		p.mu.Unlock()
 		if !alive {
 			continue
@@ -689,8 +768,8 @@ func (p *Pool) Close(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			worker.send(outFrame{T: frameDrain}, nil)                    // nolint: errcheck
-			worker.send(outFrame{T: frameStop, DeadlineMs: &grace}, nil) // nolint: errcheck
+			connection.send(outFrame{T: frameDrain}, nil)                    // nolint: errcheck
+			connection.send(outFrame{T: frameStop, DeadlineMs: &grace}, nil) // nolint: errcheck
 			select {
 			case <-process.Done():
 			case <-ctx.Done():

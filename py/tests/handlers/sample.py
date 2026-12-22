@@ -20,6 +20,11 @@ def handler(context, event):
     if event.path == "/slow":
         time.sleep(0.2)
         return "slow"
+    if event.path == "/sleep":
+        time.sleep(float(event.fields.get("seconds", 1)))
+        return "slept"
+    if event.path == "/big":
+        return "x" * int(event.fields.get("n", 0))
     if event.path == "/log":
         context.logger.info_with("handling", path=event.path)
         return "logged"

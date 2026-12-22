@@ -16,6 +16,7 @@ one, is served by an asyncio loop, with plain functions on a thread pool.
 
 import argparse
 import asyncio
+import atexit
 import concurrent.futures
 import contextvars
 import inspect
@@ -53,6 +54,10 @@ def _frame(header, body=b""):
     return (prefix, body)
 
 
+class TooLarge(Exception):
+    """An answer does not fit a frame."""
+
+
 def _response_header(event_id, kind, status, content_type, headers):
     return {"t": kind, "id": event_id, "status": status, "content_type": content_type, "headers": headers}
 
@@ -67,6 +72,8 @@ class Worker(object):
         self.logger = Logger(worker_id=str(worker_id))
         self.context = None
         self.handler = None
+        #: Largest frame the gateway accepts; it says so in hello.
+        self.max_frame = protocol.MAX_FRAME_SIZE
 
     def load(self, send):
         """Import the handler and build the context. send(header) reports progress.
@@ -91,7 +98,18 @@ class Worker(object):
             return {"t": "fatal", "message": "unsupported protocol: %r" % (header,), "traceback": ""}
         self.worker_id = header.get("worker_id", self.worker_id)
         self.logger = Logger(worker_id=str(self.worker_id))
+        if isinstance(header.get("max_frame"), int) and header["max_frame"] > protocol.MAX_HEADER_SIZE:
+            self.max_frame = header["max_frame"]
         return None
+
+    def fit(self, payload):
+        """Return payload, or raise TooLarge when it does not fit a frame: the
+        gateway would close the connection on it, and with it fail every
+        event the worker is handling."""
+        limit = self.max_frame - protocol.MAX_HEADER_SIZE
+        if len(payload) > limit:
+            raise TooLarge("an answer of %d bytes does not fit a frame: at most %d bytes" % (len(payload), limit))
+        return payload
 
     def call(self, event, trace, traceparent):
         """Call a plain handler with the trace of the event as the current one."""
@@ -116,6 +134,8 @@ class Channel(object):
     def __init__(self, connection):
         self._socket = connection
         self._reader = connection.makefile("rb", buffering=64 * 1024)
+        #: Largest frame to accept; the worker sets it after hello.
+        self.max_frame = protocol.MAX_FRAME_SIZE
 
     def send(self, header, body=b""):
         for piece in _frame(header, body):
@@ -128,7 +148,7 @@ class Channel(object):
         return data
 
     def read_frame(self):
-        header_length, body_length = protocol.decode_lengths(self._read(8))
+        header_length, body_length = protocol.decode_lengths(self._read(8), self.max_frame)
         header = protocol.decode_header(self._read(header_length))
         return header, (self._read(body_length) if body_length else b"")
 
@@ -199,6 +219,7 @@ class BlockingServer(object):
                 self._send_stream(event_id, output)
                 return
             status, content_type, headers, payload = convert.to_response(output)
+            worker.fit(payload)
         except Exception as error:
             self._send(worker.failed(event_id, error))
             return
@@ -211,7 +232,7 @@ class BlockingServer(object):
             items = self._drain_async(items)
         head = _response_header(event_id, "chunk", status, content_type, headers)
         for item in items:
-            self._send(head, convert.to_chunk(item))
+            self._send(head, self._worker.fit(convert.to_chunk(item)))
             head = {"t": "chunk", "id": event_id}
         if "status" in head:  # an empty stream still has a head
             self._send(head)
@@ -262,7 +283,7 @@ class AsyncServer(object):
 
         while True:
             try:
-                header, body = await protocol.read_frame(reader)
+                header, body = await protocol.read_frame(reader, worker.max_frame)
             except asyncio.IncompleteReadError:
                 break  # the gateway closed the connection: same as stop
             except protocol.ProtocolError as error:
@@ -320,7 +341,9 @@ class AsyncServer(object):
                 await self._send_stream(event_id, output)
             else:
                 status, content_type, headers, payload = convert.to_response(output)
-                await self._send(_response_header(event_id, "response", status, content_type, headers), payload)
+                await self._send(
+                    _response_header(event_id, "response", status, content_type, headers), worker.fit(payload)
+                )
         except asyncio.CancelledError:
             # the client is gone: the gateway discards the answer, but it waits
             # for one to know that the event no longer occupies the worker
@@ -344,7 +367,7 @@ class AsyncServer(object):
 
         if inspect.isasyncgen(items):
             async for item in items:
-                await self._send(head, convert.to_chunk(item))
+                await self._send(head, self._worker.fit(convert.to_chunk(item)))
                 head = {"t": "chunk", "id": event_id}
         else:
             # a plain generator may block between items: advance it in the pool
@@ -354,7 +377,7 @@ class AsyncServer(object):
                 item = await loop.run_in_executor(self._executor, context.run, next, items, _DONE)
                 if item is _DONE:
                     break
-                await self._send(head, convert.to_chunk(item))
+                await self._send(head, self._worker.fit(convert.to_chunk(item)))
                 head = {"t": "chunk", "id": event_id}
         if "status" in head:  # an empty stream still has a head
             await self._send(head)
@@ -374,6 +397,7 @@ def serve(connection, handler_reference, worker_id, concurrency=1):
     if refusal:
         channel.send(refusal)
         return EXIT_PROTOCOL
+    channel.max_frame = worker.max_frame
     try:
         init_context = worker.load(channel.send)
     except BaseException as error:  # SystemExit and KeyboardInterrupt included: the worker cannot serve
@@ -389,7 +413,7 @@ def serve(connection, handler_reference, worker_id, concurrency=1):
 
     async def run():
         ahead = channel.buffered()
-        reader, writer = await asyncio.open_connection(sock=connection, limit=protocol.MAX_FRAME_SIZE)
+        reader, writer = await asyncio.open_connection(sock=connection, limit=worker.max_frame)
         if ahead:
             reader.feed_data(ahead)
         try:
@@ -416,9 +440,19 @@ def main(argv=None):
         sys.path.insert(0, "")
     connection = socket.socket(fileno=arguments.fd)
     status = serve(connection, arguments.handler, arguments.worker_id, arguments.concurrency)
+    leave(status)
+
+
+def leave(status):
+    """End the process without waiting for threads a handler may have left
+    running, but not without what the function registered to run at exit:
+    its own telemetry and log handlers flush there."""
+    try:
+        atexit._run_exitfuncs()
+    except Exception:  # a failing exit handler must not keep the worker alive
+        traceback.print_exc()
     sys.stdout.flush()
     sys.stderr.flush()
-    # leave without waiting for threads a handler may have left running
     os._exit(status)
 
 

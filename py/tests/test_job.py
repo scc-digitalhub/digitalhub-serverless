@@ -60,3 +60,15 @@ def test_sigterm_runs_finally_blocks(tmp_path):
     job.send_signal(signal.SIGTERM)
     assert job.wait(timeout=30) == 128 + signal.SIGTERM
     assert (tmp_path / "output").read_text() == "finally ran"
+
+
+def test_an_async_job_runs_init_context_and_the_handler_on_one_loop(tmp_path):
+    job = run_job("async_loop:handler", tmp_path)
+    assert job.wait(timeout=30) == 0, job.stdout.read().decode()
+    assert (tmp_path / "output").read_text() == "made in init_context|same loop: True|closed: False"
+
+
+def test_a_job_runs_an_async_stream_to_its_end(tmp_path):
+    job = run_job("async_loop:stream", tmp_path)
+    assert job.wait(timeout=30) == 0, job.stdout.read().decode()
+    assert (tmp_path / "output").read_text() == "stream ran to the end"
