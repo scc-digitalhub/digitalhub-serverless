@@ -1,0 +1,232 @@
+<!--
+SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Worker protocol, version 1
+
+The worker protocol is how `dhgateway` drives a process that holds user logic and does not
+serve a network protocol of its own. The gateway sends events; the worker answers them.
+`dhserverless` (Python) is the reference worker. Any executable that follows this document
+can be used as a `worker` workload.
+
+Design context: [nuclio-free-processor.md](../design/nuclio-free-processor.md), section
+6.6.1. Jobs do not use this protocol (section 6.6.5).
+
+Test vectors: [worker-protocol-vectors.json](worker-protocol-vectors.json).
+
+## 1. Connection
+
+One connection carries frames in both directions.
+
+| Mode | Transport |
+|---|---|
+| Managed | The gateway starts the worker with one end of a `socketpair(AF_UNIX, SOCK_STREAM)` as file descriptor 3. |
+| External | The worker listens on a Unix socket or a TCP address; the gateway connects. |
+
+The gateway opens one connection per worker process. Standard output and standard error
+of the worker are not part of the protocol: the worker logs there.
+
+## 2. Frame
+
+```
++-------------------+-----------------+----------------------+------------------+
+| header length (4) | body length (4) | header               | body             |
++-------------------+-----------------+----------------------+------------------+
+  unsigned, big-endian                  JSON object, UTF-8     raw bytes
+```
+
+- Both lengths are unsigned 32-bit integers in network byte order.
+- The header is one JSON object. Its `t` member is the frame type. Members a receiver
+  does not know are ignored; this is how the protocol grows without a new version.
+- The body is the payload as it is: never base64, never re-encoded. A frame type without
+  a payload has body length 0.
+- Limits: header at most 1 MiB; header plus body at most 64 MiB by default
+  (`maxFrameSize`). A receiver that gets a larger frame closes the connection.
+- The JSON text of a header is not canonical. Two encodings of the same object are the
+  same frame.
+
+Example, a `hello` frame (33 bytes of header, no body):
+
+```
+00 00 00 21  00 00 00 00  {"t":"hello","v":1,"worker_id":0}
+```
+
+## 3. Sequence
+
+```
+gateway                                   worker
+   | ---- hello ---------------------------> |
+   | <--- status (importing) --------------- |   optional, any number
+   | <--- status (init_context) ------------ |
+   | <--- ready ----------------------------- |   or fatal, then the worker exits
+   | ---- event (id 1) ---------------------> |
+   | ---- event (id 2) ---------------------> |   only if the worker allows concurrency
+   | <--- response (id 2) ------------------- |   answers may come in any order
+   | <--- chunk (id 1) ---------------------- |
+   | <--- chunk (id 1) ---------------------- |
+   | <--- end (id 1) ------------------------ |
+   | ---- drain ----------------------------> |   no new events after this
+   | ---- stop -----------------------------> |
+   |              connection closed           |
+```
+
+1. The gateway sends `hello` first.
+2. The worker initialises (in Python: imports the handler module and runs `init_context`),
+   then sends `ready`. If initialisation fails it sends `fatal` and exits with a non-zero
+   status.
+3. The gateway sends `event` frames. It never has more than the `concurrency` announced in
+   `ready` unanswered on one connection.
+4. For each event the worker sends exactly one of: a `response`; one or more `chunk`
+   frames followed by `end`; an `error`. Frames of different events may interleave.
+5. `drain` announces that no more events follow. `stop` asks the worker to exit. End of
+   stream from the gateway means the same as `stop` with no deadline.
+
+## 4. Frames from the gateway
+
+### `hello`
+
+| Member | Type | Meaning |
+|---|---|---|
+| `t` | `"hello"` | |
+| `v` | integer | protocol version of the gateway: `1` |
+| `worker_id` | integer | index of this worker in the pool, from 0 |
+
+### `event`
+
+| Member | Type | Meaning |
+|---|---|---|
+| `t` | `"event"` | |
+| `id` | string | identifies the event on this connection; echoed in the answer |
+| `kind` | string | interface kind: `http`, `openinference`, `extproc`, `websocket`, `rtsp`, `mjpeg` |
+| `name` | string | interface name from the configuration |
+| `method` | string | HTTP method; empty when the interface has none |
+| `path` | string | request path; empty when the interface has none |
+| `url` | string | request URL as received; may be empty |
+| `headers` | object of strings | one value per name; repeated headers joined with `", "` |
+| `fields` | object | query parameters and interface-specific attributes; values are JSON scalars |
+| `content_type` | string | content type of the body, as received; may be empty |
+| `ts` | number | event time, milliseconds since the Unix epoch |
+| `traceparent` | string | W3C trace context of the gateway's span; absent when tracing is off |
+| `has_body` | boolean | `false` when the request had no body at all, which a worker may present differently from an empty body |
+
+Body: the event payload.
+
+### `cancel`
+
+| Member | Type | Meaning |
+|---|---|---|
+| `t` | `"cancel"` | |
+| `id` | string | the event the client is no longer waiting for |
+
+Best effort. The worker may stop the work; whatever it still sends for that `id` is
+discarded by the gateway. A worker that cannot cancel ignores the frame.
+
+### `drain`
+
+`{"t": "drain"}`. No `event` follows. The worker finishes what is in flight.
+
+### `stop`
+
+| Member | Type | Meaning |
+|---|---|---|
+| `t` | `"stop"` | |
+| `deadline_ms` | integer | time the worker has to exit; `0` means at once |
+
+The gateway sends SIGKILL to a managed worker that outlives the deadline.
+
+## 5. Frames from the worker
+
+### `status`
+
+| Member | Type | Meaning |
+|---|---|---|
+| `t` | `"status"` | |
+| `stage` | string | what the worker is doing before `ready`: `importing`, `init_context`, or any other text |
+
+Optional. Shown in the readiness detail of the gateway.
+
+### `ready`
+
+| Member | Type | Meaning |
+|---|---|---|
+| `t` | `"ready"` | |
+| `v` | integer | protocol version of the worker: `1` |
+| `pid` | integer | process id, for logs |
+| `concurrency` | integer | events the worker accepts unanswered at the same time, at least 1 |
+
+Sent once, only when the worker can answer events.
+
+### `response`
+
+| Member | Type | Meaning |
+|---|---|---|
+| `t` | `"response"` | |
+| `id` | string | the event answered |
+| `status` | integer | status code; default `200` |
+| `content_type` | string | default `text/plain` |
+| `headers` | object of strings | default empty |
+
+Body: the response payload.
+
+### `chunk` and `end`
+
+`chunk` carries one piece of a streamed response in its body. The first `chunk` of an
+event carries `status`, `content_type` and `headers` as `response` does; later ones carry
+only `t` and `id`. `{"t": "end", "id": …}` closes the stream. An `error` after the first
+`chunk` aborts the stream: the gateway cuts the client connection.
+
+### `error`
+
+| Member | Type | Meaning |
+|---|---|---|
+| `t` | `"error"` | |
+| `id` | string | the event that failed |
+| `message` | string | one line |
+| `traceback` | string | optional detail |
+
+The user code failed. The gateway answers the client with status 500, content type
+`text/plain` and a body made of the message and the traceback.
+
+### `fatal`
+
+| Member | Type | Meaning |
+|---|---|---|
+| `t` | `"fatal"` | |
+| `message` | string | one line |
+| `traceback` | string | optional detail |
+
+Initialisation failed. The worker exits after sending it.
+
+## 6. Versions
+
+The gateway announces its version in `hello`, the worker its own in `ready`. Version 1
+workers and gateways accept only version 1: on a mismatch the gateway closes the
+connection and reports the worker as failed. Additions that an old peer can ignore
+(new header members, new `status` stages) do not change the version.
+
+## 7. Failure rules
+
+| Situation | Gateway | Worker |
+|---|---|---|
+| Malformed frame, or a frame over the limits | closes the connection; the worker is failed | closes the connection and exits |
+| Unknown frame type | ignores it | ignores it |
+| Answer for an unknown or already answered `id` | discards it | – |
+| Connection closed while events are unanswered | those calls fail as "workload unreachable" (HTTP 502) | exits |
+| Worker exits | restarts it according to the workload's `restart` setting | – |
+
+A worker exits with status 0 after `stop` or end of stream, and non-zero after `fatal`.
+
+## 8. What a Python function sees
+
+`dhserverless` maps frames to the handler API as today's functions expect it; the rules
+are recorded from the current processor in
+[test/behaviour](../../test/behaviour/README.md).
+
+- `event.body` is `bytes`; `None` when `has_body` is false. When `content_type` is exactly
+  `application/json` and the body parses, it is the decoded JSON value.
+- Return values: `str` → 200 `text/plain`; `dict` or `list` → 200 `application/json`;
+  `(status, body)`; a `Response` object; any other value → its `str()`, `text/plain`.
+  A generator becomes `chunk` frames.
+- An exception becomes an `error` frame.

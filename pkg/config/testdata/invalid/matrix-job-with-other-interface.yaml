@@ -1,0 +1,6 @@
+# A job cannot be combined with other interfaces.
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - {kind: job}
+  - {kind: http}

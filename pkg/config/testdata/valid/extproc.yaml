@@ -1,0 +1,10 @@
+# Envoy external processor implemented by a Python function.
+version: 1
+workload: {kind: python, handler: handler:handler, workers: 4}
+interfaces:
+  - kind: extproc
+    type: preprocessor
+    port: 5051
+    gracefulShutdownTimeout: 15
+    maxConcurrentStreams: 100
+    processingOptions: {logStream: false, logPhases: false, bufferStreamedBodies: true, perRequestBodyBufferBytes: 102400}

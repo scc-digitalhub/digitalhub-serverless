@@ -1,0 +1,4 @@
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - {kind: job, input: "text", inputFile: /shared/input.json}

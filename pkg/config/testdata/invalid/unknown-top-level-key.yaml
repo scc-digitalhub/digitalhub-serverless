@@ -1,0 +1,5 @@
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - {kind: http}
+triggers: {}

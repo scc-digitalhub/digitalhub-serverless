@@ -1,0 +1,5 @@
+# Python job: no interface attributes, no event.
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - {kind: job}

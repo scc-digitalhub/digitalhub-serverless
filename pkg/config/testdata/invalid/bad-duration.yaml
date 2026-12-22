@@ -1,0 +1,4 @@
+version: 1
+workload: {kind: python, handler: handler:handler, queueTimeout: 10}
+interfaces:
+  - {kind: http}

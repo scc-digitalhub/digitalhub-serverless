@@ -1,0 +1,5 @@
+# Interface attributes are at the level of kind: there is no attributes wrapper.
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - {kind: mjpeg, attributes: {url: "http://camera:8080/stream"}}

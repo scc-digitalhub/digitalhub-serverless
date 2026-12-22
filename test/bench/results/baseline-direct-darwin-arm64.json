@@ -1,0 +1,116 @@
+{
+  "target": "direct",
+  "label": "baseline-direct-darwin-arm64",
+  "started": "2026-12-22T18:31:07Z",
+  "machine": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go": "go1.27.1"
+  },
+  "settings": {
+    "duration": "10s",
+    "warmup": "2s",
+    "log_level": "info",
+    "model_mb": 500,
+    "job_runs": 3
+  },
+  "scenarios": [
+    {
+      "name": "pt-http-echo-1k",
+      "description": "http pass-through: POST 1024 bytes to a server that returns them",
+      "concurrency": 8,
+      "body_bytes": 1024,
+      "requests": 715463,
+      "requests_per_sec": 71546.3,
+      "p50_ms": 0.102,
+      "p90_ms": 0.157,
+      "p99_ms": 0.311,
+      "max_ms": 1.05
+    },
+    {
+      "name": "pt-http-echo-1m",
+      "description": "http pass-through: POST 1048576 bytes to a server that returns them",
+      "concurrency": 8,
+      "body_bytes": 1048576,
+      "requests": 28493,
+      "requests_per_sec": 2849.3,
+      "p50_ms": 2.755,
+      "p90_ms": 3.076,
+      "p99_ms": 4.075,
+      "max_ms": 12.065
+    },
+    {
+      "name": "pt-http-stream",
+      "description": "http pass-through: a stream of 50 server-sent events, the first after 20ms, then one every 10ms",
+      "concurrency": 8,
+      "requests": 160,
+      "requests_per_sec": 16,
+      "p50_ms": 511.181,
+      "p90_ms": 511.605,
+      "p99_ms": 512.566,
+      "max_ms": 512.704,
+      "ttfb_p50_ms": 21.295,
+      "ttfb_p99_ms": 22.374,
+      "chunk_interval_ms": 10,
+      "chunk_gap_p50_ms": 9.995,
+      "chunk_gap_p99_ms": 11.825
+    },
+    {
+      "name": "openai-chat-stream-1",
+      "description": "openai pass-through: 1 concurrent streamed chat completions of 100 tokens, the first after 50ms, then one every 20ms",
+      "concurrency": 1,
+      "requests": 5,
+      "requests_per_sec": 0.5,
+      "p50_ms": 2031.138,
+      "p90_ms": 2031.411,
+      "p99_ms": 2031.411,
+      "max_ms": 2031.411,
+      "ttfb_p50_ms": 51.056,
+      "ttfb_p99_ms": 51.249,
+      "chunk_interval_ms": 20,
+      "chunk_gap_p50_ms": 19.998,
+      "chunk_gap_p99_ms": 21.044
+    },
+    {
+      "name": "openai-chat-stream-200",
+      "description": "openai pass-through: 200 concurrent streamed chat completions of 100 tokens, the first after 50ms, then one every 20ms",
+      "concurrency": 200,
+      "requests": 1000,
+      "requests_per_sec": 100,
+      "p50_ms": 2031.323,
+      "p90_ms": 2038.216,
+      "p99_ms": 2103.187,
+      "max_ms": 2104.798,
+      "ttfb_p50_ms": 50.81,
+      "ttfb_p99_ms": 123.357,
+      "chunk_interval_ms": 20,
+      "chunk_gap_p50_ms": 19.999,
+      "chunk_gap_p99_ms": 22.69
+    },
+    {
+      "name": "openai-chat-image-5m",
+      "description": "openai pass-through: chat completion whose prompt carries a 5 MB inline image, not streamed",
+      "concurrency": 4,
+      "body_bytes": 5243049,
+      "requests": 5507,
+      "requests_per_sec": 550.7,
+      "p50_ms": 7.243,
+      "p90_ms": 7.825,
+      "p99_ms": 8.463,
+      "max_ms": 15.742
+    },
+    {
+      "name": "extproc-phases",
+      "description": "extproc pass-through: one processing stream per exchange with four phases (request headers, 1 KB request body, response headers, 1 KB response body), each answered before the next",
+      "concurrency": 8,
+      "body_bytes": 1024,
+      "requests": 294453,
+      "requests_per_sec": 29445.3,
+      "p50_ms": 0.251,
+      "p90_ms": 0.334,
+      "p99_ms": 0.668,
+      "max_ms": 1.068
+    }
+  ]
+}

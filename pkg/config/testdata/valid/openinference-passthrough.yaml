@@ -1,0 +1,9 @@
+# Model server that already speaks Open Inference, REST and gRPC.
+version: 1
+workload:
+  kind: server
+  command: ["mlserver", "start", "/shared/model"]
+  http: http://127.0.0.1:8085
+  grpc: 127.0.0.1:8086
+interfaces:
+  - {kind: openinference, rest_port: 8080, grpc_port: 9000, validate: true}

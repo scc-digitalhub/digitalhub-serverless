@@ -1,0 +1,8 @@
+# MJPEG frames to a Python function, processed frames served again as MJPEG.
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - kind: mjpeg
+    url: http://camera:8080/stream
+    processing_factor: 2
+    sink: {kind: mjpeg, port: 8081, path: /stream, boundary: frame}

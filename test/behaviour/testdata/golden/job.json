@@ -1,0 +1,26 @@
+{
+  "init-fails": {
+    "exit_code": 2,
+    "output": ""
+  },
+  "ok": {
+    "exit_code": 0,
+    "output": "{\"body\": \"{\\\"text\\\": \\\"job input\\\"}\", \"body_type\": \"bytes\", \"greeting\": \"set by init_context\", \"handler\": \"ok\", \"trigger_kind\": \"job\"}"
+  },
+  "raises": {
+    "exit_code": 1,
+    "output": "{\"body\": \"{\\\"text\\\": \\\"job input\\\"}\", \"body_type\": \"bytes\", \"greeting\": \"set by init_context\", \"handler\": \"raises\", \"trigger_kind\": \"job\"}"
+  },
+  "returns-none": {
+    "exit_code": 0,
+    "output": "{\"body\": \"{\\\"text\\\": \\\"job input\\\"}\", \"body_type\": \"bytes\", \"greeting\": \"set by init_context\", \"handler\": \"returns_none\", \"trigger_kind\": \"job\"}"
+  },
+  "status-201": {
+    "exit_code": 1,
+    "output": "{\"body\": \"{\\\"text\\\": \\\"job input\\\"}\", \"body_type\": \"bytes\", \"greeting\": \"set by init_context\", \"handler\": \"status_201\", \"trigger_kind\": \"job\"}"
+  },
+  "status-500": {
+    "exit_code": 1,
+    "output": "{\"body\": \"{\\\"text\\\": \\\"job input\\\"}\", \"body_type\": \"bytes\", \"greeting\": \"set by init_context\", \"handler\": \"status_500\", \"trigger_kind\": \"job\"}"
+  }
+}

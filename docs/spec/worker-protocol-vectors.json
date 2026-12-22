@@ -1,0 +1,232 @@
+{
+  "description": "Test vectors of the worker protocol, version 1. Decoding frame_hex must give header and body_hex. The JSON text of a header is not canonical: an encoder is correct when a decoder gets the same header and body back, not when its bytes equal frame_hex.",
+  "version": 1,
+  "frames": [
+    {
+      "name": "hello",
+      "from": "gateway",
+      "header": {
+        "t": "hello",
+        "v": 1,
+        "worker_id": 0
+      },
+      "body_hex": "",
+      "frame_hex": "00000021000000007b2274223a2268656c6c6f222c2276223a312c22776f726b65725f6964223a307d"
+    },
+    {
+      "name": "event-get-no-body",
+      "from": "gateway",
+      "header": {
+        "t": "event",
+        "id": "1",
+        "kind": "http",
+        "name": "http",
+        "method": "GET",
+        "path": "/items",
+        "url": "/items?a=1",
+        "headers": {
+          "Accept": "*/*"
+        },
+        "fields": {
+          "a": "1"
+        },
+        "content_type": "",
+        "ts": 1767225600000,
+        "has_body": false
+      },
+      "body_hex": "",
+      "frame_hex": "000000c8000000007b2274223a226576656e74222c226964223a2231222c226b696e64223a2268747470222c226e616d65223a2268747470222c226d6574686f64223a22474554222c2270617468223a222f6974656d73222c2275726c223a222f6974656d733f613d31222c2268656164657273223a7b22416363657074223a222a2f2a227d2c226669656c6473223a7b2261223a2231227d2c22636f6e74656e745f74797065223a22222c227473223a313736373232353630303030302c226861735f626f6479223a66616c73657d"
+    },
+    {
+      "name": "event-post-binary",
+      "from": "gateway",
+      "header": {
+        "t": "event",
+        "id": "2",
+        "kind": "http",
+        "name": "http",
+        "method": "POST",
+        "path": "/upload",
+        "url": "/upload",
+        "headers": {
+          "Content-Type": "application/octet-stream"
+        },
+        "fields": {},
+        "content_type": "application/octet-stream",
+        "ts": 1767225600001,
+        "traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        "has_body": true
+      },
+      "body_hex": "000102ff",
+      "frame_hex": "0000013a000000047b2274223a226576656e74222c226964223a2232222c226b696e64223a2268747470222c226e616d65223a2268747470222c226d6574686f64223a22504f5354222c2270617468223a222f75706c6f6164222c2275726c223a222f75706c6f6164222c2268656164657273223a7b22436f6e74656e742d54797065223a226170706c69636174696f6e2f6f637465742d73747265616d227d2c226669656c6473223a7b7d2c22636f6e74656e745f74797065223a226170706c69636174696f6e2f6f637465742d73747265616d222c227473223a313736373232353630303030312c227472616365706172656e74223a2230302d30616637363531393136636434336464383434386562323131633830333139632d623761643662373136393230333333312d3031222c226861735f626f6479223a747275657d000102ff"
+    },
+    {
+      "name": "event-non-ascii-header",
+      "from": "gateway",
+      "header": {
+        "t": "event",
+        "id": "3",
+        "kind": "mjpeg",
+        "name": "camera",
+        "method": "",
+        "path": "",
+        "url": "",
+        "headers": {},
+        "fields": {
+          "frame_num": 42,
+          "note": "più"
+        },
+        "content_type": "image/jpeg",
+        "ts": 1767225600002,
+        "has_body": true
+      },
+      "body_hex": "ffd8ffd9",
+      "frame_hex": "000000c8000000047b2274223a226576656e74222c226964223a2233222c226b696e64223a226d6a706567222c226e616d65223a2263616d657261222c226d6574686f64223a22222c2270617468223a22222c2275726c223a22222c2268656164657273223a7b7d2c226669656c6473223a7b226672616d655f6e756d223a34322c226e6f7465223a227069c3b9227d2c22636f6e74656e745f74797065223a22696d6167652f6a706567222c227473223a313736373232353630303030322c226861735f626f6479223a747275657dffd8ffd9"
+    },
+    {
+      "name": "cancel",
+      "from": "gateway",
+      "header": {
+        "t": "cancel",
+        "id": "2"
+      },
+      "body_hex": "",
+      "frame_hex": "00000017000000007b2274223a2263616e63656c222c226964223a2232227d"
+    },
+    {
+      "name": "drain",
+      "from": "gateway",
+      "header": {
+        "t": "drain"
+      },
+      "body_hex": "",
+      "frame_hex": "0000000d000000007b2274223a22647261696e227d"
+    },
+    {
+      "name": "stop",
+      "from": "gateway",
+      "header": {
+        "t": "stop",
+        "deadline_ms": 5000
+      },
+      "body_hex": "",
+      "frame_hex": "0000001f000000007b2274223a2273746f70222c22646561646c696e655f6d73223a353030307d"
+    },
+    {
+      "name": "status",
+      "from": "worker",
+      "header": {
+        "t": "status",
+        "stage": "init_context"
+      },
+      "body_hex": "",
+      "frame_hex": "00000025000000007b2274223a22737461747573222c227374616765223a22696e69745f636f6e74657874227d"
+    },
+    {
+      "name": "ready",
+      "from": "worker",
+      "header": {
+        "t": "ready",
+        "v": 1,
+        "pid": 4242,
+        "concurrency": 1
+      },
+      "body_hex": "",
+      "frame_hex": "0000002e000000007b2274223a227265616479222c2276223a312c22706964223a343234322c22636f6e63757272656e6379223a317d"
+    },
+    {
+      "name": "response",
+      "from": "worker",
+      "header": {
+        "t": "response",
+        "id": "1",
+        "status": 200,
+        "content_type": "application/json",
+        "headers": {
+          "X-Reply": "yes"
+        }
+      },
+      "body_hex": "7b226974656d73223a205b5d7d",
+      "frame_hex": "000000640000000d7b2274223a22726573706f6e7365222c226964223a2231222c22737461747573223a3230302c22636f6e74656e745f74797065223a226170706c69636174696f6e2f6a736f6e222c2268656164657273223a7b22582d5265706c79223a22796573227d7d7b226974656d73223a205b5d7d"
+    },
+    {
+      "name": "response-defaults",
+      "from": "worker",
+      "header": {
+        "t": "response",
+        "id": "2"
+      },
+      "body_hex": "68656c6c6f",
+      "frame_hex": "00000019000000057b2274223a22726573706f6e7365222c226964223a2232227d68656c6c6f"
+    },
+    {
+      "name": "chunk-first",
+      "from": "worker",
+      "header": {
+        "t": "chunk",
+        "id": "3",
+        "status": 200,
+        "content_type": "text/event-stream",
+        "headers": {}
+      },
+      "body_hex": "646174613a206f6e650a0a",
+      "frame_hex": "000000530000000b7b2274223a226368756e6b222c226964223a2233222c22737461747573223a3230302c22636f6e74656e745f74797065223a22746578742f6576656e742d73747265616d222c2268656164657273223a7b7d7d646174613a206f6e650a0a"
+    },
+    {
+      "name": "chunk-next",
+      "from": "worker",
+      "header": {
+        "t": "chunk",
+        "id": "3"
+      },
+      "body_hex": "646174613a2074776f0a0a",
+      "frame_hex": "000000160000000b7b2274223a226368756e6b222c226964223a2233227d646174613a2074776f0a0a"
+    },
+    {
+      "name": "end",
+      "from": "worker",
+      "header": {
+        "t": "end",
+        "id": "3"
+      },
+      "body_hex": "",
+      "frame_hex": "00000014000000007b2274223a22656e64222c226964223a2233227d"
+    },
+    {
+      "name": "error",
+      "from": "worker",
+      "header": {
+        "t": "error",
+        "id": "1",
+        "message": "ValueError: boom",
+        "traceback": "Traceback (most recent call last):\n  ...\nValueError: boom\n"
+      },
+      "body_hex": "",
+      "frame_hex": "0000007f000000007b2274223a226572726f72222c226964223a2231222c226d657373616765223a2256616c75654572726f723a20626f6f6d222c2274726163656261636b223a2254726163656261636b20286d6f737420726563656e742063616c6c206c617374293a5c6e20202e2e2e5c6e56616c75654572726f723a20626f6f6d5c6e227d"
+    },
+    {
+      "name": "fatal",
+      "from": "worker",
+      "header": {
+        "t": "fatal",
+        "message": "RuntimeError: init failed",
+        "traceback": ""
+      },
+      "body_hex": "",
+      "frame_hex": "00000042000000007b2274223a22666174616c222c226d657373616765223a2252756e74696d654572726f723a20696e6974206661696c6564222c2274726163656261636b223a22227d"
+    },
+    {
+      "name": "unknown-member-is-ignored",
+      "from": "worker",
+      "header": {
+        "t": "ready",
+        "v": 1,
+        "pid": 1,
+        "concurrency": 2,
+        "added_later": true
+      },
+      "body_hex": "",
+      "frame_hex": "0000003e000000007b2274223a227265616479222c2276223a312c22706964223a312c22636f6e63757272656e6379223a322c2261646465645f6c61746572223a747275657d"
+    }
+  ]
+}

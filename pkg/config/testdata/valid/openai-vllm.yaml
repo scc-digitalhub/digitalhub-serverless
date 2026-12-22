@@ -1,0 +1,17 @@
+# OpenAI-compatible engine started by the gateway (topology T1).
+version: 1
+workload:
+  kind: server
+  command: ["python3", "-m", "vllm.entrypoints.openai.api_server", "--model", "/shared/model",
+            "--host", "127.0.0.1", "--port", "8001", "--served-model-name", "my-model"]
+  http: http://127.0.0.1:8001
+  readiness:
+    httpGet: /health
+    models: [my-model]
+    warmup:
+      path: /v1/chat/completions
+      body: {model: my-model, messages: [{role: user, content: ping}], max_tokens: 1}
+      timeout: 5m
+  restart: never
+interfaces:
+  - {kind: openai, port: 8000}

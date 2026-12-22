@@ -1,0 +1,21 @@
+# Every key of a Python workload and of the top level.
+version: 1
+name: my-function
+workload:
+  kind: python
+  handler: pkg.module:handler
+  workers: 2
+  concurrency: 4
+  preload: true
+  maxInFlight: 8
+  queueTimeout: 10s
+  timeout: 1m30s
+  initTimeout: 5m
+  restart: always
+  prepare: {command: ["/bin/bash", "prepare.sh"], timeout: 10m}
+interfaces:
+  - {kind: http, name: api, port: 8080, maxBodySize: 16Mi}
+health: {address: ":8082"}
+metrics: {prometheus: true}
+log: {level: debug, accessLog: true}
+drainTimeout: 20s

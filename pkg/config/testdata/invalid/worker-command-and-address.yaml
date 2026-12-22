@@ -1,0 +1,4 @@
+version: 1
+workload: {kind: worker, command: ["/app/worker"], address: "unix:///run/w.sock"}
+interfaces:
+  - {kind: http}

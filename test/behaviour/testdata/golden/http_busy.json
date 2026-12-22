@@ -1,0 +1,12 @@
+{
+  "rejected-while-busy": {
+    "status": 503,
+    "content_type": "",
+    "body": ""
+  },
+  "slow-request": {
+    "status": 200,
+    "content_type": "text/plain",
+    "body": "slow done"
+  }
+}

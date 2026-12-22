@@ -1,0 +1,5 @@
+# openai is pass-through only.
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - {kind: openai}

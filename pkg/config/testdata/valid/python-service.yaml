@@ -1,0 +1,5 @@
+# Python service, as Core writes it for python+serve.
+version: 1
+workload: {kind: python, handler: handler:handler, workers: 1}
+interfaces:
+  - {kind: http, port: 8080}

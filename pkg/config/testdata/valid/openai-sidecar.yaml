@@ -1,0 +1,8 @@
+# Engine in another container of the pod (topology T2): no command.
+version: 1
+workload:
+  kind: server
+  http: http://127.0.0.1:8001
+  readiness: {httpGet: /health, period: 2s, timeout: 1s, failureThreshold: 5}
+interfaces:
+  - {kind: openai, port: 8000, observe: route}

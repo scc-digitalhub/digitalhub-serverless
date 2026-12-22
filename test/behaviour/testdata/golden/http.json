@@ -1,0 +1,147 @@
+{
+  "context": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"greeting\": \"set by init_context\", \"init_calls\": 1, \"worker_id\": \"0\", \"logger_methods\": [\"debug\", \"info\", \"warn\", \"error\", \"debug_with\", \"info_with\", \"warn_with\", \"error_with\"], \"has_response\": true, \"has_user_data\": true}"
+  },
+  "event-delete": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"method\": \"DELETE\", \"path\": \"/event\", \"content_type\": \"\", \"body_type\": \"bytes\", \"body\": \"\", \"fields\": {}, \"headers\": {}, \"trigger_kind\": \"http\", \"has_id\": true, \"timestamp_type\": \"datetime\", \"get_header\": null}"
+  },
+  "event-get": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"method\": \"GET\", \"path\": \"/event\", \"content_type\": \"\", \"body_type\": \"NoneType\", \"body\": null, \"fields\": {\"a\": \"1\", \"b\": \"two\"}, \"headers\": {\"X-Test-One\": \"1\", \"X-Test-Two\": \"Two\"}, \"trigger_kind\": \"http\", \"has_id\": true, \"timestamp_type\": \"datetime\", \"get_header\": \"1\"}"
+  },
+  "event-post-binary": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"method\": \"POST\", \"path\": \"/event\", \"content_type\": \"application/octet-stream\", \"body_type\": \"bytes\", \"body\": \"\\u0000\\u0001\\u00ff\", \"fields\": {}, \"headers\": {}, \"trigger_kind\": \"http\", \"has_id\": true, \"timestamp_type\": \"datetime\", \"get_header\": null}"
+  },
+  "event-post-json-array": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"method\": \"POST\", \"path\": \"/event\", \"content_type\": \"application/json\", \"body_type\": \"list\", \"body\": [1, 2, 3], \"fields\": {}, \"headers\": {}, \"trigger_kind\": \"http\", \"has_id\": true, \"timestamp_type\": \"datetime\", \"get_header\": null}"
+  },
+  "event-post-json-charset": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"method\": \"POST\", \"path\": \"/event\", \"content_type\": \"application/json; charset=utf-8\", \"body_type\": \"bytes\", \"body\": \"{\\\"a\\\": 1}\", \"fields\": {}, \"headers\": {}, \"trigger_kind\": \"http\", \"has_id\": true, \"timestamp_type\": \"datetime\", \"get_header\": null}"
+  },
+  "event-post-json-empty": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"method\": \"POST\", \"path\": \"/event\", \"content_type\": \"application/json\", \"body_type\": \"bytes\", \"body\": \"\", \"fields\": {}, \"headers\": {}, \"trigger_kind\": \"http\", \"has_id\": true, \"timestamp_type\": \"datetime\", \"get_header\": null}"
+  },
+  "event-post-json-invalid": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"method\": \"POST\", \"path\": \"/event\", \"content_type\": \"application/json\", \"body_type\": \"bytes\", \"body\": \"{not json\", \"fields\": {}, \"headers\": {}, \"trigger_kind\": \"http\", \"has_id\": true, \"timestamp_type\": \"datetime\", \"get_header\": null}"
+  },
+  "event-post-json-object": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"method\": \"POST\", \"path\": \"/event\", \"content_type\": \"application/json\", \"body_type\": \"dict\", \"body\": {\"a\": 1, \"b\": [true, null]}, \"fields\": {}, \"headers\": {}, \"trigger_kind\": \"http\", \"has_id\": true, \"timestamp_type\": \"datetime\", \"get_header\": null}"
+  },
+  "event-post-json-scalar": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"method\": \"POST\", \"path\": \"/event\", \"content_type\": \"application/json\", \"body_type\": \"str\", \"body\": \"text\", \"fields\": {}, \"headers\": {}, \"trigger_kind\": \"http\", \"has_id\": true, \"timestamp_type\": \"datetime\", \"get_header\": null}"
+  },
+  "event-post-no-content-type": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"method\": \"POST\", \"path\": \"/event\", \"content_type\": \"\", \"body_type\": \"bytes\", \"body\": \"{\\\"a\\\": 1}\", \"fields\": {}, \"headers\": {}, \"trigger_kind\": \"http\", \"has_id\": true, \"timestamp_type\": \"datetime\", \"get_header\": null}"
+  },
+  "event-post-text": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"method\": \"POST\", \"path\": \"/event\", \"content_type\": \"text/plain\", \"body_type\": \"bytes\", \"body\": \"plain text\", \"fields\": {}, \"headers\": {}, \"trigger_kind\": \"http\", \"has_id\": true, \"timestamp_type\": \"datetime\", \"get_header\": null}"
+  },
+  "event-put": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"method\": \"PUT\", \"path\": \"/event\", \"content_type\": \"text/plain\", \"body_type\": \"bytes\", \"body\": \"put\", \"fields\": {}, \"headers\": {}, \"trigger_kind\": \"http\", \"has_id\": true, \"timestamp_type\": \"datetime\", \"get_header\": null}"
+  },
+  "raise": {
+    "status": 500,
+    "content_type": "text/plain",
+    "body": "Exception caught in handler - \"boom\": Traceback (most recent call last):"
+  },
+  "return-bytes": {
+    "status": 200,
+    "content_type": "text/plain",
+    "body": "AAFiaW5hcnn/",
+    "body_base64": true
+  },
+  "return-dict": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"a\": 1, \"b\": [1, 2], \"c\": {\"d\": null}}"
+  },
+  "return-empty-str": {
+    "status": 200,
+    "content_type": "text/plain",
+    "body": ""
+  },
+  "return-int": {
+    "status": 200,
+    "content_type": "text/plain",
+    "body": "42"
+  },
+  "return-list": {
+    "status": 200,
+    "content_type": "text/plain",
+    "body": "1"
+  },
+  "return-none": {
+    "status": 200,
+    "content_type": "text/plain",
+    "body": "None"
+  },
+  "return-response": {
+    "status": 418,
+    "content_type": "text/x-custom",
+    "headers": {
+      "X-Test-Reply": "yes"
+    },
+    "body": "teapot"
+  },
+  "return-response-bytes": {
+    "status": 200,
+    "content_type": "application/octet-stream",
+    "body": "AAFiaW5hcnn/",
+    "body_base64": true
+  },
+  "return-response-defaults": {
+    "status": 200,
+    "content_type": "text/plain",
+    "body": "defaults"
+  },
+  "return-response-dict": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": "{\"k\": \"v\"}"
+  },
+  "return-str": {
+    "status": 200,
+    "content_type": "text/plain",
+    "body": "hello"
+  },
+  "return-tuple": {
+    "status": 201,
+    "content_type": "text/plain",
+    "body": "created"
+  },
+  "return-tuple-dict": {
+    "status": 202,
+    "content_type": "application/json",
+    "body": "{\"accepted\": true}"
+  },
+  "unknown-path": {
+    "status": 404,
+    "content_type": "text/plain",
+    "body": "unknown path /nowhere"
+  }
+}

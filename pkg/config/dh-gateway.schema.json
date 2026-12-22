@@ -1,0 +1,1520 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dhgateway configuration, version 1",
+  "description": "Configuration file of the DigitalHub serverless gateway (dh-gateway.yaml). See docs/design/nuclio-free-processor.md, section 6.9.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Name of the function. Default for the OpenTelemetry service.name."
+    },
+    "workload": {
+      "$ref": "#/$defs/workload"
+    },
+    "interfaces": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/interface"
+      }
+    },
+    "health": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string",
+          "description": "Listen address of the health endpoint. Default \":8082\"."
+        }
+      },
+      "additionalProperties": false
+    },
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "prometheus": {
+          "type": "boolean",
+          "description": "Serve GET /metrics on the health address. Default false."
+        }
+      },
+      "additionalProperties": false
+    },
+    "log": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ],
+          "description": "Default info."
+        },
+        "accessLog": {
+          "type": "boolean",
+          "description": "Log one line per call at info level. Default false."
+        }
+      },
+      "additionalProperties": false
+    },
+    "drainTimeout": {
+      "$ref": "#/$defs/duration",
+      "description": "Time given to calls in flight when stopping. Default 20s."
+    }
+  },
+  "required": [
+    "version",
+    "workload",
+    "interfaces"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "$comment": "Support matrix, section 6.2 of the design.",
+      "if": {
+        "properties": {
+          "workload": {
+            "properties": {
+              "kind": {
+                "const": "python"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        },
+        "required": [
+          "workload"
+        ]
+      },
+      "then": {
+        "properties": {
+          "interfaces": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "job",
+                    "http",
+                    "openinference",
+                    "extproc",
+                    "websocket",
+                    "rtsp",
+                    "mjpeg"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workload": {
+            "properties": {
+              "kind": {
+                "const": "worker"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        },
+        "required": [
+          "workload"
+        ]
+      },
+      "then": {
+        "properties": {
+          "interfaces": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "http",
+                    "openinference",
+                    "extproc",
+                    "websocket",
+                    "rtsp",
+                    "mjpeg"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "A server workload is reached by pass-through only: no events (decision D5).",
+      "if": {
+        "properties": {
+          "workload": {
+            "properties": {
+              "kind": {
+                "const": "server"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        },
+        "required": [
+          "workload"
+        ]
+      },
+      "then": {
+        "properties": {
+          "interfaces": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "http",
+                    "openai",
+                    "openinference",
+                    "extproc",
+                    "websocket"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workload": {
+            "properties": {
+              "kind": {
+                "const": "command"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        },
+        "required": [
+          "workload"
+        ]
+      },
+      "then": {
+        "properties": {
+          "interfaces": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "job"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workload": {
+            "properties": {
+              "kind": {
+                "const": "tvm"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        },
+        "required": [
+          "workload"
+        ]
+      },
+      "then": {
+        "properties": {
+          "interfaces": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "openinference"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "A job cannot be combined with other interfaces.",
+      "if": {
+        "properties": {
+          "interfaces": {
+            "contains": {
+              "properties": {
+                "kind": {
+                  "const": "job"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            }
+          }
+        },
+        "required": [
+          "interfaces"
+        ]
+      },
+      "then": {
+        "properties": {
+          "interfaces": {
+            "maxItems": 1
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "duration": {
+      "type": "string",
+      "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ms|s|m|h))+)$",
+      "description": "A duration such as 500ms, 10s, 1m30s. 0 where the key allows \"none\"."
+    },
+    "size": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "pattern": "^[0-9]+(Ki|Mi|Gi|k|M|G)?$"
+        }
+      ],
+      "description": "Bytes, as a number or with a suffix: 4Mi, 500k."
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "prepare": {
+      "type": "object",
+      "description": "Command run once, to completion, before the workload starts. Exit 126 if it fails.",
+      "properties": {
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "Executable and arguments. No shell is involved."
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration",
+          "description": "0 means none. Default 0."
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "readiness": {
+      "type": "object",
+      "description": "Checks that decide the workload.initialized and workload.warm gates.",
+      "properties": {
+        "httpGet": {
+          "type": "string",
+          "pattern": "^/",
+          "description": "Path of the workload that must answer 2xx."
+        },
+        "grpc": {
+          "type": "boolean",
+          "description": "Use the gRPC readiness of the protocol."
+        },
+        "tcp": {
+          "type": "boolean",
+          "description": "A TCP connection must succeed."
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "description": "Model names the workload must list."
+        },
+        "warmup": {
+          "type": "object",
+          "description": "One real request sent once per workload start; it must be answered with 2xx.",
+          "properties": {
+            "path": {
+              "type": "string",
+              "pattern": "^/"
+            },
+            "method": {
+              "type": "string",
+              "description": "Default POST."
+            },
+            "contentType": {
+              "type": "string",
+              "description": "Default application/json."
+            },
+            "body": {
+              "description": "Request body: a string is sent as it is, any other value as JSON."
+            },
+            "timeout": {
+              "$ref": "#/$defs/duration",
+              "description": "Default 5m."
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false
+        },
+        "period": {
+          "$ref": "#/$defs/duration",
+          "description": "Default 1s."
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration",
+          "description": "Default 1s."
+        },
+        "failureThreshold": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Default 3."
+        }
+      },
+      "additionalProperties": false
+    },
+    "tensor": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "datatype": {
+          "type": "string"
+        },
+        "shape": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "scale": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "zero_point": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "quantized_dimension": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "datatype",
+        "shape"
+      ],
+      "additionalProperties": false
+    },
+    "workload": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "python",
+            "worker",
+            "server",
+            "command",
+            "tvm"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "python"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/workload_python"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "worker"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/workload_worker"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "server"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/workload_server"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "command"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/workload_command"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "tvm"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/workload_tvm"
+          }
+        }
+      ]
+    },
+    "workload_python": {
+      "type": "object",
+      "description": "A Python function, run by the dhserverless worker.",
+      "properties": {
+        "kind": {
+          "const": "python"
+        },
+        "handler": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "module:function of the handler."
+        },
+        "workers": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Python processes. Default 1."
+        },
+        "concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Calls in flight per process. Default 1."
+        },
+        "preload": {
+          "type": "boolean",
+          "description": "Run init_context once and fork the workers. Default false."
+        },
+        "maxInFlight": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, unlimited otherwise."
+        },
+        "queueTimeout": {
+          "$ref": "#/$defs/duration",
+          "description": "How long a call waits for capacity before it is rejected as busy. Default 10s."
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration",
+          "description": "Deadline of each call. 0 means none. Default 0."
+        },
+        "initTimeout": {
+          "$ref": "#/$defs/duration",
+          "description": "Time the workload has to pass its readiness gates at start. 0 means no limit. Default 0."
+        },
+        "readiness": {
+          "$ref": "#/$defs/readiness"
+        },
+        "prepare": {
+          "$ref": "#/$defs/prepare"
+        },
+        "restart": {
+          "enum": [
+            "always",
+            "never"
+          ],
+          "description": "What happens when the managed process of a service exits: restart it in place, or exit with its code. Default: always for python and worker, never for server."
+        }
+      },
+      "required": [
+        "kind",
+        "handler"
+      ],
+      "additionalProperties": false
+    },
+    "workload_worker": {
+      "type": "object",
+      "description": "An executable that speaks the worker protocol.",
+      "properties": {
+        "kind": {
+          "const": "worker"
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "Executable and arguments. No shell is involved."
+        },
+        "workers": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Processes started from command. Default 1."
+        },
+        "address": {
+          "type": "string",
+          "pattern": "^(unix|tcp)://.+",
+          "description": "Where an external worker listens."
+        },
+        "allowRemote": {
+          "type": "boolean",
+          "description": "Allow an address that is not loopback or a Unix socket. Default false."
+        },
+        "maxInFlight": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, unlimited otherwise."
+        },
+        "queueTimeout": {
+          "$ref": "#/$defs/duration",
+          "description": "How long a call waits for capacity before it is rejected as busy. Default 10s."
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration",
+          "description": "Deadline of each call. 0 means none. Default 0."
+        },
+        "initTimeout": {
+          "$ref": "#/$defs/duration",
+          "description": "Time the workload has to pass its readiness gates at start. 0 means no limit. Default 0."
+        },
+        "readiness": {
+          "$ref": "#/$defs/readiness"
+        },
+        "prepare": {
+          "$ref": "#/$defs/prepare"
+        },
+        "restart": {
+          "enum": [
+            "always",
+            "never"
+          ],
+          "description": "What happens when the managed process of a service exits: restart it in place, or exit with its code. Default: always for python and worker, never for server."
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "command"
+          ]
+        },
+        {
+          "required": [
+            "address"
+          ]
+        }
+      ]
+    },
+    "workload_server": {
+      "type": "object",
+      "description": "A process that already serves the protocol of the interfaces. Reached by pass-through only.",
+      "properties": {
+        "kind": {
+          "const": "server"
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "Executable and arguments. No shell is involved."
+        },
+        "http": {
+          "type": "string",
+          "pattern": "^(http|unix)://.+",
+          "description": "Where the workload serves HTTP."
+        },
+        "grpc": {
+          "type": "string",
+          "minLength": 1,
+          "description": "host:port, or unix://path, where the workload serves gRPC."
+        },
+        "allowRemote": {
+          "type": "boolean",
+          "description": "Allow an address that is not loopback or a Unix socket. Default false."
+        },
+        "maxInFlight": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, unlimited otherwise."
+        },
+        "queueTimeout": {
+          "$ref": "#/$defs/duration",
+          "description": "How long a call waits for capacity before it is rejected as busy. Default 10s."
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration",
+          "description": "Deadline of each call. 0 means none. Default 0."
+        },
+        "initTimeout": {
+          "$ref": "#/$defs/duration",
+          "description": "Time the workload has to pass its readiness gates at start. 0 means no limit. Default 0."
+        },
+        "readiness": {
+          "$ref": "#/$defs/readiness"
+        },
+        "prepare": {
+          "$ref": "#/$defs/prepare"
+        },
+        "restart": {
+          "enum": [
+            "always",
+            "never"
+          ],
+          "description": "What happens when the managed process of a service exits: restart it in place, or exit with its code. Default: always for python and worker, never for server."
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "http"
+          ]
+        },
+        {
+          "required": [
+            "grpc"
+          ]
+        }
+      ]
+    },
+    "workload_command": {
+      "type": "object",
+      "description": "A process run to completion. Job only.",
+      "properties": {
+        "kind": {
+          "const": "command"
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "Executable and arguments. No shell is involved."
+        },
+        "prepare": {
+          "$ref": "#/$defs/prepare"
+        }
+      },
+      "required": [
+        "kind",
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "workload_tvm": {
+      "type": "object",
+      "description": "A TVM model run inside the gateway. Needs a gateway built with the tvm tag.",
+      "properties": {
+        "kind": {
+          "const": "tvm"
+        },
+        "modelDir": {
+          "type": "string",
+          "description": "Directory of the compiled model. Default: the TVM_MODEL_DIR environment variable."
+        },
+        "numThreads": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Size of the TVM thread pool. Default: the TVM_NUM_THREADS environment variable."
+        },
+        "maxInFlight": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, unlimited otherwise."
+        },
+        "queueTimeout": {
+          "$ref": "#/$defs/duration",
+          "description": "How long a call waits for capacity before it is rejected as busy. Default 10s."
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration",
+          "description": "Deadline of each call. 0 means none. Default 0."
+        },
+        "initTimeout": {
+          "$ref": "#/$defs/duration",
+          "description": "Time the workload has to pass its readiness gates at start. 0 means no limit. Default 0."
+        },
+        "readiness": {
+          "$ref": "#/$defs/readiness"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "interface": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "job",
+            "http",
+            "openai",
+            "openinference",
+            "extproc",
+            "websocket",
+            "rtsp",
+            "mjpeg"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "job"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/interface_job"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "http"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/interface_http"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "openai"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/interface_openai"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "openinference"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/interface_openinference"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "extproc"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/interface_extproc"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "websocket"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/interface_websocket"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "rtsp"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/interface_rtsp"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "mjpeg"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/interface_mjpeg"
+          }
+        }
+      ]
+    },
+    "interface_job": {
+      "type": "object",
+      "description": "Run the workload to completion. No listener, no event.",
+      "properties": {
+        "kind": {
+          "const": "job"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the interface in logs, traces and events. Default: the kind."
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration",
+          "description": "Longest run. The job is stopped and exits with 124 after it. 0 means none."
+        },
+        "input": {
+          "description": "Value made available to the workload in the file named by DH_JOB_INPUT; for Python also event.body."
+        },
+        "inputFile": {
+          "type": "string",
+          "description": "File whose content is the input, instead of an inline value."
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "input",
+          "inputFile"
+        ]
+      }
+    },
+    "interface_http": {
+      "type": "object",
+      "description": "Arbitrary HTTP requests.",
+      "properties": {
+        "kind": {
+          "const": "http"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the interface in logs, traces and events. Default: the kind."
+        },
+        "port": {
+          "$ref": "#/$defs/port",
+          "description": "Default 8080."
+        },
+        "maxBodySize": {
+          "$ref": "#/$defs/size",
+          "description": "Largest request body. Default 4Mi for events; unlimited for pass-through."
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "interface_openai": {
+      "type": "object",
+      "description": "OpenAI-compatible APIs. Pass-through only.",
+      "properties": {
+        "kind": {
+          "const": "openai"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the interface in logs, traces and events. Default: the kind."
+        },
+        "port": {
+          "$ref": "#/$defs/port",
+          "description": "Default 8080."
+        },
+        "observe": {
+          "enum": [
+            "usage",
+            "route"
+          ],
+          "description": "usage reads model and token usage from the relayed bodies; route keeps path-level telemetry only. Default usage."
+        },
+        "maxBodySize": {
+          "$ref": "#/$defs/size",
+          "description": "Largest request body. Default unlimited."
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "interface_openinference": {
+      "type": "object",
+      "description": "Open Inference protocol v2, REST and gRPC.",
+      "properties": {
+        "kind": {
+          "const": "openinference"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the interface in logs, traces and events. Default: the kind."
+        },
+        "rest_port": {
+          "$ref": "#/$defs/port",
+          "description": "Default 8080."
+        },
+        "grpc_port": {
+          "$ref": "#/$defs/port",
+          "description": "Default 9000."
+        },
+        "enable_rest": {
+          "type": "boolean",
+          "description": "Default true."
+        },
+        "enable_grpc": {
+          "type": "boolean",
+          "description": "Default true."
+        },
+        "model_name": {
+          "type": "string",
+          "description": "Default \"model\"."
+        },
+        "model_version": {
+          "type": "string",
+          "description": "Default \"1\"."
+        },
+        "input_tensors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tensor"
+          }
+        },
+        "output_tensors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tensor"
+          }
+        },
+        "translate": {
+          "type": "boolean",
+          "description": "Pass-through: serve gRPC in front of a REST-only workload. Default false."
+        },
+        "validate": {
+          "type": "boolean",
+          "description": "Pass-through: validate tensors before relaying. Default false."
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "interface_extproc": {
+      "type": "object",
+      "description": "Envoy external processor.",
+      "properties": {
+        "kind": {
+          "const": "extproc"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the interface in logs, traces and events. Default: the kind."
+        },
+        "type": {
+          "enum": [
+            "preprocessor",
+            "postprocessor",
+            "wrapprocessor",
+            "observeprocessor"
+          ]
+        },
+        "port": {
+          "$ref": "#/$defs/port"
+        },
+        "gracefulShutdownTimeout": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Seconds."
+        },
+        "maxConcurrentStreams": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "processingOptions": {
+          "type": "object",
+          "properties": {
+            "logStream": {
+              "type": "boolean"
+            },
+            "logPhases": {
+              "type": "boolean"
+            },
+            "updateExtProcHeader": {
+              "type": "boolean"
+            },
+            "updateDurationHeader": {
+              "type": "boolean"
+            },
+            "requestIdHeaderName": {
+              "type": "string"
+            },
+            "requestIdFallback": {
+              "type": "string"
+            },
+            "bufferStreamedBodies": {
+              "type": "boolean"
+            },
+            "perRequestBodyBufferBytes": {
+              "type": "integer",
+              "minimum": -1
+            },
+            "decompressBodies": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "interface_websocket": {
+      "type": "object",
+      "description": "WebSocket server.",
+      "properties": {
+        "kind": {
+          "const": "websocket"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the interface in logs, traces and events. Default: the kind."
+        },
+        "websocket_addr": {
+          "type": "string",
+          "description": "Listen address."
+        },
+        "chunk_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "trim_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "processing_interval": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Milliseconds."
+        },
+        "is_stream": {
+          "type": "boolean",
+          "description": "Default false."
+        }
+      },
+      "required": [
+        "kind",
+        "websocket_addr"
+      ],
+      "additionalProperties": false
+    },
+    "interface_rtsp": {
+      "type": "object",
+      "description": "RTSP stream reader.",
+      "properties": {
+        "kind": {
+          "const": "rtsp"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the interface in logs, traces and events. Default: the kind."
+        },
+        "rtsp_url": {
+          "type": "string",
+          "description": "Stream to read."
+        },
+        "chunk_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "trim_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "processing_interval": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Milliseconds."
+        },
+        "media_type": {
+          "enum": [
+            "audio",
+            "video"
+          ],
+          "description": "Default audio."
+        },
+        "sink": {
+          "$ref": "#/$defs/sink"
+        }
+      },
+      "required": [
+        "kind",
+        "rtsp_url"
+      ],
+      "additionalProperties": false
+    },
+    "interface_mjpeg": {
+      "type": "object",
+      "description": "MJPEG stream reader.",
+      "properties": {
+        "kind": {
+          "const": "mjpeg"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the interface in logs, traces and events. Default: the kind."
+        },
+        "url": {
+          "type": "string",
+          "description": "Stream to read."
+        },
+        "processing_factor": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Process one frame in every N. Default 1."
+        },
+        "sink": {
+          "$ref": "#/$defs/sink"
+        }
+      },
+      "required": [
+        "kind",
+        "url"
+      ],
+      "additionalProperties": false
+    },
+    "sink": {
+      "type": "object",
+      "description": "Where the results of a media interface are sent. The attributes of the sink are at the same level as kind.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "rtsp",
+            "mjpeg",
+            "websocket",
+            "webhook"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "rtsp"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/sink_rtsp"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "mjpeg"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/sink_mjpeg"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "websocket"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/sink_websocket"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "webhook"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/sink_webhook"
+          }
+        }
+      ]
+    },
+    "sink_rtsp": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "rtsp"
+        },
+        "port": {
+          "$ref": "#/$defs/port"
+        },
+        "path": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "video",
+            "audio"
+          ]
+        },
+        "sample_rate": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "channels": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "sink_mjpeg": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "mjpeg"
+        },
+        "port": {
+          "$ref": "#/$defs/port"
+        },
+        "path": {
+          "type": "string"
+        },
+        "boundary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "sink_websocket": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "websocket"
+        },
+        "url": {
+          "type": "string"
+        },
+        "messageType": {
+          "enum": [
+            "text",
+            "binary"
+          ]
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Seconds."
+        }
+      },
+      "required": [
+        "kind",
+        "url"
+      ],
+      "additionalProperties": false
+    },
+    "sink_webhook": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "webhook"
+        },
+        "url": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Seconds."
+        },
+        "maxRetries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retryDelay": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Seconds."
+        }
+      },
+      "required": [
+        "kind",
+        "url"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

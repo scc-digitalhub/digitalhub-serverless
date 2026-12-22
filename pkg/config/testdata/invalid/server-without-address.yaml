@@ -1,0 +1,4 @@
+version: 1
+workload: {kind: server, command: ["/app/server"]}
+interfaces:
+  - {kind: http}

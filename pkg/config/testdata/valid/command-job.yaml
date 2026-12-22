@@ -1,0 +1,8 @@
+# Any command run to completion.
+version: 1
+workload:
+  kind: command
+  command: ["/app/train", "--epochs", "3"]
+  prepare: {command: ["/bin/sh", "-c", "echo preparing"]}
+interfaces:
+  - {kind: job, timeout: 2h, input: {dataset: "store://project/dataitem/data"}}

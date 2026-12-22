@@ -1,0 +1,12 @@
+# RTSP audio chunks to a Python function, results to a webhook.
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - kind: rtsp
+    rtsp_url: rtsp://camera:8554/stream
+    media_type: audio
+    chunk_bytes: 16000
+    max_bytes: 1440000
+    trim_bytes: 1120000
+    processing_interval: 2000
+    sink: {kind: webhook, url: "http://consumer:9000/results", method: POST, headers: {X-Source: rtsp}, timeout: 5, maxRetries: 3, retryDelay: 1}

@@ -1,0 +1,5 @@
+# WebSocket messages to an external worker over a Unix socket.
+version: 1
+workload: {kind: worker, address: unix:///run/dh/worker.sock}
+interfaces:
+  - {kind: websocket, websocket_addr: ":9090", is_stream: true, chunk_bytes: 160000}
