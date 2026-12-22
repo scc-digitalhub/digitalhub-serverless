@@ -135,9 +135,11 @@ Each item below was checked in the code.
 6. **Workarounds for the worker model.** The extproc trigger keeps per-worker arrays
    (`events`, `activeContexts`, `timeouts`, `answering`) to map timeouts to requests.
 7. **Port clash.** Webadmin listens on `:8081`, the MJPEG sink's default port.
-8. **Telemetry in Python.** HTTP spans and metrics are computed per request in
-   [observable_executor.py](../../pkg/processor/runtime/python/py/observable_executor.py);
-   they cost handler time and miss the time spent waiting for a worker.
+8. **Telemetry in Python.** The processor produces no HTTP spans or metrics. The layer
+   ships a Python helper for it,
+   [observable_executor.py](../../pkg/processor/runtime/python/py/observable_executor.py),
+   which a handler has to call itself; what it measures costs handler time and misses the
+   time spent waiting for a worker.
 9. **TVM tensors take a JSON round trip.** For gRPC, the OpenInference trigger converts
    the request to the REST JSON form
    ([grpc.go](../../pkg/processor/trigger/openinference/grpc.go), `ModelInfer`), the TVM
@@ -163,7 +165,6 @@ mount path is Core's choice. `/opt/dh` is used in this document.
 | `bin/dhgateway` | the gateway (static binary) |
 | `bin/uv`, `bin/uvx` | as today |
 | `python/dhserverless/` | the Python worker, as source, standard library only |
-| `python/run_handler.py`, `python/observable_executor.py` | the DigitalHub handler helpers that today's layer ships next to the processor, taking their types from `dhserverless` (`py/` in this repository) |
 | `whl/` | wheels for the DigitalHub SDK and runtimes, as today |
 | `requirements/common.txt` | DigitalHub SDK and runtime requirements, as today |
 
@@ -1116,8 +1117,10 @@ drainTimeout: 20s
 | `dh.workload.ready` | gauge |
 | `dh.workload.startup.duration` | histogram, time to pass each readiness gate |
 
-- Python: the HTTP profile in `observable_executor` stays for content tracing; its
-  duration and size metrics are removed because the gateway produces them.
+- Python: nothing to call and nothing shipped. The spans and metrics of a call come from
+  the gateway; the `observable_executor.py` helper of today's layer is not carried over.
+  A function that has the OpenTelemetry API installed gets the gateway's span as the
+  parent of its own.
 
 **Logging**
 
@@ -1244,6 +1247,7 @@ Core (W19).
 | Admin API `:8081` | yes | removed | – |
 | `context.platform.call_function` | yes | not supported | – |
 | Python logs | over socket, re-emitted by Go | direct stdout JSON | – |
+| Python files in the layer | the wrapper, `run_handler.py`, `observable_executor.py` | the `dhserverless` package only; HTTP telemetry comes from the gateway | anything that imports `observable_executor` or `run_handler` from the layer |
 | Python interpreter variable | `NUCLIO_PYTHON_EXE_PATH` | `DH_PYTHON` | if set by Core |
 | OpenAI-compatible servers | outside the processor | `openai` interface | optional adoption in model-serving runtimes |
 | Non-Python workloads | the framework's own runtimes | worker protocol, pass-through, command | optional adoption |
@@ -1369,7 +1373,6 @@ Measured on the reference laptop, same scenarios as the baseline of phase 0
 ### Phase 7: efficiency and adoption (about 2 weeks)
 
 - [ ] `concurrency` for sync and async Python handlers; `preload`.
-- [ ] Remove the duplicate HTTP metrics from `observable_executor`.
 - [ ] Re-run all benchmarks against the baseline.
 - [ ] Proposal for Core: using the gateway in the `container` and model-serving runtimes,
       as a managed child (T1) or as a sidecar (T2).

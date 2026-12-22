@@ -36,11 +36,6 @@ RUN go mod download
 COPY . ./
 RUN CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${GIT_TAG}" -o /out/dhgateway ./cmd/dhgateway
 
-# --- Python files: the worker package and the DigitalHub handler helpers ---
-FROM scratch AS python-files
-COPY py/dhserverless /python/dhserverless
-COPY py/run_handler.py py/observable_executor.py /python/
-
 # --- uv ---
 FROM ghcr.io/astral-sh/uv:${UV_IMAGE_TAG} AS uv
 
@@ -79,6 +74,6 @@ FROM scratch
 LABEL org.opencontainers.image.source=https://github.com/scc-digitalhub/digitalhub-serverless
 COPY --from=go-builder /out/dhgateway /opt/dh/bin/dhgateway
 COPY --from=uv /uv /uvx /opt/dh/bin/
-COPY --from=python-files /python /opt/dh/python
+COPY py/dhserverless /opt/dh/python/dhserverless
 COPY --from=python-wheels /whl /opt/dh/whl/
 COPY --from=python-wheels /requirements/common.txt /opt/dh/requirements/common.txt
