@@ -4,7 +4,7 @@
 ARG PYTHON_VERSION=3.12
 
 ARG TARGETARCH
-ARG NUCLIO_LABEL=latest
+ARG NUCLIO_LABEL=1.14.2
 ARG NUCLIO_ARCH=${TARGETARCH}
 ARG NUCLIO_DOCKER_IMAGE_TAG=${NUCLIO_LABEL}-${NUCLIO_ARCH}
 ARG NUCLIO_DOCKER_REPO=quay.io/nuclio
@@ -22,7 +22,7 @@ ARG DH_HYDRA_VERSION=0.16.2b1
 ARG DH_RAY_VERSION=0.16.2b1
 
 # --- Build processor binary ---
-FROM  golang:1.25 AS go-builder
+FROM  golang:1.27 AS go-builder
 WORKDIR /src/digitalhub-serverless
 # Cache go modules
 COPY go.mod go.sum ./

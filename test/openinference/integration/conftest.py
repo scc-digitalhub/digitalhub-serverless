@@ -12,10 +12,16 @@ Environment:
   OI_PYTHON           Python running the handlers (needs nuclio-sdk, msgpack, numpy);
                       defaults to the interpreter running the tests
   OI_EXTERNAL         set to 1 when the services are already running: nothing is
-                      built or started
+                      built or started, and the ports are the ones in the examples'
+                      processor.yaml
+
+Each started service listens on free ports, written into a copy of its
+processor.yaml, so no fixed port needs to be available.
 """
 
 import os
+import re
+import socket
 import signal
 import subprocess
 import sys
@@ -43,8 +49,8 @@ class Service:
     directory: str
     model: str
     version: str
-    rest_port: int
-    grpc_port: int
+    rest_port: int = None
+    grpc_port: int = None
     process: subprocess.Popen = None
     log: Path = None
     _http: requests.Session = field(default_factory=requests.Session)
@@ -93,10 +99,36 @@ class Service:
 
 
 SERVICES = {
-    "echo": Service("tensor_echo", "echo", "1", 18080, 19080),
-    "classifier": Service("linear_classifier", "classifier", "3", 18081, 19081),
-    "text": Service("text_service", "text", "1", 18082, 19082),
+    "echo": Service("tensor_echo", "echo", "1"),
+    "classifier": Service("linear_classifier", "classifier", "3"),
+    "text": Service("text_service", "text", "1"),
 }
+
+PORT_ATTRIBUTE = re.compile(r"^(\s*(rest_port|grpc_port):\s*)(\d+)\s*$", re.MULTILINE)
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def configured_ports(service):
+    """The ports in the example's processor.yaml (for services started by hand)."""
+    ports = {name: int(port) for _, name, port in
+             PORT_ATTRIBUTE.findall((EXAMPLES / service.directory / "processor.yaml").read_text())}
+    return ports["rest_port"], ports["grpc_port"]
+
+
+def write_config(service, directory):
+    """A copy of the example's processor.yaml listening on the service's ports."""
+    ports = {"rest_port": service.rest_port, "grpc_port": service.grpc_port}
+    source = (EXAMPLES / service.directory / "processor.yaml").read_text()
+    config, replaced = PORT_ATTRIBUTE.subn(lambda m: f"{m.group(1)}{ports[m.group(2)]}", source)
+    assert replaced == 2, f"{service.directory}/processor.yaml must set rest_port and grpc_port"
+    path = directory / f"{service.directory}-processor.yaml"
+    path.write_text(config)
+    return path
 
 
 def build_processor(directory):
@@ -120,6 +152,8 @@ def ready(service):
 
 def start(service, binary, python, logs):
     directory = EXAMPLES / service.directory
+    service.rest_port, service.grpc_port = free_port(), free_port()
+    config = write_config(service, logs)
     service.log = logs / f"{service.directory}.log"
     env = dict(
         os.environ,
@@ -129,7 +163,7 @@ def start(service, binary, python, logs):
     )
     with open(service.log, "wb") as log:
         service.process = subprocess.Popen(
-            [str(binary), "--config", str(directory / "processor.yaml"),
+            [str(binary), "--config", str(config),
              "--platform-config", str(EXAMPLES / "platform.yaml")],
             cwd=REPOSITORY, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
@@ -148,7 +182,10 @@ def stop(service):
 @pytest.fixture(scope="session")
 def services(tmp_path_factory):
     external = os.environ.get("OI_EXTERNAL") == "1"
-    if not external:
+    if external:
+        for service in SERVICES.values():
+            service.rest_port, service.grpc_port = configured_ports(service)
+    else:
         workdir = tmp_path_factory.mktemp("openinference")
         binary = os.environ.get("OI_PROCESSOR_BIN") or build_processor(workdir)
         python = os.environ.get("OI_PYTHON", sys.executable)

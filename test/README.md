@@ -92,6 +92,7 @@ test/<test-name>/
 ├── <test-name>-processor.yaml  # Function configuration
 ├── test_handler.py           # Python handler implementation
 ├── _nuclio_wrapper.py        # Nuclio Python runtime wrapper
+├── wrapper_common.py         # Imported by the wrapper, must sit next to it
 └── *_test_server.py          # Optional test servers (WebSocket, Webhook)
 ```
 
@@ -148,7 +149,9 @@ The following tests demonstrate the sink abstraction integration:
    - `run.sh` - Execution script
    - `<name>-processor.yaml` - Function configuration
    - `test_handler.py` - Handler implementation
-   - `_nuclio_wrapper.py` - Copy from another test
+   - `_nuclio_wrapper.py` and `wrapper_common.py` - Copy both from another test. They are the
+     files of the `quay.io/nuclio/handler-builder-python-onbuild:1.14.2` image the runtime
+     images are built from (`NUCLIO_LABEL` in `Dockerfile.handler`), which need `nuclio-sdk==0.5.15`
 3. Make `run.sh` executable: `chmod +x test/<name>/run.sh`
 4. Document the test in this README
 

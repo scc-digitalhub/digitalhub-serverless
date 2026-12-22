@@ -432,6 +432,7 @@ func (p *Processor) createTriggers(processorConfiguration *processor.Configurati
 					Configuration:        processorConfiguration,
 					FunctionLogger:       p.functionLogger,
 					ControlMessageBroker: abstractControlMessageBroker,
+					Mode:                 triggerConfiguration.Mode,
 				},
 				p.namedWorkerAllocators,
 				p.restartTriggerChan)
@@ -470,7 +471,8 @@ func (p *Processor) listenOnCompleteMessage(controlMessageChan chan *controlcomm
 		// retrieve attributes from control message
 		explicitCompleteAttributes := streamCompleteControlMessage.Attributes
 
-		status := explicitCompleteAttributes["status"].(bool)
+		// "status" is true when the run failed
+		status, _ := explicitCompleteAttributes["status"].(bool)
 		// TODO decide on status value
 		p.logger.DebugWith("Status", "status", status)
 		p.statusError = status
@@ -687,8 +689,19 @@ func (p *Processor) terminateAllTriggers(signal os.Signal) {
 		// drains all workers in trigger (for each trigger in parallel)
 		go func(triggerInstance trigger.Trigger, wg *sync.WaitGroup) {
 			defer wg.Done()
+
+			// invoke termination callbacks for all workers
 			if err := triggerInstance.SignalWorkersToTerminate(); err != nil {
 				p.logger.WarnWith("Failed to signal worker termination",
+					"triggerKind", triggerInstance.GetKind(),
+					"triggerName", triggerInstance.GetName(),
+					"err", err.Error())
+			}
+
+			// stop trigger, do it after sending sigterm
+			// to allow responding on the last event
+			if _, err := triggerInstance.Stop(false); err != nil {
+				p.logger.WarnWith("Failed to stop trigger",
 					"triggerKind", triggerInstance.GetKind(),
 					"triggerName", triggerInstance.GetName(),
 					"err", err.Error())

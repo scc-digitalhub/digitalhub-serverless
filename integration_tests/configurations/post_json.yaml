@@ -9,6 +9,4 @@ spec:
   triggers:
     myHttpTrigger:
       kind: http
-      attributes:
-        port: 8080
       maxWorkers: 1

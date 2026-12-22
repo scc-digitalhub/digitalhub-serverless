@@ -11,7 +11,7 @@ ARG TVM_VERSION=unknown
 ARG TVM_GIT_COMMIT=unknown
 ARG TVM_FFI_VERSION=unknown
 ARG TVM_FFI_GIT_COMMIT=unknown
-FROM golang:1.25 AS build
+FROM golang:1.27 AS build
 ARG TVM_VERSION
 ARG TVM_GIT_COMMIT
 COPY tvm-include /opt/tvm/include

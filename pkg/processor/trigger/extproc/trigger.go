@@ -200,7 +200,7 @@ func (ep *extproc) handleRequest(ctx *RequestContext, body []byte) (*nuclio.Resp
 	// Clear active context in case of error
 	if submitError != nil || processError != nil {
 		for i, activeCtx := range ep.activeContexts {
-			if activeCtx.ctx == ctx {
+			if activeCtx != nil && activeCtx.ctx == ctx {
 				ep.activeContexts[i] = nil
 				break
 			}
@@ -213,7 +213,7 @@ func (ep *extproc) handleRequest(ctx *RequestContext, body []byte) (*nuclio.Resp
 	}
 
 	if processError != nil {
-		return nil, submitError
+		return nil, processError
 	}
 
 	// format the response into the context, based on its type

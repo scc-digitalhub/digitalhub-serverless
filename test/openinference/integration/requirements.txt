@@ -1,7 +1,8 @@
 # Clients and runtime for the OpenInference integration tests.
-# nuclio-sdk and msgpack run the example handlers (through ../_nuclio_wrapper.py).
-nuclio-sdk>=0.6.3
-msgpack
+# nuclio-sdk and msgpack run the example handlers (through ../_nuclio_wrapper.py), in
+# the versions of nuclio's 1.14.2 handler image the runtime images are built from.
+nuclio-sdk==0.5.15
+msgpack==1.1.0
 numpy>=2
 requests
 pytest

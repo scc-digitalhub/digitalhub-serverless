@@ -2,230 +2,77 @@ package integrationtests
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
-	"os/exec"
 	"reflect"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
 )
 
 func TestGetRequest(t *testing.T) {
-	configPath, env := setupProcessorEnv(t, "get.yaml")
-	cmd := exec.Command("go", "run", "../cmd/processor", "--config="+configPath)
-	cmd.Env = env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Failed to start processor: %v", err)
-	}
-	defer func() {
-		if cmd.Process != nil {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			cmd.Wait()
-		}
-	}()
+	p := startProcessor(t, "get.yaml")
+	p.waitReady(t)
 
-	url := "http://localhost:8080"
-	ready := false
-	for range 20 {
-		time.Sleep(500 * time.Millisecond)
-		resp, err := http.Get(url)
-		if err == nil {
-			resp.Body.Close()
-			ready = true
-			break
-		}
-	}
-	if !ready {
-		cmd.Process.Kill()
-		t.Fatalf("Processor did not start within timeout")
-	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
-	if err != nil {
-		t.Fatalf("Failed to create request: %v", err)
-	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := http.Get(p.URL)
 	if err != nil {
 		t.Fatalf("Failed to send request: %v", err)
 	}
+	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("Failed to read response body: %v", err)
 	}
-	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("Unexpected status code: %d", resp.StatusCode)
 	}
-	actualResponse := string(body)
-	expectedResponse := "Hello, world!"
-	if actualResponse != expectedResponse {
-		t.Fatalf("Response mismatch.\nExpected: %v\nActual: %v", expectedResponse, actualResponse)
-	} else {
-		t.Logf("\nCorrect.\nExpected: %v\nActual: %v", expectedResponse, actualResponse)
+	if actual, expected := string(body), "Hello, world!"; actual != expected {
+		t.Fatalf("Response mismatch.\nExpected: %v\nActual: %v", expected, actual)
 	}
-	t.Logf("HTTP trigger responded with status: %d", resp.StatusCode)
 }
 
 func TestPostTextRequest(t *testing.T) {
-	configPath, env := setupProcessorEnv(t, "post_text.yaml")
-	cmd := exec.Command("go", "run", "../cmd/processor", "--config="+configPath)
-	cmd.Env = env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Failed to start processor: %v", err)
-	}
-	defer func() {
-		if cmd.Process != nil {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			cmd.Wait()
-		}
-	}()
+	p := startProcessor(t, "post_text.yaml")
+	p.waitReady(t)
 
-	url := "http://localhost:8080"
-	ready := false
-	for range 20 {
-		time.Sleep(500 * time.Millisecond)
-		resp, err := http.Get(url)
-		if err == nil {
-			resp.Body.Close()
-			ready = true
-			break
+	for _, tc := range []struct{ name, expected string }{
+		{"world", "Hello, world!"},
+		{"John", "Hello, John!"},
+	} {
+		// no content type: the function reads the raw body
+		status, body := p.post(t, "", strings.NewReader(tc.name))
+		if status != http.StatusOK {
+			t.Fatalf("Unexpected status code: %d", status)
+		}
+		if body != tc.expected {
+			t.Fatalf("Response mismatch.\nExpected: %v\nActual: %v", tc.expected, body)
 		}
 	}
-	if !ready {
-		cmd.Process.Kill()
-		t.Fatalf("Processor did not start within timeout")
-	}
-
-	postData := "world"
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, strings.NewReader(postData))
-	if err != nil {
-		t.Fatalf("Failed to create request: %v", err)
-	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Failed to send request: %v", err)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("Failed to read response body: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("Unexpected status code: %d", resp.StatusCode)
-	}
-	actualResponse := string(body)
-	expectedResponse := "Hello, world!"
-	if actualResponse != expectedResponse {
-		t.Fatalf("Response mismatch.\nExpected: %v\nActual: %v", expectedResponse, actualResponse)
-	} else {
-		t.Logf("\nCorrect.\nExpected: %v\nActual: %v", expectedResponse, actualResponse)
-	}
-	t.Logf("HTTP trigger responded with status: %d", resp.StatusCode)
-
-	postData = "John"
-	req, err = http.NewRequestWithContext(context.Background(), http.MethodPost, url, strings.NewReader(postData))
-	if err != nil {
-		t.Fatalf("Failed to create request: %v", err)
-	}
-	client = &http.Client{Timeout: 5 * time.Second}
-	resp, err = client.Do(req)
-	if err != nil {
-		t.Fatalf("Failed to send request: %v", err)
-	}
-	body, err = io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("Failed to read response body: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("Unexpected status code: %d", resp.StatusCode)
-	}
-
-	actualResponse = string(body)
-	expectedResponse = "Hello, John!"
-	if actualResponse != expectedResponse {
-		t.Fatalf("Response mismatch.\nExpected: %v\nActual: %v", expectedResponse, actualResponse)
-	} else {
-		t.Logf("\nCorrect.\nExpected: %v\nActual: %v", expectedResponse, actualResponse)
-	}
-	t.Logf("HTTP trigger responded with status: %d", resp.StatusCode)
 }
 
 func TestPostJSONRequest(t *testing.T) {
-	configPath, env := setupProcessorEnv(t, "post_json.yaml")
-	cmd := exec.Command("go", "run", "../cmd/processor", "--config="+configPath)
-	cmd.Env = env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Failed to start processor: %v", err)
-	}
-	defer func() {
-		if cmd.Process != nil {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			cmd.Wait()
-		}
-	}()
+	p := startProcessor(t, "post_json.yaml")
+	p.waitReady(t)
 
-	url := "http://localhost:8080"
-	ready := false
-	for range 20 {
-		time.Sleep(500 * time.Millisecond)
-		resp, err := http.Get(url)
-		if err == nil {
-			resp.Body.Close()
-			ready = true
-			break
-		}
-	}
-	if !ready {
-		cmd.Process.Kill()
-		t.Fatalf("Processor did not start within timeout")
-	}
-	postData := map[string]any{"id": 0, "country": "Italy"}
-	jsonData, err := json.Marshal(postData)
+	jsonData, err := json.Marshal(map[string]any{"id": 0, "country": "Italy"})
 	if err != nil {
 		t.Fatalf("Failed to marshal JSON: %v", err)
 	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewBuffer(jsonData))
-	if err != nil {
-		t.Fatalf("Failed to create request: %v", err)
+	// no content type: the function decodes the raw body itself
+	status, body := p.post(t, "", bytes.NewBuffer(jsonData))
+	if status != http.StatusOK {
+		t.Fatalf("Unexpected status code: %d", status)
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Failed to send request: %v", err)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("Failed to read response body: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("Unexpected status code: %d", resp.StatusCode)
-	}
-	actualResponse := string(body)
-	expectedResponse := "{\"body\":{\"id\": 0, \"country\":\"Italy\"}}"
-	var expectedObj, actualObj map[string]any
-	if err := json.Unmarshal([]byte(expectedResponse), &expectedObj); err != nil {
+
+	var expected, actual map[string]any
+	if err := json.Unmarshal([]byte(`{"body":{"id": 0, "country":"Italy"}}`), &expected); err != nil {
 		t.Fatalf("Failed to unmarshal expected JSON: %v", err)
 	}
-	if err := json.Unmarshal([]byte(actualResponse), &actualObj); err != nil {
-		t.Fatalf("Failed to unmarshal actual JSON: %v\nResponse: %s", err, actualResponse)
+	if err := json.Unmarshal([]byte(body), &actual); err != nil {
+		t.Fatalf("Failed to unmarshal actual JSON: %v\nResponse: %s", err, body)
 	}
-	expectedPretty, _ := json.MarshalIndent(expectedObj, "", "  ")
-	actualPretty, _ := json.MarshalIndent(actualObj, "", "  ")
-	if !reflect.DeepEqual(expectedObj, actualObj) {
-		t.Fatalf("Response mismatch.\nExpected:\n%s\nActual:\n%s", string(expectedPretty), string(actualPretty))
-	} else {
-		t.Logf("\nCorrect.\nExpected: %v\nActual: %v", string(expectedPretty), string(actualPretty))
+	if !reflect.DeepEqual(expected, actual) {
+		t.Fatalf("Response mismatch.\nExpected: %v\nActual: %v", expected, actual)
 	}
-	t.Logf("HTTP trigger responded with status: %d", resp.StatusCode)
 }

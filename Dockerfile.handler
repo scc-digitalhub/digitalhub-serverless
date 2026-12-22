@@ -6,7 +6,7 @@
 ARG PYTHON_VERSION=3.12
 ARG GIT_TAG=latest
 ARG TARGETARCH
-ARG NUCLIO_LABEL=latest
+ARG NUCLIO_LABEL=1.14.2
 ARG NUCLIO_ARCH=${TARGETARCH}
 ARG NUCLIO_DOCKER_IMAGE_TAG=${NUCLIO_LABEL}-${NUCLIO_ARCH}
 ARG NUCLIO_DOCKER_REPO=quay.io/nuclio
@@ -27,7 +27,7 @@ ARG USER=nonroot
 ARG UID=8877
 
 # GO-BUILDER (processor)
-FROM golang:1.25 AS go-builder
+FROM golang:1.27 AS go-builder
 WORKDIR /src/digitalhub-serverless
 COPY go.mod go.sum ./
 RUN go mod download

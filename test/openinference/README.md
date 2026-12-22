@@ -6,7 +6,7 @@ This directory contains example services and integration tests for the OpenInfer
 
 Three Python services in [examples/](examples/), each with its handler and `processor.yaml`:
 
-| Service | Model | REST | gRPC | Shows |
+| Service | Model | REST (run.sh) | gRPC (run.sh) | Shows |
 |---|---|---|---|---|
 | [tensor_echo](examples/tensor_echo/echo.py) | `echo` | 18080 | 19080 | Every datatype round trip; error and non-finite paths, selected by the `op` parameter |
 | [linear_classifier](examples/linear_classifier/classifier.py) | `classifier` | 18081 | 19081 | A numpy model: nested `tolist()` outputs, FP16 (raw over gRPC), INT64, BYTES, requested outputs, a `temperature` parameter |
@@ -24,7 +24,7 @@ curl -s localhost:18081/v2/models/classifier/infer -d '{"inputs":[{"name":"featu
   "datatype":"FP32","shape":[1,4],"data":[5.1,3.5,1.4,0.2]}]}'
 ```
 
-`PYTHON` runs the handler; it needs `nuclio-sdk`, `msgpack` and `numpy`.
+`PYTHON` runs the handler; it needs `nuclio-sdk==0.5.15` (the version of the 1.14.2 handler image the runtime images are built from), `msgpack` and `numpy`.
 
 ## Integration Tests
 
@@ -48,7 +48,11 @@ Environment variables:
 
 - `OI_PROCESSOR_BIN` - use this processor binary instead of building one
 - `OI_PYTHON` - interpreter running the handlers (default: the one running pytest)
-- `OI_EXTERNAL=1` - test services that are already running (e.g. via `examples/run.sh`)
+- `OI_EXTERNAL=1` - test services that are already running (e.g. via `examples/run.sh`), on the
+  ports of the examples' `processor.yaml`
+
+Otherwise each service gets free REST and gRPC ports, written into a copy of its `processor.yaml`,
+so no fixed port needs to be available.
 
 The services' logs are attached to failing tests. The `tritonclient.grpc` checks run in a
 subprocess ([integration/triton_grpc_client.py](integration/triton_grpc_client.py)): its protobuf
