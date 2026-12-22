@@ -31,7 +31,7 @@ BINARY="$(mktemp -d)/processor"
 (cd "$REPOSITORY" && CGO_ENABLED=0 go build -o "$BINARY" ./cmd/processor)
 
 export PYTHONPATH="$EXAMPLES/$SERVICE"
-export NUCLIO_PYTHON_WRAPPER_PATH="$EXAMPLES/../_nuclio_wrapper.py"
+export NUCLIO_PYTHON_WRAPPER_PATH="$EXAMPLES/../../nuclio-wrapper/_nuclio_wrapper.py"
 export NUCLIO_PYTHON_EXE_PATH="${PYTHON:-python3}"
 
 grep -E "model_name|rest_port|grpc_port" "$EXAMPLES/$SERVICE/processor.yaml" | sed 's/^ */  /'

@@ -155,7 +155,6 @@ You can modify it to:
 - `mjpeg-webhook-processor.yaml` - Function configuration
 - `test_handler.py` - Python handler implementing frame processing and JSON creation
 - `webhook_test_server.py` - HTTP webhook server for testing (receive POST requests)
-- `_nuclio_wrapper.py` - Nuclio Python runtime wrapper
 
 ## Advanced Usage
 

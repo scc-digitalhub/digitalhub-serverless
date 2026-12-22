@@ -133,7 +133,6 @@ You can modify it to:
 - `mjpeg-websocket-processor.yaml` - Function configuration
 - `test_handler.py` - Python handler implementing frame processing
 - `websocket_test_server.py` - WebSocket server for testing (receive frames)
-- `_nuclio_wrapper.py` - Nuclio Python runtime wrapper
 
 ## Advanced Usage
 

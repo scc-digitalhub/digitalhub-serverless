@@ -12,7 +12,7 @@ export PYTHONPATH=$CURRENT_DIR/test/openinference
 echo "PYTHONPATH: $PYTHONPATH"
 
 # Set NUCLIO_PYTHON_WRAPPER_PATH
-export NUCLIO_PYTHON_WRAPPER_PATH=$CURRENT_DIR/test/openinference/_nuclio_wrapper.py
+export NUCLIO_PYTHON_WRAPPER_PATH=$CURRENT_DIR/test/nuclio-wrapper/_nuclio_wrapper.py
 echo "NUCLIO_PYTHON_WRAPPER_PATH: $NUCLIO_PYTHON_WRAPPER_PATH"
 
 echo "Starting OpenInference trigger test..."

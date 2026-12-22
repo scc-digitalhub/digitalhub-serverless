@@ -8,7 +8,7 @@ export PYTHONPATH=$CURRENT_DIR/test/mjpeg-webhook
 echo "PYTHONPATH: $PYTHONPATH"
 
 # set NUCLIO_PYTHON_WRAPPER_PATH
-export NUCLIO_PYTHON_WRAPPER_PATH=$CURRENT_DIR/test/mjpeg-webhook/_nuclio_wrapper.py
+export NUCLIO_PYTHON_WRAPPER_PATH=$CURRENT_DIR/test/nuclio-wrapper/_nuclio_wrapper.py
 echo "NUCLIO_PYTHON_WRAPPER_PATH: $NUCLIO_PYTHON_WRAPPER_PATH"
 
 go run ./cmd/processor --config=${CURRENT_DIR}/test/mjpeg-webhook/mjpeg-webhook-processor.yaml

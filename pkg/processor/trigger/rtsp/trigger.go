@@ -245,7 +245,17 @@ func (t *rtspTrigger) Stop(force bool) (functionconfig.Checkpoint, error) {
 		t.mediaProcessor.Stop()
 	}
 
-	t.wg.Wait()
+	// wait for the dispatcher, but not forever (as the mjpeg trigger)
+	done := make(chan struct{})
+	go func() {
+		t.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Logger.Warn("Timeout waiting for RTSP trigger goroutines to stop")
+	}
 
 	if t.sink != nil {
 		if err := t.sink.Stop(force); err != nil {

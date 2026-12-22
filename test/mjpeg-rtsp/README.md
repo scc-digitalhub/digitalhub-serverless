@@ -107,4 +107,3 @@ The native Go RTSP implementation:
 - `run.sh` - Script to start the processor
 - `mjpeg-rtsp-processor.yaml` - Function configuration
 - `test_handler.py` - Python handler implementing frame processing
-- `_nuclio_wrapper.py` - Nuclio Python runtime wrapper

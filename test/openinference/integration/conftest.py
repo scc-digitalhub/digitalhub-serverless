@@ -107,10 +107,20 @@ SERVICES = {
 PORT_ATTRIBUTE = re.compile(r"^(\s*(rest_port|grpc_port):\s*)(\d+)\s*$", re.MULTILINE)
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def free_ports(count):
+    """count distinct free ports: the sockets stay bound until all are chosen, so
+    the OS cannot hand out the same port twice. A port can still be taken by
+    another process before the processor binds it."""
+    sockets = []
+    try:
+        for _ in range(count):
+            sock = socket.socket()
+            sockets.append(sock)
+            sock.bind(("127.0.0.1", 0))
+        return [sock.getsockname()[1] for sock in sockets]
+    finally:
+        for sock in sockets:
+            sock.close()
 
 
 def configured_ports(service):
@@ -152,13 +162,12 @@ def ready(service):
 
 def start(service, binary, python, logs):
     directory = EXAMPLES / service.directory
-    service.rest_port, service.grpc_port = free_port(), free_port()
     config = write_config(service, logs)
     service.log = logs / f"{service.directory}.log"
     env = dict(
         os.environ,
         PYTHONPATH=str(directory),
-        NUCLIO_PYTHON_WRAPPER_PATH=str(OPENINFERENCE_DIR / "_nuclio_wrapper.py"),
+        NUCLIO_PYTHON_WRAPPER_PATH=str(OPENINFERENCE_DIR.parent / "nuclio-wrapper" / "_nuclio_wrapper.py"),
         NUCLIO_PYTHON_EXE_PATH=python,
     )
     with open(service.log, "wb") as log:
@@ -189,7 +198,9 @@ def services(tmp_path_factory):
         workdir = tmp_path_factory.mktemp("openinference")
         binary = os.environ.get("OI_PROCESSOR_BIN") or build_processor(workdir)
         python = os.environ.get("OI_PYTHON", sys.executable)
+        ports = iter(free_ports(2 * len(SERVICES)))
         for service in SERVICES.values():
+            service.rest_port, service.grpc_port = next(ports), next(ports)
             start(service, binary, python, workdir)
 
     try:

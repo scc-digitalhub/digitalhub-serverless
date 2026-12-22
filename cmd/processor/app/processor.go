@@ -679,6 +679,37 @@ func (p *Processor) handleSignals() {
 	p.Stop()
 }
 
+// triggerStopTimeout bounds each trigger's Stop during termination, so that a
+// trigger waiting on a client (an open connection, a stream) cannot keep the
+// processor from exiting: a job would otherwise be killed by Kubernetes instead
+// of exiting with its status. With the ~11s workers take to terminate and the 5s
+// Start waits afterwards, it fits Kubernetes' default 30s grace period.
+var triggerStopTimeout = 10 * time.Second
+
+// stopTrigger stops a trigger, giving up after triggerStopTimeout.
+func (p *Processor) stopTrigger(triggerInstance trigger.Trigger) {
+	stopped := make(chan error, 1)
+	go func() {
+		_, err := triggerInstance.Stop(false)
+		stopped <- err
+	}()
+
+	select {
+	case err := <-stopped:
+		if err != nil {
+			p.logger.WarnWith("Failed to stop trigger",
+				"triggerKind", triggerInstance.GetKind(),
+				"triggerName", triggerInstance.GetName(),
+				"err", err.Error())
+		}
+	case <-time.After(triggerStopTimeout):
+		p.logger.WarnWith("Trigger did not stop in time, terminating anyway",
+			"triggerKind", triggerInstance.GetKind(),
+			"triggerName", triggerInstance.GetName(),
+			"timeout", triggerStopTimeout.String())
+	}
+}
+
 func (p *Processor) terminateAllTriggers(signal os.Signal) {
 	p.logger.WarnWith("Got system signal", "signal", signal.String())
 
@@ -700,12 +731,7 @@ func (p *Processor) terminateAllTriggers(signal os.Signal) {
 
 			// stop trigger, do it after sending sigterm
 			// to allow responding on the last event
-			if _, err := triggerInstance.Stop(false); err != nil {
-				p.logger.WarnWith("Failed to stop trigger",
-					"triggerKind", triggerInstance.GetKind(),
-					"triggerName", triggerInstance.GetName(),
-					"err", err.Error())
-			}
+			p.stopTrigger(triggerInstance)
 		}(triggerInstance, wg)
 	}
 	wg.Wait()

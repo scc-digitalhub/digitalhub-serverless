@@ -182,7 +182,7 @@ func processorEnv(t *testing.T) []string {
 
 	env := os.Environ()
 	env = append(env, "PYTHONPATH="+filepath.Join(currentDir, "functions"))
-	env = append(env, "NUCLIO_PYTHON_WRAPPER_PATH="+filepath.Join(currentDir, "_nuclio_wrapper.py"))
+	env = append(env, "NUCLIO_PYTHON_WRAPPER_PATH="+filepath.Join(projectDir, "test", "nuclio-wrapper", "_nuclio_wrapper.py"))
 	env = append(env, "NUCLIO_PYTHON_EXE_PATH="+python)
 	env = append(env, "PATH="+filepath.Dir(python)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return env

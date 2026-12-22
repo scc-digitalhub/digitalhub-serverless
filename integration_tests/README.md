@@ -1,8 +1,8 @@
 The integration tests run the processor with the Python functions in `functions/`.
 
 They require a Python environment with the packages of the runtime image: `nuclio-sdk==0.5.15`
-and `msgpack` (the versions of nuclio's 1.14.2 handler image, whose wrapper
-`_nuclio_wrapper.py` and `wrapper_common.py` are copied here).
+and `msgpack` (the versions of nuclio's 1.14.2 handler image, whose wrapper, in
+`../test/nuclio-wrapper`, runs the functions).
 
  - by default the interpreter is `../venv3.10/bin/python3.10`;
  - `INTEGRATION_PYTHON` selects another one (e.g. `INTEGRATION_PYTHON=$PWD/../.venv/bin/python`).

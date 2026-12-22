@@ -68,7 +68,7 @@ The rest of this document describes the earlier manual test scripts.
 - `run.sh` - Script to start the processor with the test configuration
 - `test_rest_client.py` - Comprehensive REST API test client
 - `test_grpc_client.py` - gRPC API test client (placeholder - requires proto code generation)
-- `_nuclio_wrapper.py` - Nuclio Python wrapper
+- `../nuclio-wrapper/` - the nuclio Python wrapper shared by the tests
 
 ## Running the Tests
 
