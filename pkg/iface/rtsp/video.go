@@ -19,91 +19,115 @@ import (
 // jpegQuality is the quality of the frames given to the function.
 const jpegQuality = 80
 
-// videoSource turns the H.264 video of an RTSP session into frames: every
+// newVideoSource picks the video of medias that the interface can give as it
+// is configured to, and returns it with the media it is in: the session sets
+// up that one only. With video_output jpeg, MJPEG comes before H.264, which
+// needs a decoder.
+func newVideoSource(configuration *Configuration, medias []*description.Media) (source, *description.Media, format.Format, error) {
+	var mjpegMedia, h264Media *description.Media
+	var mjpegFormat *format.MJPEG
+	var h264Format *format.H264
+	for _, medi := range medias {
+		for _, forma := range medi.Formats {
+			switch video := forma.(type) {
+			case *format.MJPEG:
+				if mjpegFormat == nil {
+					mjpegMedia, mjpegFormat = medi, video
+				}
+			case *format.H264:
+				if h264Format == nil {
+					h264Media, h264Format = medi, video
+				}
+			}
+		}
+	}
+	switch {
+	case configuration.VideoOutput == VideoH264:
+		if h264Format == nil {
+			return nil, nil, nil, errors.New("the stream has no H.264 video, which is what video_output h264 gives")
+		}
+		reader, err := newBitstreamSource(h264Format)
+		return reader, h264Media, h264Format, err
+	case mjpegFormat != nil:
+		reader, err := newMJPEGSource(mjpegFormat)
+		return reader, mjpegMedia, mjpegFormat, err
+	case h264Format != nil:
+		if !H264Available {
+			return nil, nil, nil, fmt.Errorf("the video of the stream is H.264: %w", ErrNoH264)
+		}
+		reader, err := newDecodedSource(h264Format)
+		return reader, h264Media, h264Format, err
+	}
+	return nil, nil, nil, errors.New("the stream has no MJPEG or H.264 video, which are the video this interface reads")
+}
+
+// decodedSource turns the H.264 video of an RTSP session into frames: every
 // frame of the stream is decoded, and the function is given, at every
 // interval, the latest one as a JPEG.
-type videoSource struct {
-	fields map[string]any
+type decodedSource struct {
+	payloadType  uint8
+	depacketizer interface {
+		Decode(*rtp.Packet) ([][]byte, error)
+	}
 
-	mu       sync.Mutex
-	decoders map[uint8]*h264
+	mu sync.Mutex
+	// nil once closed: the packets of a session that is ending are dropped
+	decoder *OpenH264Decoder
+	// the decoder can start only at a key frame
+	firstIDR bool
 	// the latest decoded frame, in YUV 4:2:0, nil once it was given
 	frame  []byte
 	width  int
 	height int
 }
 
-// h264 is what one H.264 format of the session needs.
-type h264 struct {
-	depacketizer interface {
-		Decode(*rtp.Packet) ([][]byte, error)
+// newDecodedSource prepares the decoder of an H.264 format.
+func newDecodedSource(video *format.H264) (*decodedSource, error) {
+	depacketizer, err := video.CreateDecoder()
+	if err != nil {
+		return nil, fmt.Errorf("video format %s: %w", video.Codec(), err)
 	}
-	decoder *OpenH264Decoder
-	// the decoder can start only at a key frame
-	firstIDR bool
-}
-
-// newVideoSource prepares the H.264 formats of medias.
-func newVideoSource(medias []*description.Media) (*videoSource, error) {
-	source := &videoSource{decoders: map[uint8]*h264{}, fields: map[string]any{}}
-	for _, medi := range medias {
-		for _, forma := range medi.Formats {
-			video, ok := forma.(*format.H264)
-			if !ok {
-				continue
-			}
-			depacketizer, err := video.CreateDecoder()
-			if err != nil {
-				source.close()
-				return nil, fmt.Errorf("video format %s: %w", forma.Codec(), err)
-			}
-			decoder, err := NewOpenH264Decoder()
-			if err != nil {
-				source.close()
-				return nil, err
-			}
-			source.decoders[forma.PayloadType()] = &h264{depacketizer: depacketizer, decoder: decoder}
-
-			// feed SPS/PPS to decoder
-			var parameters [][]byte
-			sps, pps := video.SafeParams()
-			if len(sps) > 0 {
-				parameters = append(parameters, sps)
-			}
-			if len(pps) > 0 {
-				parameters = append(parameters, pps)
-			}
-			if len(parameters) > 0 {
-				decoder.Decode(parameters) // nolint: errcheck
-			}
-		}
+	decoder, err := NewOpenH264Decoder()
+	if err != nil {
+		return nil, err
 	}
-	if len(source.decoders) == 0 {
-		return nil, errors.New("the stream has no H.264 video, which is the only video this interface reads")
+	// the parameters of the description, for a stream that does not repeat
+	// them before its key frames
+	var parameters [][]byte
+	sps, pps := video.SafeParams()
+	if len(sps) > 0 {
+		parameters = append(parameters, sps)
 	}
-	return source, nil
+	if len(pps) > 0 {
+		parameters = append(parameters, pps)
+	}
+	if len(parameters) > 0 {
+		decoder.Decode(parameters) // nolint: errcheck
+	}
+	return &decodedSource{payloadType: video.PayloadType(), depacketizer: depacketizer, decoder: decoder}, nil
 }
 
 // packet takes one RTP packet of the session.
-func (v *videoSource) packet(pkt *rtp.Packet, forma format.Format) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	video := v.decoders[forma.PayloadType()]
-	if video == nil {
+func (v *decodedSource) packet(pkt *rtp.Packet, forma format.Format) {
+	if forma.PayloadType() != v.payloadType {
 		return
 	}
-	accessUnit, err := video.depacketizer.Decode(pkt)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.decoder == nil {
+		return
+	}
+	accessUnit, err := v.depacketizer.Decode(pkt)
 	if err != nil || accessUnit == nil {
 		return
 	}
-	// wait first IDR
-	if !video.firstIDR {
+	if !v.firstIDR {
 		if !containsIDR(accessUnit) {
 			return
 		}
-		video.firstIDR = true
+		v.firstIDR = true
 	}
-	yuv, width, height, err := video.decoder.Decode(accessUnit)
+	yuv, width, height, err := v.decoder.Decode(accessUnit)
 	if err != nil || yuv == nil {
 		return
 	}
@@ -112,7 +136,7 @@ func (v *videoSource) packet(pkt *rtp.Packet, forma format.Format) {
 }
 
 // emit returns the latest frame as a JPEG, once.
-func (v *videoSource) emit() *item {
+func (v *decodedSource) emit() *item {
 	v.mu.Lock()
 	frame, width, height := v.frame, v.width, v.height
 	v.frame = nil
@@ -124,19 +148,15 @@ func (v *videoSource) emit() *item {
 	if err != nil {
 		return nil
 	}
-	fields := map[string]any{"width": width, "height": height}
-	for name, value := range v.fields {
-		fields[name] = value
-	}
-	return &item{body: encoded, contentType: "image/jpeg", fields: fields}
+	return &item{body: encoded, contentType: "image/jpeg", fields: map[string]any{"width": width, "height": height}}
 }
 
-func (v *videoSource) close() {
+func (v *decodedSource) close() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	for payloadType, video := range v.decoders {
-		video.decoder.Close()
-		delete(v.decoders, payloadType)
+	if v.decoder != nil {
+		v.decoder.Close()
+		v.decoder = nil
 	}
 }
 

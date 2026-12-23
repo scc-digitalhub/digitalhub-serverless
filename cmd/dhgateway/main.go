@@ -169,11 +169,7 @@ func supported(cfg *config.Config) error {
 		case config.InterfaceRTSP:
 			var configuration *rtsp.Configuration
 			if configuration, err = rtsp.NewConfiguration(iface.Decode); err == nil {
-				if configuration.MediaType == rtsp.MediaVideo && !rtsp.H264Available {
-					err = rtsp.ErrNoH264
-				} else {
-					_, err = media.NewOutput(configuration.Sink, nil)
-				}
+				_, err = media.NewOutput(configuration.Sink, nil)
 			}
 		}
 		if err != nil {

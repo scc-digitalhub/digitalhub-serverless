@@ -20,12 +20,24 @@ const (
 	DefaultTrimBytes          = media.DefaultTrimBytes
 	DefaultProcessingInterval = 2000
 	DefaultMediaType          = MediaAudio
+	DefaultVideoOutput        = VideoJPEG
 )
 
 // Media types.
 const (
 	MediaAudio = "audio"
 	MediaVideo = "video"
+)
+
+// What a video interface gives the function.
+const (
+	// VideoJPEG is the latest frame as a JPEG: the frames of an MJPEG
+	// stream as they come, those of an H.264 stream decoded, which needs a
+	// gateway built with the openh264 tag.
+	VideoJPEG = "jpeg"
+	// VideoH264 is the H.264 of the stream, not decoded: from the latest key
+	// frame up to the latest frame.
+	VideoH264 = "h264"
 )
 
 // Configuration holds the attributes of an rtsp interface, with the names of
@@ -45,6 +57,9 @@ type Configuration struct {
 	ProcessingInterval int `json:"processing_interval"`
 	// MediaType is "audio" or "video".
 	MediaType string `json:"media_type"`
+	// VideoOutput is "jpeg" or "h264": what a video interface gives the
+	// function.
+	VideoOutput string `json:"video_output"`
 	// Sink describes where the answers go: its kind and, next to it, the
 	// attributes of that kind. Empty for none.
 	Sink json.RawMessage `json:"sink"`
@@ -59,6 +74,7 @@ func NewConfiguration(decode func(target any) error) (*Configuration, error) {
 		TrimBytes:          DefaultTrimBytes,
 		ProcessingInterval: DefaultProcessingInterval,
 		MediaType:          DefaultMediaType,
+		VideoOutput:        DefaultVideoOutput,
 	}
 	if err := decode(&configuration); err != nil {
 		return nil, fmt.Errorf("invalid rtsp interface: %w", err)
@@ -76,6 +92,9 @@ func NewConfiguration(decode func(target any) error) (*Configuration, error) {
 			return nil, fmt.Errorf("invalid rtsp interface: %w", err)
 		}
 	case MediaVideo:
+		if configuration.VideoOutput != VideoJPEG && configuration.VideoOutput != VideoH264 {
+			return nil, fmt.Errorf("invalid rtsp interface: unsupported video_output %q: jpeg or h264", configuration.VideoOutput)
+		}
 	default:
 		return nil, fmt.Errorf("invalid rtsp interface: unsupported media type %q", configuration.MediaType)
 	}

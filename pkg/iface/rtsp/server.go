@@ -4,11 +4,13 @@
 // Package rtsp implements the rtsp interface: the gateway reads an RTSP
 // stream, as a client of the camera or of the media server, and gives the
 // workload what arrived at a fixed interval: the latest window of audio, or
-// the latest frame of video as a JPEG. What the workload answers goes to the
-// sink of the interface, if it has one.
+// the video. What the workload answers goes to the sink of the interface, if
+// it has one.
 //
-// Video is H.264, decoded with OpenH264: it needs a gateway built with cgo
-// and the openh264 tag.
+// Video is given as the latest frame as a JPEG (video_output jpeg) or as the
+// H.264 of the stream, not decoded (video_output h264). A JPEG is an MJPEG
+// frame as it came, which works in any build, or an H.264 frame decoded with
+// OpenH264, which needs a gateway built with cgo and the openh264 tag.
 package rtsp
 
 import (
@@ -93,9 +95,6 @@ func New(opts Options) (*Server, error) {
 		return nil, errors.New("rtsp interface: a configuration and a pipeline are required")
 	}
 	configuration := opts.Configuration
-	if configuration.MediaType == MediaVideo && !H264Available {
-		return nil, fmt.Errorf("rtsp interface %q: %w", configuration.Name, ErrNoH264)
-	}
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
@@ -112,6 +111,9 @@ func New(opts Options) (*Server, error) {
 	operation := "window"
 	if configuration.MediaType == MediaVideo {
 		operation = "frame"
+		if configuration.VideoOutput == VideoH264 {
+			operation = "segment"
+		}
 	}
 	if s.buffer, err = media.NewBuffer(media.Options{
 		Interface: Kind, Name: configuration.Name, Operation: operation,
@@ -125,9 +127,10 @@ func New(opts Options) (*Server, error) {
 	return s, nil
 }
 
-// ErrNoH264 is the error of a video interface in a gateway that cannot decode
-// H.264.
-var ErrNoH264 = errors.New("media_type video needs a gateway built with cgo and the openh264 tag: this one was built without it")
+// ErrNoH264 is the error of a session whose H.264 video would be given as
+// JPEG frames by a gateway that cannot decode it.
+var ErrNoH264 = errors.New("giving H.264 as JPEG frames needs a gateway built with cgo and the openh264 tag, and this one was built without it: " +
+	"set video_output to h264 to be given the video undecoded, or see docs/openh264.md")
 
 // Start starts the sink and reads the stream in the background. A stream
 // that cannot be reached does not fail the start: it is tried again.
@@ -233,8 +236,12 @@ func (s *Server) session() error {
 		return fmt.Errorf("the stream has no %s", configuration.MediaType)
 	}
 	var reader source
+	var video format.Format
 	if configuration.MediaType == MediaVideo {
-		reader, err = newVideoSource(medias)
+		// one video: a camera may offer the same pictures in two formats
+		var chosen *description.Media
+		reader, chosen, video, err = newVideoSource(configuration, medias)
+		medias = []*description.Media{chosen}
 	} else {
 		reader, err = newAudioSource(configuration, medias)
 	}
@@ -257,7 +264,12 @@ func (s *Server) session() error {
 	s.mu.Lock()
 	s.current = reader
 	s.mu.Unlock()
-	s.opts.Logger.Info("reading the RTSP stream", "url", s.stream, "media_type", configuration.MediaType)
+	if video != nil {
+		s.opts.Logger.Info("reading the RTSP stream", "url", s.stream, "media_type", configuration.MediaType,
+			"codec", video.Codec(), "video_output", configuration.VideoOutput)
+	} else {
+		s.opts.Logger.Info("reading the RTSP stream", "url", s.stream, "media_type", configuration.MediaType)
+	}
 	defer func() {
 		s.mu.Lock()
 		s.current = nil

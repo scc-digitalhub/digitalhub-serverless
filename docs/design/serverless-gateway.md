@@ -1097,7 +1097,8 @@ a caller that could be told "busy". They share one mechanism, in `pkg/iface/medi
 |---|---|---|---|
 | `mjpeg` | one JPEG frame, as the camera sent it | `image/jpeg`, no method; `url` and `path` are the stream | `frame_num` (counted over all frames, also those `processing_factor` skips), `url`, `timestamp` |
 | `rtsp`, audio | the latest window of samples, little-endian | `application/octet-stream`, `rtsp` | `url`, `media_type`, and for linear PCM `sample_rate`, `channels`, `bit_depth` |
-| `rtsp`, video | the latest frame as a JPEG of quality 80 | `image/jpeg`, `rtsp` | `url`, `media_type`, `width`, `height` |
+| `rtsp`, video, `video_output: jpeg` | the latest frame as a JPEG: an MJPEG frame as it came, an H.264 frame decoded and encoded at quality 80 | `image/jpeg`, `rtsp` | `url`, `media_type`, `width`, `height` |
+| `rtsp`, video, `video_output: h264` | the H.264 of the stream, not decoded: Annex B from the latest key frame, with the SPS and PPS before it, up to the latest frame | `video/h264`, `rtsp` | `url`, `media_type`, `frames`, and `width`, `height` when the SPS gives them |
 | `websocket` | the latest message of a client or, with `is_stream`, the latest window of the bytes it sent | `application/octet-stream`, `websocket` | `connection`, which names the client |
 
 The window (`chunk_bytes`, `max_bytes`, `trim_bytes`) is the one of today: the stream is
@@ -1117,10 +1118,25 @@ given without its password, in events as in logs and telemetry.
 - `rtsp` sets up only the media it was asked for: the audio of a camera does not get
   the packets of its video. Audio that is linear PCM is depacketized and turned
   little-endian; any other audio format is given as its packets carry it.
-- `rtsp` video is H.264, decoded with OpenH264, which needs a gateway built with cgo
-  and the `openh264` tag. A gateway built without it refuses `media_type: video` at
-  startup (exit 125). Every frame is decoded; at each interval the latest one is
-  encoded as a JPEG.
+- `rtsp` video is one video track of the stream: with `video_output: jpeg`, MJPEG if
+  the stream has it, else H.264; with `video_output: h264`, H.264. Only that track is
+  set up.
+- MJPEG (RFC 2435) is depacketized into a JPEG, given as it is: no codec library, in
+  any build.
+- H.264 as JPEG frames is decoded with OpenH264, which needs a gateway built with cgo
+  and the `openh264` tag. Every frame is decoded; at each interval the latest one is
+  encoded as a JPEG. A gateway built without it cannot know before a session whether
+  a camera sends MJPEG or H.264, so it accepts the configuration, and a session with
+  H.264 ends with an error that names `video_output: h264` and the build tag, and is
+  tried again.
+- H.264 with `video_output: h264` is not decoded: the NAL units are taken out of their
+  packets and written as Annex B. The interface keeps the group from the latest random
+  access unit (an IDR, or a recovery point) and gives it whenever a frame was added,
+  so that every event decodes on its own, whatever the function saw before, and its
+  last picture is the latest frame. The latest parameter sets, of the description or
+  of the stream, are written before a key frame that does not carry its own. Units
+  without a picture are not a frame. A group holds at most 32 MiB; frames past it wait
+  for the next key frame. The operation of the calls is `segment`.
 - `mjpeg` reads `multipart/x-mixed-replace`: a part with a `Content-Length` by its
   length, a part without one up to the next boundary. A frame may be at most 32 MiB.
 - A frame of H.264 may have an odd width or height: its colour planes are then half the

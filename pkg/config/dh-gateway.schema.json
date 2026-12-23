@@ -1287,7 +1287,14 @@
             "audio",
             "video"
           ],
-          "description": "Default audio. video is H.264 and needs a gateway built with cgo and the openh264 tag."
+          "description": "Default audio. video is MJPEG or H.264: see video_output."
+        },
+        "video_output": {
+          "enum": [
+            "jpeg",
+            "h264"
+          ],
+          "description": "Video: what the function is given. jpeg (default) is the latest frame as a JPEG: MJPEG as it came, or H.264 decoded, which needs a gateway built with cgo and the openh264 tag. h264 is the H.264 of the stream, not decoded, from the latest key frame up to the latest frame, in any build."
         },
         "sink": {
           "$ref": "#/$defs/sink"

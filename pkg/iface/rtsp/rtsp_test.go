@@ -62,7 +62,7 @@ func freePort(t *testing.T) int {
 func TestConfiguration(t *testing.T) {
 	got := configuration(t, `{"kind": "rtsp", "rtsp_url": "rtsp://camera:8554/stream"}`)
 	if got.Name != "rtsp" || got.ChunkBytes != 16000 || got.MaxBytes != 1440000 || got.TrimBytes != 1120000 ||
-		got.ProcessingInterval != 2000 || got.MediaType != "audio" || got.Sink != nil {
+		got.ProcessingInterval != 2000 || got.MediaType != "audio" || got.VideoOutput != "jpeg" || got.Sink != nil {
 		t.Errorf("Defaults: %+v", got)
 	}
 	got = configuration(t, `{"name": "door", "rtsp_url": "rtsps://user:pass@camera/stream", "media_type": "video", "processing_interval": 100,
@@ -75,11 +75,12 @@ func TestConfiguration(t *testing.T) {
 		`{}`:                                   "rtsp_url is required",
 		`{"rtsp_url": "http://camera/stream"}`: "must be an rtsp or rtsps URL",
 		`{"rtsp_url": "camera"}`:               "must be an rtsp or rtsps URL",
-		`{"rtsp_url": "rtsp://camera/s", "media_type": "subtitles"}`:         `unsupported media type "subtitles"`,
-		`{"rtsp_url": "rtsp://camera/s", "processing_interval": 0}`:          "processing_interval must be positive",
-		`{"rtsp_url": "rtsp://camera/s", "trim_bytes": 0}`:                   "trim_bytes",
-		`{"rtsp_url": "rtsp://camera/s", "max_bytes": 10, "trim_bytes": 20}`: "trim_bytes",
-		`{"rtsp_url": "rtsp://camera/s", "chunk_bytes": "many"}`:             "invalid rtsp interface",
+		`{"rtsp_url": "rtsp://camera/s", "media_type": "subtitles"}`:                    `unsupported media type "subtitles"`,
+		`{"rtsp_url": "rtsp://camera/s", "media_type": "video", "video_output": "png"}`: `unsupported video_output "png"`,
+		`{"rtsp_url": "rtsp://camera/s", "processing_interval": 0}`:                     "processing_interval must be positive",
+		`{"rtsp_url": "rtsp://camera/s", "trim_bytes": 0}`:                              "trim_bytes",
+		`{"rtsp_url": "rtsp://camera/s", "max_bytes": 10, "trim_bytes": 20}`:            "trim_bytes",
+		`{"rtsp_url": "rtsp://camera/s", "chunk_bytes": "many"}`:                        "invalid rtsp interface",
 	} {
 		_, err := NewConfiguration(func(target any) error { return json.Unmarshal([]byte(attributes), target) })
 		if err == nil || !strings.Contains(err.Error(), problem) {
@@ -88,6 +89,9 @@ func TestConfiguration(t *testing.T) {
 	}
 	// the window is of the audio only: a video interface does not care
 	configuration(t, `{"rtsp_url": "rtsp://camera/s", "media_type": "video", "max_bytes": 10, "trim_bytes": 20}`)
+	if got := configuration(t, `{"rtsp_url": "rtsp://camera/s", "media_type": "video", "video_output": "h264"}`); got.VideoOutput != "h264" {
+		t.Errorf("VideoOutput = %q", got.VideoOutput)
+	}
 }
 
 func TestLittleEndian(t *testing.T) {

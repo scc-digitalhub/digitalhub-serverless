@@ -24,9 +24,8 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/gorilla/websocket"
-
-	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/rtsp"
 )
 
 // The mjpeg, rtsp and websocket interfaces in front of a Python function, as
@@ -554,6 +553,122 @@ health: {address: "127.0.0.1:HEALTH_PORT"}
 	}
 }
 
+// The H.264 of a camera reaches the function as it came, from its key frame,
+// in a gateway built without a decoder as in one built with it.
+func TestRTSPH264ReachesAPythonFunctionUndecoded(t *testing.T) {
+	// the first frames of the video of the benchmarks, without their
+	// delimiters: the first is a key frame with its parameter sets
+	data, err := os.ReadFile(filepath.Join("..", "..", "test", "bench", "media", "synthetic-720p30.h264"))
+	if err != nil {
+		t.Skipf("the synthetic video is not there: %v", err)
+	}
+	var frames [][][]byte
+	for _, unit := range bytes.Split(data, []byte{0, 0, 1}) {
+		// a NAL unit does not end with a zero: one there is the first byte
+		// of the next start code
+		if unit = bytes.TrimRight(unit, "\x00"); len(unit) == 0 {
+			continue
+		}
+		switch h264.NALUType(unit[0] & 0x1f) {
+		case h264.NALUTypeAccessUnitDelimiter:
+			frames = append(frames, nil)
+		case h264.NALUTypeSEI:
+		default:
+			frames[len(frames)-1] = append(frames[len(frames)-1], unit)
+		}
+	}
+
+	port := freePort(t)
+	video := &format.H264{PayloadTyp: 96, PacketizationMode: 1}
+	session := &description.Session{Title: "e2e", Medias: []*description.Media{{Type: description.MediaTypeVideo, Formats: []format.Format{video}}}}
+	station := &audioStation{}
+	server := &gortsplib.Server{Handler: station, RTSPAddress: fmt.Sprintf("127.0.0.1:%d", port)}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	station.stream = &gortsplib.ServerStream{Server: server, Desc: session}
+	if err := station.stream.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	defer station.stream.Close()
+	encoder, err := video.CreateEncoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	consumer := newTestConsumer(t)
+	g := start(t, fmt.Sprintf(`
+version: 1
+workload: {kind: python, handler: "e2e_media:describe", workers: 1}
+interfaces:
+  - kind: rtsp
+    name: door
+    rtsp_url: "rtsp://127.0.0.1:%d/stream"
+    media_type: video
+    video_output: h264
+    processing_interval: 50
+    sink: {kind: webhook, url: %q, maxRetries: 0}
+health: {address: "127.0.0.1:HEALTH_PORT"}
+`, port, consumer.server.URL))
+	g.waitReady()
+
+	// the first ten frames, again and again: a key frame every ten
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for index := 0; ; index++ {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+			}
+			packets, err := encoder.Encode(frames[index%10])
+			if err != nil {
+				return
+			}
+			for _, packet := range packets {
+				packet.Timestamp = uint32(index * 3000)
+				station.stream.WritePacketRTP(session.Medias[0], packet) // nolint: errcheck
+			}
+		}
+	}()
+
+	received := consumer.wait(t, 3)
+	var seen struct {
+		BodyType    string            `json:"body_type"`
+		Size        int               `json:"size"`
+		Start       []int             `json:"start"`
+		ContentType string            `json:"content_type"`
+		Method      string            `json:"method"`
+		Fields      map[string]any    `json:"fields"`
+		FieldTypes  map[string]string `json:"field_types"`
+		Trigger     []string          `json:"trigger"`
+	}
+	if err := json.Unmarshal(received[2], &seen); err != nil {
+		t.Fatalf("The sink received %q", received[2])
+	}
+	// Annex B, from the SPS before the key frame
+	if seen.BodyType != "bytes" || seen.ContentType != "video/h264" || fmt.Sprint(seen.Start[:5]) != "[0 0 0 1 103]" || seen.Size < 1000 {
+		t.Errorf("The function was given a body of type %s, %d bytes, starting %v, content type %q", seen.BodyType, seen.Size, seen.Start, seen.ContentType)
+	}
+	if seen.Method != "rtsp" || fmt.Sprint(seen.Trigger) != "[rtsp door]" {
+		t.Errorf("Unexpected event: %+v", seen)
+	}
+	frameCount, _ := seen.Fields["frames"].(float64)
+	if seen.Fields["media_type"] != "video" || seen.Fields["width"] != float64(1280) || seen.Fields["height"] != float64(720) ||
+		frameCount < 1 || frameCount > 10 || seen.FieldTypes["frames"] != "int" {
+		t.Errorf("Unexpected fields: %v (%v)", seen.Fields, seen.FieldTypes)
+	}
+
+	g.cmd.Process.Signal(syscall.SIGTERM) // nolint: errcheck
+	if code := g.exit(15 * time.Second); code != 0 {
+		t.Errorf("Exit code %d after SIGTERM", code)
+	}
+}
+
 func TestMediaConfigurationsAreCheckedBeforeAnythingStarts(t *testing.T) {
 	for name, test := range map[string]struct{ iface, problem string }{
 		"a sink in the previous format": {
@@ -568,6 +683,8 @@ func TestMediaConfigurationsAreCheckedBeforeAnythingStarts(t *testing.T) {
 			`{kind: websocket, websocket_addr: ":9001", is_stream: true, max_bytes: 100, trim_bytes: 200}`, "trim_bytes"},
 		"an interval of no time": {
 			`{kind: rtsp, rtsp_url: "rtsp://camera/stream", processing_interval: 0}`, "processing_interval"},
+		"a video output that does not exist": {
+			`{kind: rtsp, rtsp_url: "rtsp://camera/stream", media_type: video, video_output: png}`, "video_output"},
 		"a websocket sink without a destination": {
 			`{kind: mjpeg, url: "http://camera/stream", sink: {kind: websocket}}`, "url"},
 	} {
@@ -584,21 +701,17 @@ func TestMediaConfigurationsAreCheckedBeforeAnythingStarts(t *testing.T) {
 		})
 	}
 
-	// video needs the H.264 decoder, which is a matter of how the gateway
-	// was built
-	path := filepath.Join(t.TempDir(), "dh-gateway.yaml")
-	config := "version: 1\nworkload: {kind: python, handler: 'e2e_media:same'}\ninterfaces:\n  - {kind: rtsp, rtsp_url: 'rtsp://camera/stream', media_type: video}\n"
-	if err := os.WriteFile(path, []byte(config), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	code, output := runCommand(t, "validate", "--config", path)
-	_, version := runCommand(t, "version")
-	if strings.Contains(version, "openh264") {
-		if code != 0 {
-			t.Errorf("validate = %d %q with a gateway that has the decoder", code, output)
+	// video is valid in any build: whether the H.264 of a camera can be
+	// given as JPEG frames is known only once it is read
+	for _, output := range []string{"jpeg", "h264"} {
+		path := filepath.Join(t.TempDir(), "dh-gateway.yaml")
+		config := "version: 1\nworkload: {kind: python, handler: 'e2e_media:same'}\ninterfaces:\n  - {kind: rtsp, rtsp_url: 'rtsp://camera/stream', media_type: video, video_output: " + output + "}\n"
+		if err := os.WriteFile(path, []byte(config), 0o644); err != nil {
+			t.Fatal(err)
 		}
-	} else if code != 125 || !strings.Contains(output, rtsp.ErrNoH264.Error()) {
-		t.Errorf("validate = %d %q, want 125 and the missing decoder", code, output)
+		if code, output := runCommand(t, "validate", "--config", path); code != 0 {
+			t.Errorf("validate = %d %q", code, output)
+		}
 	}
 
 	// the examples of the schema that this version runs

@@ -1,0 +1,11 @@
+# The H.264 of a camera, not decoded, to a Python function that decodes it
+# itself, in any build of the gateway.
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - kind: rtsp
+    rtsp_url: rtsp://camera:8554/stream
+    media_type: video
+    video_output: h264
+    processing_interval: 1000
+    sink: {kind: webhook, url: "http://consumer:9000/results"}

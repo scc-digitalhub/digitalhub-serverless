@@ -6,10 +6,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # H.264 video and OpenH264
 
-The `rtsp` interface reads H.264 video (`media_type: video`) with
+The `rtsp` interface can give the H.264 video of a camera to the function as JPEG
+frames (`media_type: video`, `video_output: jpeg`), decoded with
 [OpenH264](https://www.openh264.org/), Cisco's implementation of the codec. This page
-says why that decoder is not in the images this project publishes, how to get an image
-that has it, and what to check before distributing one.
+says why that decoder is not in the images this project publishes, what works without
+it, how to get an image that has it, and what to check before distributing one.
 
 It is background for a decision, not legal advice.
 
@@ -17,15 +18,24 @@ It is background for a decision, not legal advice.
 
 No published image contains an H.264 decoder:
 
-| Image | Gateway | `media_type: video` |
+| Image | Gateway | H.264 as JPEG frames |
 |---|---|---|
-| layer (`Dockerfile.layer`) | static binary | refused at startup |
-| full (`Dockerfile.handler`), default build | static binary | refused at startup |
-| TVM (`images/tvm`) | built with cgo for TVM only | refused at startup |
+| layer (`Dockerfile.layer`) | static binary | no |
+| full (`Dockerfile.handler`), default build | static binary | no |
+| TVM (`images/tvm`) | built with cgo for TVM only | no |
 
-A gateway without the decoder refuses the configuration with exit code 125 and a message
-that names the build tag. Audio over RTSP, MJPEG and every other interface are not
-affected.
+In a gateway without the decoder, a session with an H.264 stream to give as JPEG frames
+ends with an error that names the build tag and `video_output: h264`, and is tried
+again. Everything else works in every image:
+
+- **MJPEG over RTSP** (RFC 2435), which many cameras offer on a second stream: its
+  frames are JPEGs, given as they came. JPEG is not encumbered in the way H.264 is, and
+  nothing is decoded.
+- **H.264 not decoded** (`video_output: h264`): the function is given the H.264 of the
+  stream, from the latest key frame up to the latest frame, and decodes it itself. The
+  gateway takes the NAL units out of their RTP packets and writes them one after the
+  other, as media servers such as MediaMTX do: it holds no H.264 decoder.
+- Audio over RTSP, the `mjpeg` interface and every other interface.
 
 The reason is not the licence of the code. OpenH264's source is under the BSD 2-clause
 licence, and linking to it or redistributing it is not a problem. The reason is the
@@ -91,6 +101,11 @@ It is not pushed to a registry, and should not be.
   Cisco's cover is made for. It needs network access at start, a library of exactly the
   version the gateway was linked against, and Cisco's notice and conditions respected in
   the product. Not done; it remains possible behind the same build tag.
-- **Leaving decoding to the function.** A function can decode a stream itself with the
-  libraries it already installs (OpenCV, PyAV), reading the camera directly. Nothing in
-  the gateway is needed for that, and nothing prevents it.
+- **Leaving decoding to the function.** This is `video_output: h264`: the gateway
+  keeps the RTSP session, its reconnections and the interval, and the function decodes
+  with a library it installs (PyAV, OpenCV). Whoever builds and distributes the image
+  of the function with that library distributes its decoder: the wheels of PyAV and
+  OpenCV on PyPI bundle FFmpeg's. A function can also read the camera itself.
+- **Another decoder** (FFmpeg's libavcodec, a decoder written in Go) changes nothing:
+  the patents are on the codec, not on one implementation, and only Cisco's binaries
+  come with a licence of the pool.

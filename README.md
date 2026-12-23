@@ -121,7 +121,7 @@ These rules are pinned by [test/behaviour](test/behaviour/README.md).
 - `openinference` - Open Inference Protocol v2, REST and gRPC
 - `extproc` - Envoy external processor
 - `websocket` - WebSocket server
-- `rtsp` - reads an RTSP stream: audio (linear PCM) or video (H.264)
+- `rtsp` - reads an RTSP stream: audio (linear PCM) or video (MJPEG, H.264)
 - `mjpeg` - reads an MJPEG stream
 
 `job` stands alone; the others can be combined in one gateway, in front of the same
@@ -272,13 +272,15 @@ def handler(context, event):
 
 The gateway connects to an RTSP stream, as a client of the camera or media server, and at
 every `processing_interval` gives the function what arrived: the latest window of audio,
-or the latest frame of video as a JPEG. What the function returns goes to the sink.
+or the video, as the latest frame in a JPEG or as the H.264 of the stream. What the
+function returns goes to the sink.
 
 ```yaml
 interfaces:
   - kind: rtsp
     rtsp_url: rtsp://camera.local:8554/stream   # required
     media_type: audio             # audio (default) or video
+    video_output: jpeg            # video: jpeg (default) or h264
     processing_interval: 2000     # milliseconds; default 2000
     chunk_bytes: 16000            # audio; default 16000
     max_bytes: 1440000            # audio; default 1440000
@@ -288,9 +290,39 @@ interfaces:
 
 - Audio: linear PCM, given little-endian; the window works as in the stream mode of
   `websocket`. `event.fields` has `sample_rate`, `channels` and `bit_depth`.
-- Video: H.264, given as `image/jpeg` with `width` and `height` in `event.fields`. It
-  needs a gateway built with the `openh264` tag and the OpenH264 library, which the
-  published images do not have: see [H.264 video and OpenH264](docs/openh264.md).
+- Video, `video_output: jpeg`: the latest frame, as `image/jpeg` with `width` and
+  `height` in `event.fields`. A camera that sends MJPEG has its frames given as they
+  came, in any build of the gateway. H.264 is decoded, which needs a gateway built with
+  the `openh264` tag and the OpenH264 library; the published images do not have it (see
+  [H.264 video and OpenH264](docs/openh264.md)), and in them a session with an H.264
+  stream ends with an error that says so, and is tried again. A stream that offers both
+  is read as MJPEG.
+- Video, `video_output: h264`: the H.264 of the stream, not decoded, in any build. Each
+  event is `video/h264`, an Annex B stream from the latest key frame, with the SPS and
+  PPS before it, up to the latest frame: it decodes on its own, and its last picture is
+  the latest frame. `event.fields` has `frames`, how many it holds, and `width` and
+  `height` when the SPS gives them. An event is due when a frame arrived since the last
+  one; until the first key frame there is none, and a group holds at most 32 MiB, the
+  frames past it waiting for the next key frame. Decode it in the function, for example
+  with PyAV:
+
+  ```python
+  import av
+
+  def handler(context, event):
+      codec = av.CodecContext.create("h264", "r")
+      frame = None
+      for packet in codec.parse(event.body) + codec.parse(None):
+          for frame in codec.decode(packet):
+              pass
+      for frame in codec.decode(None):
+          pass
+      image = frame.to_ndarray(format="rgb24")   # the latest frame
+      ...
+  ```
+
+  Decoding is then the function's: the image that ships the decoder, here PyAV's wheel
+  with FFmpeg, is the one that distributes it.
 - A stream that ends, stalls or cannot be reached is connected to again after 5 s.
 
 ### MJPEG
@@ -516,7 +548,8 @@ make layer-image handler-image PYTHON_VERSION=3.12 SERVERLESS_LABEL=dev
 
 Both images are built for one Python version (`--build-arg PYTHON_VERSION`, 3.10 to 3.14 in
 the release workflows). The full image takes `--build-arg WITH_OPENH264=true` for H.264
-video over RTSP; it is off in the published images, and
+video over RTSP given as JPEG frames; it is off in the published images, which give
+MJPEG over RTSP, and H.264 undecoded with `video_output: h264`, without it, and
 [docs/openh264.md](docs/openh264.md) says why and what to check before publishing an image
 built with it.
 

@@ -8,10 +8,7 @@ package rtsp
 import (
 	"bytes"
 	"fmt"
-	"image"
 	"image/jpeg"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -19,77 +16,6 @@ import (
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline/pipelinetest"
 )
-
-// The video of the benchmarks: 150 frames of 1280×720, each with its index
-// as a bar code in the top-left corner (test/bench/README.md).
-const syntheticVideo = "../../../test/bench/media/synthetic-720p30.h264"
-
-// accessUnits cuts an Annex B stream, in which a delimiter starts every
-// frame, into the NAL units of each frame.
-func accessUnits(t *testing.T, path string) (frames [][][]byte, sps, pps []byte) {
-	t.Helper()
-	data, err := os.ReadFile(filepath.FromSlash(path))
-	if err != nil {
-		t.Skipf("the synthetic video is not there: %v", err)
-	}
-	var current [][]byte
-	startCode := []byte{0, 0, 1}
-	position := bytes.Index(data, startCode)
-	for position >= 0 {
-		begin := position + len(startCode)
-		next := bytes.Index(data[begin:], startCode)
-		end := len(data)
-		if next >= 0 {
-			end = begin + next
-			if end > begin && data[end-1] == 0 {
-				end--
-			}
-		}
-		if unit := data[begin:end]; len(unit) > 0 {
-			switch unit[0] & 0x1f {
-			case 9: // access unit delimiter
-				if len(current) > 0 {
-					frames = append(frames, current)
-				}
-				current = nil
-			case 6: // SEI
-			case 7:
-				sps = unit
-				current = append(current, unit)
-			case 8:
-				pps = unit
-				current = append(current, unit)
-			default:
-				current = append(current, unit)
-			}
-		}
-		if next < 0 {
-			break
-		}
-		position = begin + next
-	}
-	if len(current) > 0 {
-		frames = append(frames, current)
-	}
-	return frames, sps, pps
-}
-
-// barCode reads the index a frame of the synthetic video carries; valid is
-// false when the two rows of the code do not agree.
-func barCode(picture image.Image) (index int, valid bool) {
-	const bits, square, left, top = 16, 40, 8, 8
-	var rows [2]int
-	for row := range rows {
-		for bit := range bits {
-			luma, _, _, _ := picture.At(left+bit*square+square/2, top+row*square+square/2).RGBA()
-			rows[row] <<= 1
-			if luma > 0x7fff {
-				rows[row] |= 1
-			}
-		}
-	}
-	return rows[0], rows[0]^rows[1] == 1<<bits-1
-}
 
 func TestVideoBecomesTheLatestFrameAsAJPEG(t *testing.T) {
 	if !H264Available {
@@ -183,19 +109,5 @@ func TestVideoBecomesTheLatestFrameAsAJPEG(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if got := len(recorder.Events()); got != count {
 		t.Errorf("%d events without a new frame", got-count)
-	}
-}
-
-func TestAStreamWithoutH264IsTriedAgain(t *testing.T) {
-	source := newStation(t, nil, &format.MJPEG{})
-	log := &syncWriter{}
-	server := startInterface(t, Options{
-		Configuration: configuration(t, fmt.Sprintf(`{"rtsp_url": %q, "media_type": "video"}`, source.url())),
-		Pipeline:      (&pipelinetest.Recorder{}).Pipeline(),
-		Logger:        testLogger(log),
-	})
-	eventually(t, "two attempts", func() bool { return bytes.Count([]byte(log.String()), []byte("no H.264 video")) >= 2 })
-	if server.Connected() {
-		t.Error("Connected() to a stream without H.264")
 	}
 }
