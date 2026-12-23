@@ -265,6 +265,23 @@ PYTHON ?= python3
 
 .PHONY: test-gateway
 test-gateway:
-	DH_TEST_PYTHON=$(PYTHON) go test ./cmd/dhgateway/ ./pkg/config/ ./pkg/core/ ./pkg/pipeline/ ./pkg/obs/ ./pkg/supervisor/ ./pkg/workload/... ./pkg/iface/...
+	DH_TEST_PYTHON=$(PYTHON) go test ./cmd/dhgateway/ ./pkg/config/ ./pkg/core/ ./pkg/pipeline/ ./pkg/obs/ ./pkg/supervisor/ ./pkg/workload/... ./pkg/iface/... ./pkg/sink/...
 	cd py && $(PYTHON) -m pytest -q tests
 	cd test/behaviour && DH_TEST_PYTHON=$(PYTHON) go test ./... -target=gateway
+
+# What the gateway does through cgo: the TVM workload and H.264 for the rtsp
+# interface. They are built and tested in an image that has the libraries.
+GATEWAY_CGO_IMAGE ?= dhgateway-cgo
+CONTAINER_TOOL ?= docker
+
+# the toolchain with the TVM runtime, the test models and OpenH264; see test/cgo/README.md
+.PHONY: gateway-cgo-image
+gateway-cgo-image:
+	$(CONTAINER_TOOL) build -f Dockerfile.gateway-cgo -t $(GATEWAY_CGO_IMAGE) .
+
+# builds the gateway with the tvm and openh264 tags in that image and tests it
+.PHONY: test-gateway-cgo
+test-gateway-cgo: gateway-cgo-image
+	$(CONTAINER_TOOL) run --rm -v "$(CURDIR)":/src:ro \
+		-v "$(shell go env GOMODCACHE)":/go/pkg/mod \
+		$(GATEWAY_CGO_IMAGE)

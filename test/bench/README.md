@@ -95,9 +95,10 @@ same moving shapes and bar code. `-video` selects the file the scenario plays.
 
 Decoding H.264 needs a target built with cgo, the `openh264` build tag and libopenh264
 installed. The command builds that variant itself for this scenario, leaving the TVM
-runtime out so that TVM's headers are not needed. The released images are built without
-cgo, so they do not decode H.264 at all: this scenario measures a capability of the code,
-not of today's images.
+runtime out so that TVM's headers are not needed. Today's released images are built
+without cgo, so they do not decode H.264 at all. Of the gateway's images the full one
+does (`Dockerfile.gateway-handler` builds with the tag and installs the library); the
+layer, a static binary, does not.
 
 ## Pass-through scenarios
 

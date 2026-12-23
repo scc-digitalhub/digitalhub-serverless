@@ -6,7 +6,17 @@
 # runtimes installed, and the same /opt/dh tree as the layer image, so that
 # one configuration works with both.
 # See docs/design/serverless-gateway.md, section 6.11.
+#
+# One difference from the layer: this image owns its base, so its gateway is
+# built with cgo and the openh264 tag and reads H.264 video over RTSP
+# (rtsp interface, media_type: video). The gateway of the layer is a static
+# binary, which cannot.
 ARG PYTHON_VERSION=3.12
+# The gateway is linked against the C library and the OpenH264 of this Debian
+# release: the stage that builds it and the image that runs it share it.
+ARG DEBIAN_RELEASE=trixie
+# the package of the OpenH264 library in that release
+ARG OPENH264_PACKAGE=libopenh264-8
 
 ARG UV_IMAGE_TAG=latest
 ARG GIT_TAG=dev
@@ -25,14 +35,15 @@ ARG HOME=/home/nonroot
 ARG USER=nonroot
 ARG UID=8877
 
-# --- gateway binary ---
-FROM golang:1.27 AS go-builder
+# --- gateway binary, with the H.264 decoder ---
+FROM golang:1.27-${DEBIAN_RELEASE} AS go-builder
 ARG GIT_TAG
+RUN apt-get update && apt-get install -y --no-install-recommends libopenh264-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /src/digitalhub-serverless
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . ./
-RUN CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${GIT_TAG}" -o /out/dhgateway ./cmd/dhgateway
+RUN CGO_ENABLED=1 go build -tags openh264 -ldflags="-s -w -X main.version=${GIT_TAG}" -o /out/dhgateway ./cmd/dhgateway
 
 # --- wheels ---
 FROM python:${PYTHON_VERSION}-slim AS python-wheels
@@ -68,8 +79,9 @@ RUN python -m pip install wheel && python -m pip wheel -w /whl --requirement /re
 FROM ghcr.io/astral-sh/uv:${UV_IMAGE_TAG} AS uv
 
 # --- the image ---
-FROM python:${PYTHON_VERSION}-slim
+FROM python:${PYTHON_VERSION}-slim-${DEBIAN_RELEASE}
 ARG PYTHON_VERSION
+ARG OPENH264_PACKAGE
 ARG HOME
 ARG USER
 ARG UID
@@ -91,7 +103,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq5 \
     libgl1 \
     libpq-dev \
+    ${OPENH264_PACKAGE} \
     && rm -rf /var/lib/apt/lists/*
+
+# The gateway must find every library it was linked against, and be the build
+# with the decoder: a base image of another release fails here, not in a pod.
+RUN LD_TRACE_LOADED_OBJECTS=1 /opt/dh/bin/dhgateway > /tmp/libraries \
+    && grep -F 'libopenh264' /tmp/libraries \
+    && ! grep -F 'not found' /tmp/libraries \
+    && rm /tmp/libraries \
+    && /opt/dh/bin/dhgateway version | grep -F 'openh264'
 
 # the SDK and runtimes, from the wheels; the worker itself needs nothing installed
 RUN /opt/dh/bin/uv pip install --system --no-index \

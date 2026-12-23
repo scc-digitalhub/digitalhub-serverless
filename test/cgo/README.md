@@ -1,0 +1,80 @@
+<!--
+SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# The gateway with cgo
+
+Two things the gateway does need cgo and a native library, and are left out of the
+default build (`CGO_ENABLED=0`, a static binary):
+
+| Build tag | What it adds | Library |
+|---|---|---|
+| `tvm` | the `tvm` workload: a compiled model run inside the gateway | `libtvm_runtime`, `libtvm_ffi` and the headers of `tvm-ffi` |
+| `openh264` | H.264 video for the `rtsp` interface (`media_type: video`) | `libopenh264` |
+
+`cuda` goes with `tvm` and adds the CUDA backend; it is built by `images/tvm` only.
+
+A gateway built without a tag refuses at startup the configuration that needs it, with
+exit code 125 and a message that names the tag.
+
+## The image
+
+[Dockerfile.gateway-cgo](../../Dockerfile.gateway-cgo) builds an image with the Go
+toolchain and both libraries, so that these builds are tested the same way on a laptop
+and in CI:
+
+- the TVM runtime, compiled from the release that
+  [images/tvm/release-images.json](../../images/tvm/release-images.json) pins, with the
+  same options as the release workflow;
+- three test models compiled for the architecture of the image, by
+  [compile_model.py](../../cmd/dhgateway/testdata/tvm/compile_model.py);
+- OpenH264, from the distribution.
+
+It holds no source: the repository is mounted when it runs.
+
+    make test-gateway-cgo
+
+or, step by step:
+
+    docker build -f Dockerfile.gateway-cgo -t dhgateway-cgo .
+    docker run --rm -v "$PWD":/src:ro -v "$(go env GOMODCACHE)":/go/pkg/mod dhgateway-cgo
+
+The first build compiles the TVM runtime and takes a few minutes; later builds reuse it.
+The image is rebuilt only when the pinned TVM release, `compile_model.py` or the
+Dockerfile changes. The second mount is optional: it saves downloading the modules.
+
+## What the run does
+
+[test.sh](test.sh), the command of the image:
+
+1. `go vet` with both tags.
+2. Builds the gateway with both tags and the race detector, and with the TVM version and
+   commit of the image, which a model must match to be served.
+3. Tests the packages that use cgo: `pkg/workload/tvm` with a real model in the binding
+   itself, `pkg/iface/rtsp` with the H.264 video of the benchmarks, and
+   `pkg/iface/openinference`.
+4. Runs the whole end-to-end suite of `cmd/dhgateway` against that gateway. The tests
+   that serve a compiled model over REST and gRPC run here and nowhere else: without a
+   gateway with the `tvm` tag they are skipped.
+
+Anything else runs the same way, for example a shell with the libraries in place:
+
+    docker run --rm -it -v "$PWD":/src dhgateway-cgo bash
+    go build -tags "tvm openh264" -o /tmp/dhgateway ./cmd/dhgateway
+
+## Not covered
+
+- CUDA. `images/tvm/Dockerfile.cuda` compiles and links it against a stub of the driver
+  and checks that a gateway without a GPU says so; inference on a GPU needs one.
+- The regression fixtures of `pkg/workload/tvm/tvmrelax` (`TVM_TEST_FIXTURES`), which are
+  not in this repository.
+
+## Images that ship these builds
+
+| Image | Gateway |
+|---|---|
+| layer (`Dockerfile.gateway-layer`) | static, no tag: it is mounted into images of any base |
+| full (`Dockerfile.gateway-handler`) | `openh264`: the image owns its base and installs the library |
+| TVM (`images/tvm`) | `tvm`, and `tvm cuda` for the CUDA image |

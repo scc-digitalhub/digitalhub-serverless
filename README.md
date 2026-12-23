@@ -239,7 +239,7 @@ is also how the quantization params of an int8 model reach the client without an
 declaring them by hand. Note the gRPC `ModelMetadata` cannot carry those params: the
 generated v2 proto has no `parameters` field on `TensorMetadata`.
 
-A TVM scalar response includes an empty shape array (`"shape":[]`). For CPU and CUDA image selection, see the [TVM runtime guide](pkg/processor/runtime/tvm/README.md).
+A TVM scalar response includes an empty shape array (`"shape":[]`). For CPU and CUDA image selection, see the [TVM runtime guide](pkg/workload/tvm/README.md).
 
 **Configuration Parameters:**
 

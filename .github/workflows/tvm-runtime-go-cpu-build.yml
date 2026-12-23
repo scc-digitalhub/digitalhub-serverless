@@ -44,7 +44,7 @@ permissions:
 env:
   IMAGE: ghcr.io/scc-digitalhub/tvm-runtime-go
   # shown by GitHub Packages; source links the package to this repository
-  DESCRIPTION: "Nuclio processor with the native TVM runtime (OpenInference v2 REST and gRPC), default image of DigitalHub tvm+serve"
+  DESCRIPTION: "Serverless gateway with the native TVM runtime (OpenInference v2 REST and gRPC), default image of DigitalHub tvm+serve"
   RELEASE_VERSION: ${{ inputs.release_tag }}
   SOURCE_SHA: ${{ inputs.source_sha }}
   IMAGE_TAG: ${{ inputs.image_tag }}
@@ -179,7 +179,9 @@ jobs:
           export CGO_CFLAGS="-I$TVM_SRC/3rdparty/tvm-ffi/include -I$TVM_SRC/3rdparty/tvm-ffi/3rdparty/dlpack/include"
           export CGO_LDFLAGS="-L$TVM_BUILD/lib"
           export LD_LIBRARY_PATH="$TVM_BUILD/lib"
-          go test ./pkg/processor/runtime/tvm/... ./pkg/processor/trigger/openinference -count=1
+          # the tvm tag compiles the binding in: without it these packages test a stand-in
+          go vet -tags tvm ./cmd/dhgateway/ ./pkg/workload/tvm/... ./pkg/iface/openinference/
+          go test -tags tvm ./pkg/workload/tvm/... ./pkg/iface/openinference -count=1
 
       - name: Stage the image build context
         run: |
@@ -236,6 +238,7 @@ jobs:
             --build-arg "TVM_GIT_COMMIT=$TVM_GIT_COMMIT" \
             --build-arg "TVM_FFI_VERSION=$TVM_FFI_VERSION" \
             --build-arg "TVM_FFI_GIT_COMMIT=$TVM_FFI_GIT_COMMIT" \
+            --build-arg "GATEWAY_VERSION=$RELEASE_VERSION" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.digitalhub.source.revision=$SOURCE_SHA" \
             --label "org.digitalhub.release.version=$RELEASE_VERSION" \

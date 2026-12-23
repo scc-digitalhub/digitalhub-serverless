@@ -43,7 +43,7 @@ permissions:
 
 env:
   IMAGE: ghcr.io/scc-digitalhub/tvm-runtime-go-cuda
-  DESCRIPTION: "Nuclio processor with optional CUDA TVM runtime (OpenInference v2 REST and gRPC)"
+  DESCRIPTION: "Serverless gateway with optional CUDA TVM runtime (OpenInference v2 REST and gRPC)"
   CUDA_DEVEL_IMAGE: nvidia/cuda:13.2.1-devel-ubuntu24.04@sha256:44a9504c6dfb50b1241464241b02a93871928f373de6f5a644cf5fe9f080aa63
   RELEASE_VERSION: ${{ inputs.release_tag }}
   SOURCE_SHA: ${{ inputs.source_sha }}
@@ -216,6 +216,7 @@ jobs:
             --build-arg "TVM_GIT_COMMIT=$TVM_GIT_COMMIT" \
             --build-arg "TVM_FFI_VERSION=$TVM_FFI_VERSION" \
             --build-arg "TVM_FFI_GIT_COMMIT=$TVM_FFI_GIT_COMMIT" \
+            --build-arg "GATEWAY_VERSION=$RELEASE_VERSION" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.digitalhub.source.revision=$SOURCE_SHA" \
             --label "org.digitalhub.release.version=$RELEASE_VERSION" \

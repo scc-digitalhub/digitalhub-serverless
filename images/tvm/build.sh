@@ -3,8 +3,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Build the native Go TVM serving image (tvm-runtime-go): a Nuclio processor with
-# the compiled-in `tvm` runtime (cgo -> libtvm_ffi/libtvm_runtime). Serves
+# Build the native Go TVM serving image (tvm-runtime-go): the serverless gateway
+# with the in-process `tvm` workload (cgo -> libtvm_ffi/libtvm_runtime). Serves
 # OpenInference v2; the .so Model is downloaded into TVM_MODEL_DIR by an init
 # container. No python wrapper.
 #

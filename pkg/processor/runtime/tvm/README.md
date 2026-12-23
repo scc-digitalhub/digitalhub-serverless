@@ -6,6 +6,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # DigitalHub TVM Runtime Go
 
+> The image is now built from the serverless gateway, not from the processor of this
+> folder: its documentation is [pkg/workload/tvm/README.md](../../../workload/tvm/README.md).
+> This file describes the images up to the last release built from the processor.
+
 The image **`ghcr.io/scc-digitalhub/tvm-runtime-go`** serves a model compiled by
 [Apache TVM](https://tvm.apache.org/) with the **Open Inference Protocol v2**: REST on
 port `8080` and gRPC on port `9000`. Inside it runs the Nuclio processor of this repository

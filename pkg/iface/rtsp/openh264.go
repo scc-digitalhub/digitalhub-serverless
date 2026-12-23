@@ -3,11 +3,17 @@
 
 //go:build openh264
 
+// The H.264 decoder is OpenH264: libopenh264-dev on Debian and Ubuntu, where
+// the compiler finds it without help, or Homebrew's openh264 on macOS, whose
+// prefixes are named below. A library anywhere else is given with CGO_CFLAGS
+// and CGO_LDFLAGS. The binary needs the library where it runs.
+
 package rtsp
 
 /*
-#cgo CFLAGS: -I/opt/homebrew/include -I/usr/local/include
-#cgo LDFLAGS: -L/opt/homebrew/lib -L/usr/local/lib -lopenh264
+#cgo LDFLAGS: -lopenh264
+#cgo darwin CFLAGS: -I/opt/homebrew/include -I/usr/local/include
+#cgo darwin LDFLAGS: -L/opt/homebrew/lib -L/usr/local/lib
 #include <wels/codec_api.h>
 #include <stdlib.h>
 #include <string.h>

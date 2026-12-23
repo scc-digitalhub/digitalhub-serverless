@@ -1,5 +1,11 @@
 # TVM image releases
 
+The images are built from the serverless gateway (`cmd/dhgateway` with the `tvm` build
+tag, and `tvm cuda` for the CUDA image); see
+[pkg/workload/tvm/README.md](../../pkg/workload/tvm/README.md). A source tag from before
+the gateway had its TVM workload cannot be built with these recipes: the images of those
+releases exist and are not rebuilt.
+
 ## Project releases and image tags
 
 A project Git tag such as `0.16.2` identifies this repository's source release.
@@ -49,6 +55,9 @@ CPU and CUDA artifacts have separate names.
 Only the TVM workflow responds to project tag pushes. The existing non-TVM image
 workflows continue to run when a GitHub Release is published; they are unchanged.
 The Go source is checked out separately from the workflow's TVM build recipes.
-Native tests and the Docker build use that source checkout. The historical
+Native tests and the Docker build use that source checkout. The native tests are those
+of `pkg/workload/tvm` and `pkg/iface/openinference` with the `tvm` tag; the tests that
+serve compiled models through the gateway run on pull requests, in the image of
+`Dockerfile.gateway-cgo` ([test/cgo](../../test/cgo/README.md)). The historical
 `0.16.1` source tag predates CUDA support and cannot produce CUDA images. Keep
 that tag unchanged and use a new project release containing the CUDA code.

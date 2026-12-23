@@ -1,0 +1,83 @@
+# Builds the gateway with what it does through cgo, the TVM workload and the
+# H.264 decoder of the rtsp interface, and tests it against the real libraries.
+name: Test gateway with cgo
+
+on:
+  pull_request:
+    paths:
+      - "**/*.go"
+      - "go.mod"
+      - "go.sum"
+      - "py/**"
+      - "**/testdata/**"
+      - "test/cgo/**"
+      - "test/bench/media/**"
+      - "Dockerfile.gateway-cgo"
+      - "images/tvm/release-images.json"
+      - ".github/workflows/gateway-cgo-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "**/*.go"
+      - "go.mod"
+      - "go.sum"
+      - "py/**"
+      - "**/testdata/**"
+      - "test/cgo/**"
+      - "test/bench/media/**"
+      - "Dockerfile.gateway-cgo"
+      - "images/tvm/release-images.json"
+      - ".github/workflows/gateway-cgo-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      # The image is built for the TVM release this source pins. Its layers,
+      # the compiled TVM runtime among them, are kept between runs.
+      - name: Read the pinned TVM release
+        id: tvm
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          pins = json.load(open("images/tvm/release-images.json"))
+          print("version=" + pins["tvm_version"])
+          print("commit=" + pins["tvm_commit"])
+          print("ffi_commit=" + pins["ffi_commit"])
+          PY
+      - name: Build the image with the TVM runtime, the test models and OpenH264
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.gateway-cgo
+          load: true
+          tags: dhgateway-cgo
+          build-args: |
+            TVM_VERSION=${{ steps.tvm.outputs.version }}
+            TVM_GIT_COMMIT=${{ steps.tvm.outputs.commit }}
+            TVM_FFI_GIT_COMMIT=${{ steps.tvm.outputs.ffi_commit }}
+          cache-from: type=gha,scope=gateway-cgo-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=gateway-cgo-${{ matrix.arch }}
+
+      - name: Build and test the gateway with the tvm and openh264 tags
+        run: docker run --rm -v "$PWD":/src:ro dhgateway-cgo

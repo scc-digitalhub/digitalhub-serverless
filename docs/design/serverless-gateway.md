@@ -1329,7 +1329,22 @@ Images:
 - The layer has the layout of section 4.1. The full image places the same tree at the
   same path, so one config works for both.
 - `HEALTHCHECK CMD <root>/bin/dhgateway healthcheck`.
-- Same user (8877). The cgo build for TVM is as today.
+- Same user (8877).
+
+Two things the gateway does need cgo and a native library, and are left out of the
+default, static build. Each is a build tag, and a gateway built without it refuses at
+startup, with exit 125, the configuration that needs it:
+
+| Build tag | What it adds | Which image has it |
+|---|---|---|
+| none | – | the layer (`Dockerfile.gateway-layer`): its gateway is mounted into images of any base, so it stays a static binary |
+| `openh264` | H.264 video for `rtsp` (`media_type: video`), with libopenh264 | the full image (`Dockerfile.gateway-handler`), which owns its base: build stage and image share one Debian release |
+| `tvm`, and `cuda` with it | the `tvm` workload, with the TVM runtime | the TVM images (`images/tvm`), which hold nothing else |
+
+So one configuration works for the layer and the full image except for RTSP video,
+which the layer refuses. `Dockerfile.gateway-cgo` is the image these builds are tested
+in: the Go toolchain, the TVM runtime compiled from the pinned release, compiled test
+models and OpenH264 ([test/cgo](../../test/cgo/README.md)).
 
 Topologies:
 
@@ -1548,8 +1563,19 @@ Measured on the reference laptop, same scenarios as the baseline of phase 0
       240 requests pass without an error. The echo image of the compose file does not
       build any more (its Debian base has left the mirrors), so the upstream ran on the
       host.
-- [ ] The TVM image ([images/tvm](../../images/tvm)) and its workflows still build
-      today's processor; they move to the gateway with the other Dockerfiles, in phase 4.
+- [x] The TVM image ([images/tvm](../../images/tvm)) builds the gateway with the `tvm`
+      tag (`tvm cuda` for the CUDA image); the entrypoint writes the gateway
+      configuration from the same `TVM_*` variables, or uses a mounted one. Built for
+      linux/arm64 from a context staged as `build.sh` does (136 MB), and run: a compiled
+      model is served over REST with the metadata of its `metadata.json`, and the
+      container reports healthy. The release workflows test the new packages with the
+      tag. Not run here: the workflows themselves, the CUDA Dockerfile, `build.sh` with
+      its provenance checks, the amd64 and arm/v7 builds.
+- [x] `Dockerfile.gateway-cgo` and `make test-gateway-cgo`: the gateway with the `tvm`
+      and `openh264` tags is built and tested in one image, against the TVM runtime of
+      the pinned release and models compiled for it, and the whole end-to-end suite runs
+      against that executable. A workflow runs it on pull requests, for amd64 and arm64;
+      it has not run on GitHub yet.
 - [ ] Core `openinference+serve`, `guardrail+serve`, `tvm+serve` pass on a dev cluster.
 
 Measured as in phase 1 ([results](../../test/bench/results/phase2-gateway-darwin-arm64.json)):
@@ -1589,9 +1615,12 @@ The HTTP scenarios are where phase 1 left them. TVM has no scenario (section 10)
       Not run as they are: `websocket_stream` and the handlers of the two `rtsp`
       scenarios, which need Whisper and YOLO; the `rtsp` runs used a handler that reads
       the audio and decodes the frame.
-- [ ] The images are built without cgo, as today's are: they refuse `rtsp` with
-      `media_type: video` at startup, where today's processor fails when the trigger
-      starts. An image with OpenH264 is a decision for phase 4.
+- [x] Video in the images: the full image builds its gateway with cgo and the
+      `openh264` tag and installs the library (section 6.11). Built for linux/arm64 and
+      run as user 8877 against the go2rtc server of the scenarios: the frames of its
+      H.264 stream reach a Python function as JPEGs, and the container reports healthy.
+      The layer stays static and refuses `rtsp` with `media_type: video` at startup,
+      where today's processor fails when the trigger starts.
 - [ ] Core runs of the media runtimes on a dev cluster.
 
 Measured as in phase 1 ([results](../../test/bench/results/phase3-gateway-darwin-arm64.json)),

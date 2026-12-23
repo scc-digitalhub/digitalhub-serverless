@@ -6,12 +6,14 @@
     pip install apache-tvm==<version of the runtime>     # needs g++ to link
     python compile_model.py <directory> <target triple> <TVM git commit>
 
-It writes two models, each a model.so and a metadata.json as tvm+compile
+It writes three models, each a model.so and a metadata.json as tvm+compile
 writes them:
 
     <directory>/tiny        y = 2x + 1 and s = sum(x), on one FP32 input of shape [1, 4]
     <directory>/datatypes   one input and one output of shape [2] for each datatype
                             a model can have; each output is its input plus one
+    <directory>/increment   y = x + 1 on one FP32 input of shape [4]: the model the
+                            tests of the binding itself run (TVM_TEST_MODEL)
 
 The triple is that of the machine that serves the models
 (aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu); the commit is the one
@@ -37,6 +39,16 @@ class Tiny:
             s = R.sum(x, axis=1)
             R.output(y, s)
         return (y, s)
+
+
+@I.ir_module
+class Increment:
+    @R.function
+    def main(x: R.Tensor((4,), "float32")) -> R.Tensor((4,), "float32"):
+        with R.dataflow():
+            y = R.add(x, R.const(1.0, "float32"))
+            R.output(y)
+        return y
 
 
 @I.ir_module
@@ -90,5 +102,9 @@ write(os.path.join(directory, "tiny"), Tiny,
 write(os.path.join(directory, "datatypes"), Datatypes,
       [{"name": "in_" + dtype, "shape": [2], "dtype": dtype} for dtype in DTYPES],
       [{"name": "out_" + dtype, "shape": [2], "dtype": dtype} for dtype in DTYPES],
+      triple, commit)
+write(os.path.join(directory, "increment"), Increment,
+      [{"name": "x", "shape": [4], "dtype": "float32"}],
+      [{"name": "y", "shape": [4], "dtype": "float32"}],
       triple, commit)
 print("compiled with TVM", tvm.__version__)

@@ -9,8 +9,8 @@ if [ ! -f /opt/tvm/lib/libtvm_runtime_cuda.so ]; then
     echo "[tvm-go-serve] CUDA backend is missing: libtvm_runtime_cuda.so must be packaged in this CUDA image" >&2
     exit 1
 fi
-libraries="$(LD_TRACE_LOADED_OBJECTS=1 /opt/nuclio/processor 2>&1)" || {
-    echo "[tvm-go-serve] cannot load CUDA processor dependencies: $libraries" >&2
+libraries="$(LD_TRACE_LOADED_OBJECTS=1 /opt/dh/bin/dhgateway 2>&1)" || {
+    echo "[tvm-go-serve] cannot load CUDA gateway dependencies: $libraries" >&2
     exit 1
 }
 if [[ "$libraries" == *"libcuda.so.1 => not found"* ]]; then
@@ -18,7 +18,7 @@ if [[ "$libraries" == *"libcuda.so.1 => not found"* ]]; then
     exit 1
 fi
 if [[ "$libraries" == *"not found"* ]]; then
-    echo "[tvm-go-serve] missing CUDA processor dependencies: $libraries" >&2
+    echo "[tvm-go-serve] missing CUDA gateway dependencies: $libraries" >&2
     exit 1
 fi
 exec /entrypoint.sh "$@"

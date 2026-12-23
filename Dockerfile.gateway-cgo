@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Build-and-test image for what the gateway does through cgo: the TVM workload
+# (-tags tvm) and the H.264 decoder of the rtsp interface (-tags openh264).
+# It holds the toolchain and the native libraries, not the source: the
+# repository is mounted at /src when it runs.
+#
+#   docker build -f Dockerfile.gateway-cgo -t dhgateway-cgo .
+#   docker run --rm -v "$PWD":/src:ro dhgateway-cgo          # test/cgo/test.sh
+#
+# See test/cgo/README.md. The TVM runtime is built from the release that
+# images/tvm/release-images.json pins, as the release workflow builds it.
+ARG DEBIAN_RELEASE=trixie
+ARG TVM_VERSION=0.26.0
+ARG TVM_GIT_COMMIT=c7b458e946bc4266915da582457476bdcd9705ae
+ARG TVM_FFI_GIT_COMMIT=12dbf053b3d9ba4ebd9da3123b1aeca79cf74229
+
+# --- TVM runtime: libtvm_runtime.so, libtvm_ffi.so and the headers of tvm-ffi ---
+FROM debian:${DEBIAN_RELEASE}-slim AS tvm
+ARG TVM_VERSION
+ARG TVM_GIT_COMMIT
+ARG TVM_FFI_GIT_COMMIT
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates cmake git ninja-build python3 \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --branch "v${TVM_VERSION}" https://github.com/apache/tvm /tvm \
+    && git -C /tvm submodule update --init --depth 1 3rdparty/tvm-ffi \
+    && git -C /tvm/3rdparty/tvm-ffi submodule update --init --depth 1 \
+    && test "$(git -C /tvm rev-parse HEAD)" = "${TVM_GIT_COMMIT}" \
+    && test "$(git -C /tvm/3rdparty/tvm-ffi rev-parse HEAD)" = "${TVM_FFI_GIT_COMMIT}"
+# runtime only: no LLVM and nothing from the compiler side
+RUN mkdir /build && cp /tvm/cmake/config.cmake /build/config.cmake \
+    && printf 'set(USE_LLVM OFF)\nset(CMAKE_BUILD_TYPE Release)\nset(USE_GTEST OFF)\n' >> /build/config.cmake \
+    && cmake -S /tvm -B /build -G Ninja \
+    && ninja -C /build tvm_runtime
+RUN mkdir -p /opt/tvm/include/tvm-ffi /opt/tvm/include/dlpack /opt/tvm/lib \
+    && cp -r /tvm/3rdparty/tvm-ffi/include/. /opt/tvm/include/tvm-ffi/ \
+    && cp -r /tvm/3rdparty/tvm-ffi/3rdparty/dlpack/include/. /opt/tvm/include/dlpack/ \
+    && cp /build/lib/libtvm_runtime.so /build/lib/libtvm_ffi.so /opt/tvm/lib/ \
+    && strip --strip-debug /opt/tvm/lib/*.so
+
+# --- test models, compiled for the architecture of the image ---
+FROM python:3.12-slim-${DEBIAN_RELEASE} AS models
+ARG TVM_VERSION
+ARG TVM_GIT_COMMIT
+RUN apt-get update && apt-get install -y --no-install-recommends g++ && rm -rf /var/lib/apt/lists/*
+RUN python -m pip install --no-cache-dir "apache-tvm==${TVM_VERSION}"
+COPY cmd/dhgateway/testdata/tvm/compile_model.py /compile_model.py
+RUN case "$(uname -m)" in \
+      aarch64|arm64) triple=aarch64-unknown-linux-gnu ;; \
+      x86_64|amd64) triple=x86_64-unknown-linux-gnu ;; \
+      *) echo "no test models for $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && python /compile_model.py /models "$triple" "${TVM_GIT_COMMIT}"
+
+# --- the image ---
+FROM golang:1.27-${DEBIAN_RELEASE}
+ARG TVM_VERSION
+ARG TVM_GIT_COMMIT
+# python3 runs the functions of the end-to-end tests
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libopenh264-dev python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=tvm /opt/tvm /opt/tvm
+COPY --from=models /models /opt/tvm/models
+ENV CGO_ENABLED=1 \
+    CGO_CFLAGS="-I/opt/tvm/include/tvm-ffi -I/opt/tvm/include/dlpack" \
+    CGO_LDFLAGS="-L/opt/tvm/lib -Wl,-rpath,/opt/tvm/lib" \
+    TVM_VERSION=${TVM_VERSION} \
+    TVM_GIT_COMMIT=${TVM_GIT_COMMIT} \
+    DH_TEST_TVM_MODEL_DIR=/opt/tvm/models \
+    DH_TEST_PYTHON=/usr/bin/python3 \
+    GOFLAGS="-mod=readonly -buildvcs=false"
+WORKDIR /src
+CMD ["sh", "test/cgo/test.sh"]
