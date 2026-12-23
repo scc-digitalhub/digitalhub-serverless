@@ -9,6 +9,11 @@ import importlib
 from dhserverless.types import Event, TriggerInfo, decode_body
 
 
+#: Interfaces whose events give header values as bytes. An ext_proc function
+#: has always received them so, and decodes them itself.
+BYTES_HEADERS = frozenset(["extproc"])
+
+
 def load_handler(reference):
     """Import "module:function" and return (handler, init_context or None)."""
     module_name, separator, function_name = reference.partition(":")
@@ -28,12 +33,16 @@ def build_event(header, body):
     """Build the Event of an "event" frame."""
     content_type = header.get("content_type") or ""
     timestamp = header.get("ts")
+    kind = header.get("kind", "")
+    headers = header.get("headers") or {}
+    if kind in BYTES_HEADERS:
+        headers = {name: value.encode("utf-8") for name, value in headers.items()}
     return Event(
         body=decode_body(body, content_type, header.get("has_body", True)),
         content_type=content_type,
-        trigger=TriggerInfo(header.get("kind", ""), header.get("name", "")),
+        trigger=TriggerInfo(kind, header.get("name", "")),
         fields=header.get("fields") or {},
-        headers=header.get("headers") or {},
+        headers=headers,
         _id=header.get("id"),
         method=header.get("method") or "",
         path=header.get("path") or "",

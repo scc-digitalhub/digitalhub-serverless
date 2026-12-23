@@ -797,6 +797,11 @@
           "minimum": 1,
           "description": "Size of the TVM thread pool. Default: the TVM_NUM_THREADS environment variable."
         },
+        "workers": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Copies of the model, each running one inference at a time. Default 1."
+        },
         "maxInFlight": {
           "type": "integer",
           "minimum": 0,

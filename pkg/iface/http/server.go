@@ -8,8 +8,6 @@ package http
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -124,12 +122,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.server.Shutdown(ctx)
 }
 
-func newEventID() string {
-	var id [16]byte
-	rand.Read(id[:]) // nolint: errcheck
-	return hex.EncodeToString(id[:])
-}
-
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	begin := time.Now()
 	method := attribute.String("http.request.method", r.Method)
@@ -180,7 +172,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) (status int, req
 		}
 	}
 	event := &core.Event{
-		ID: newEventID(), Interface: Kind, Name: s.opts.Name,
+		ID: core.NewEventID(), Interface: Kind, Name: s.opts.Name,
 		Method: r.Method, Path: r.URL.Path, URL: r.URL.RequestURI(),
 		Headers: headers, Fields: fields, ContentType: r.Header.Get("Content-Type"),
 		Body: body, Timestamp: time.Now(),

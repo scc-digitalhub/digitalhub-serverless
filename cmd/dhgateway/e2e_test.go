@@ -34,11 +34,16 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	gatewayBinary = filepath.Join(dir, "dhgateway")
-	build := exec.Command("go", "build", "-o", gatewayBinary, ".")
-	build.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := build.CombinedOutput(); err != nil {
-		fmt.Fprintf(os.Stderr, "building dhgateway: %v\n%s", err, out)
-		os.Exit(1)
+	if prebuilt := os.Getenv("DH_TEST_GATEWAY"); prebuilt != "" {
+		// a gateway built otherwise, as the one with the TVM binding is
+		gatewayBinary = prebuilt
+	} else {
+		build := exec.Command("go", "build", "-o", gatewayBinary, ".")
+		build.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := build.CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "building dhgateway: %v\n%s", err, out)
+			os.Exit(1)
+		}
 	}
 	code := m.Run()
 	os.RemoveAll(dir)

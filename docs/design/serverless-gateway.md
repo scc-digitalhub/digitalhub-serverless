@@ -653,8 +653,8 @@ gRPC health and reflection all reach the workload. Probes use `:8082` (section 6
 
 #### 6.6.4 In-process (`tvm`)
 
-The TVM runtime stays in-process (cgo, build tag, single OS thread owning the Relax VM)
-and becomes a `Workload` that also implements `TensorInvoker` and
+The TVM runtime stays in-process (cgo, build tag, one OS thread owning each copy of the
+Relax VM) and becomes a `Workload` that also implements `TensorInvoker` and
 `TensorMetadataProvider`.
 
 - gRPC with `raw_input_contents`: the raw bytes are handed to TVM as tensors backed by the
@@ -989,6 +989,66 @@ Limits of the fit:
 - Endpoint paths and health routes above are to be confirmed against the engine versions
   pinned in phase 5.
 
+#### 6.7.3 Tensors of the `openinference` interface
+
+A tensor has three forms in the protocol: JSON (REST), typed contents and raw contents
+(gRPC). A function takes and gives the JSON form, whatever the client spoke; a workload
+that takes tensors (`TensorInvoker`) gets them packed, in the raw layout.
+
+| Datatype | JSON element | Typed contents | Raw element | In Python |
+|---|---|---|---|---|
+| `BOOL` | `true`, `false` | `bool_contents` | 1 byte | `bool` |
+| `INT8`, `INT16`, `INT32` | integer | `int_contents` | 1, 2, 4 bytes | `int` |
+| `INT64` | integer, every digit | `int64_contents` | 8 bytes | `int` |
+| `UINT8`, `UINT16`, `UINT32` | integer | `uint_contents` | 1, 2, 4 bytes | `int` |
+| `UINT64` | integer, every digit | `uint64_contents` | 8 bytes | `int` |
+| `FP16`, `BF16` | number | none: raw only | 2 bytes | `float` |
+| `FP32`, `FP64` | number | `fp32_contents`, `fp64_contents` | 4, 8 bytes | `float` |
+| `BYTES` | string | `bytes_contents` | 4-byte length, then the bytes | `str` |
+
+Raw contents are little-endian and row-major. The rules, each with its tests
+([datatypes_test.go](../../pkg/iface/openinference/datatypes_test.go) for the
+conversions, [e2e_tensors_test.go](../../cmd/dhgateway/e2e_tensors_test.go) for what a
+Python function holds, [test_tensors.py](../../py/tests/test_tensors.py) for the worker):
+
+- **Nothing changes on the way.** A tensor that goes in binary, through a function as
+  JSON and back out in binary has the same bytes, in every datatype. Integers keep every
+  digit, beyond what a double holds.
+- **Floats the gateway writes are floats.** A float that came in binary is written with
+  the fewest digits that name it at its width (`0.1` for the FP32 nearest to 0.1) and
+  always with a fraction or an exponent (`2.0`, `-0.0`), so Python reads a `float`.
+  Over REST the gateway does not rewrite the data: a function reads what the client
+  wrote, and an integer written into a float tensor is an `int` in Python.
+- **Values that are not finite** have no JSON number. In the JSON form they are the
+  strings `"NaN"`, `"Infinity"` and `"-Infinity"`: a REST client may send them, and a
+  function may answer them. Python's `json` writes the bare words `NaN`, `Infinity` and
+  `-Infinity` instead, which are not JSON: an answer of a function is read with them
+  too. A gRPC client gets the values. A gRPC request with such a value for a function is
+  refused (`INVALID_ARGUMENT`), as today.
+- **`BYTES`** are strings in the JSON form: the text when every element is UTF-8,
+  otherwise base64 for every element, marked with the tensor parameter
+  `"content_type": "base64"`. The binary forms carry the bytes, and the mark is dropped.
+- **Shapes.** The elements must be as many as the shape says. `[]` is a scalar, whose
+  data may be the bare element; a dimension of 0 is an empty tensor. JSON data may be
+  flat or nested, and the nesting need not be that of the shape, but it must be regular:
+  `[[1,2,3],[4]]` is refused. An answer without a shape gets the shape of its data.
+- **What is not of its datatype is refused**, in a request (400, `INVALID_ARGUMENT`) as
+  in an answer of a function (500, `INTERNAL`): a value outside the range, a fraction
+  for an integer, a number for a boolean, a string for a number, a datatype that is not
+  one of the fourteen upper-case names. The error names the tensor and the element.
+  A float too large for a narrower datatype becomes infinity, as in any narrowing.
+- **A workload that takes tensors** gets the same checks before it is called: a
+  datatype of the protocol, whole elements, as many as the shape says. A TVM model takes
+  the ten numeric datatypes of 8 to 64 bits (not `BOOL`, `FP16`, `BF16`, `BYTES`), each
+  matching its metadata, and no value that is not finite.
+- **numpy** objects are not JSON: a function answers `array.tolist()`.
+  `numpy.asarray(data, dtype=...)` reads every datatype, the three names included.
+
+Four of these rules differ from today's trigger: floats are written as floats (today
+`2`), the bare words of Python are read in an answer (today a 500), nesting must be
+regular (today only the count is checked), and an unknown REST path answers the JSON
+error of the protocol.
+
 ### 6.8 Lifecycle
 
 Service start:
@@ -1067,7 +1127,13 @@ drainTimeout: 20s
 ```
 
 - `tvm` takes `modelDir` and `numThreads`, which default to today's `TVM_MODEL_DIR` and
-  `TVM_NUM_THREADS` environment variables.
+  `TVM_NUM_THREADS` environment variables, and `workers`, the copies of the model
+  (default 1). Each copy runs one inference at a time, so `maxInFlight` defaults to
+  `workers`.
+- With an `openinference` interface `queueTimeout` defaults to 60s instead of 10s: an
+  inference may take long, and clients of a model server queue for it today.
+- `extproc` requires `type` and `port`. `processingOptions`, when given, replace the
+  defaults as a whole: an option left out is off.
 - A `sink` is flattened like an interface: its attributes sit next to `kind`.
 - The schema is [pkg/config/dh-gateway.schema.json](../../pkg/config/dh-gateway.schema.json).
   It is normative where it differs from the excerpt above, and it also encodes the
@@ -1336,11 +1402,46 @@ Measured on the reference laptop, same scenarios as the baseline of phase 0
 
 ### Phase 2: `openinference`, `tvm`, `extproc` (about 2 weeks)
 
-- [ ] Port `openinference` (REST, gRPC, validation, conversion) to the pipeline.
-- [ ] `TensorInvoker` fast path; port `tvm` to `Workload` and remove `AbstractRuntime`.
-- [ ] Port `extproc`, replacing per-worker arrays with contexts; graceful stop.
-- [ ] Core `openinference+serve`, `guardrail+serve`, `tvm+serve` pass on a dev cluster;
-      `test/extproc/envoy-compose` passes.
+- [x] Port `openinference` (REST, gRPC, validation, conversion) to the pipeline:
+      `pkg/iface/openinference`, with the tests of the trigger. A function gets the
+      request in the JSON form of the protocol, as today. Gateway errors carry
+      `X-DH-Gateway-Error`, over gRPC as a trailer.
+- [x] `TensorInvoker` fast path: gRPC and REST hand packed tensors to a workload that
+      takes them, with no JSON form in between; raw gRPC contents are not copied.
+- [x] Port `tvm` to `Workload`: `pkg/workload/tvm`, behind an `Engine` so that only the
+      binding needs the `tvm` build tag and cgo. `workers` copies of the model run in
+      one gateway, as `TVM_SERVE_WORKERS` did. Checked on linux/arm64 with the runtime
+      libraries of TVM 0.26.0: compiled Relax models are served over REST and gRPC, one
+      of them with an input and an output of each datatype a model can have
+      (`TestTVMModelOverOpenInference`, `TestTVMModelOfEveryDatatype`, models of
+      [compile_model.py](../../cmd/dhgateway/testdata/tvm/compile_model.py)), with the
+      race detector on. CUDA is compiled by neither this check nor any other here.
+- [x] Tensors: every datatype of the protocol on every way in and out, towards a
+      function, a Python function with and without numpy, and a model (section 6.7.3).
+- [x] Port `extproc`: `pkg/iface/extproc`. The exchange is the context of each call, so
+      the per-worker arrays are gone; the server stops gracefully within the drain
+      timeout. Header values reach a Python function as bytes, as they always have.
+- [x] `test/extproc/envoy-compose`: Envoy 1.31 with the configuration of the scenario,
+      the echo upstream and the gateway (`wrapprocessor`, Python function). Request and
+      response bodies are rewritten, a function answers 403 in place of the upstream,
+      240 requests pass without an error. The echo image of the compose file does not
+      build any more (its Debian base has left the mirrors), so the upstream ran on the
+      host.
+- [ ] The TVM image ([images/tvm](../../images/tvm)) and its workflows still build
+      today's processor; they move to the gateway with the other Dockerfiles, in phase 4.
+- [ ] Core `openinference+serve`, `guardrail+serve`, `tvm+serve` pass on a dev cluster.
+
+Measured as in phase 1 ([results](../../test/bench/results/phase2-gateway-darwin-arm64.json)):
+
+| Scenario | Today's processor | Gateway |
+|---|---|---|
+| Open Inference REST, FP32 1×3×224×224 as JSON, Python handler | 159 req/s, 57.7 CPU ms/req | 160 req/s, 57.1 CPU ms/req |
+| Open Inference gRPC, the same tensor as raw bytes | 201 req/s, 15.8 CPU ms/req | 214 req/s, 16.0 CPU ms/req |
+| Stripped binary, without TVM | 70.8 MB | 22.7 MB |
+
+A Python handler gets the tensor as JSON on both paths, as today, and decoding 150 000
+numbers in Python is what these two scenarios measure: the gateway does not change it.
+The HTTP scenarios are where phase 1 left them. TVM has no scenario (section 10).
 
 ### Phase 3: `websocket`, `rtsp`, `mjpeg` and sinks (about 2 weeks)
 

@@ -1,0 +1,178 @@
+/*
+SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+
+SPDX-License-Identifier: Apache-2.0
+*/
+
+package openinference
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
+)
+
+// testConfiguration is the configuration of the interface under test, as the
+// configuration file gives it.
+const testConfiguration = `{
+	"kind": "openinference", "name": "test",
+	"model_name": "test-model", "model_version": "1.0",
+	"rest_port": 8080, "grpc_port": 9000, "enable_rest": true, "enable_grpc": true,
+	"input_tensors": [{"name": "input", "datatype": "FP32", "shape": [1, 3]}],
+	"output_tensors": [{"name": "output", "datatype": "FP32", "shape": [1, 1]}]
+}`
+
+func createTestOpenInferenceTrigger(t *testing.T) *openInference {
+	config, err := NewConfiguration(func(target any) error {
+		return json.Unmarshal([]byte(testConfiguration), target)
+	})
+	assert.NoError(t, err)
+	oi, err := New(Options{Configuration: config, Pipeline: directPipeline{}, Platform: "python"})
+	assert.NoError(t, err)
+	return oi
+}
+
+// setWorkload makes the interface under test call the workload, through a
+// pipeline that adds nothing.
+func (oi *openInference) setWorkload(workload core.Workload) {
+	oi.workload = workload
+	oi.pipeline = directPipeline{workload: workload}
+}
+
+// directPipeline calls the workload without the common functions.
+type directPipeline struct {
+	workload core.Workload
+}
+
+func (p directPipeline) Invoke(ctx context.Context, _ pipeline.Call, ev *core.Event) (*core.Response, error) {
+	return p.workload.Invoke(ctx, ev)
+}
+
+func (p directPipeline) TryInvoke(ctx context.Context, call pipeline.Call, ev *core.Event) (*core.Response, error) {
+	return p.Invoke(ctx, call, ev)
+}
+
+func (p directPipeline) Stream(ctx context.Context, _ pipeline.Call, fn func(context.Context) (int, error)) error {
+	_, err := fn(ctx)
+	return err
+}
+
+// testWorkload is a workload whose answer to an event is given by a function.
+type testWorkload struct {
+	invoke func(ctx context.Context, ev *core.Event) (*core.Response, error)
+}
+
+func (w *testWorkload) Invoke(ctx context.Context, ev *core.Event) (*core.Response, error) {
+	return w.invoke(ctx, ev)
+}
+func (w *testWorkload) Ready(context.Context) error { return nil }
+func (w *testWorkload) Close(context.Context) error { return nil }
+
+func TestRESTHandleServerLive(t *testing.T) {
+	oi := createTestOpenInferenceTrigger(t)
+
+	req := httptest.NewRequest("GET", "/v2/health/live", nil)
+	w := httptest.NewRecorder()
+
+	oi.handleServerLive(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+
+	var response ServerLiveResponse
+	err := json.Unmarshal(w.Body.Bytes(), &response)
+	assert.NoError(t, err)
+	assert.True(t, response.Live)
+}
+
+func TestRESTHandleServerReady(t *testing.T) {
+	oi := createTestOpenInferenceTrigger(t)
+
+	req := httptest.NewRequest("GET", "/v2/health/ready", nil)
+	w := httptest.NewRecorder()
+
+	oi.handleServerReady(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+
+	var response ServerReadyResponse
+	err := json.Unmarshal(w.Body.Bytes(), &response)
+	assert.NoError(t, err)
+	assert.True(t, response.Ready)
+}
+
+func TestRESTHandleModelMetadata(t *testing.T) {
+	oi := createTestOpenInferenceTrigger(t)
+
+	req := httptest.NewRequest("GET", "/v2/models/test-model", nil)
+	w := httptest.NewRecorder()
+
+	oi.handleModelMetadata(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+
+	var response ModelMetadataResponse
+	err := json.Unmarshal(w.Body.Bytes(), &response)
+	assert.NoError(t, err)
+	assert.Equal(t, "test-model", response.Name)
+	// Note: gRPC proto uses Versions (plural)
+	assert.Len(t, response.Inputs, 1)
+	assert.Equal(t, "input", response.Inputs[0].Name)
+	assert.Equal(t, "FP32", response.Inputs[0].Datatype)
+	assert.Equal(t, []int64{1, 3}, response.Inputs[0].Shape)
+	assert.Len(t, response.Outputs, 1)
+	assert.Equal(t, "output", response.Outputs[0].Name)
+}
+
+func TestRESTJSONSerialization(t *testing.T) {
+	t.Run("InferenceInputTensor", func(t *testing.T) {
+		tensor := RESTInferInputTensor{
+			Name:     "input",
+			Datatype: "FP32",
+			Shape:    []int64{1, 3},
+			Data:     []interface{}{1.0, 2.0, 3.0},
+		}
+
+		body, err := json.Marshal(tensor)
+		assert.NoError(t, err)
+
+		var decoded RESTInferInputTensor
+		err = json.Unmarshal(body, &decoded)
+		assert.NoError(t, err)
+		assert.Equal(t, "input", decoded.Name)
+		assert.Equal(t, []int64{1, 3}, decoded.Shape)
+		assert.Len(t, decoded.Data, 3)
+	})
+
+	t.Run("ScalarAndRequestedOutput", func(t *testing.T) {
+		scalar, err := json.Marshal(RESTInferOutputTensor{Name: "y", Shape: []int64{}, Datatype: "FP32", Data: []float32{1}})
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"name":"y","shape":[],"datatype":"FP32","data":[1]}`, string(scalar))
+		requested, err := json.Marshal(RESTInferOutputTensor{Name: "y"})
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"name":"y"}`, string(requested))
+	})
+
+	t.Run("InferenceOutputTensor", func(t *testing.T) {
+		tensor := RESTInferOutputTensor{
+			Name:     "output",
+			Datatype: "FP32",
+			Shape:    []int64{1, 1},
+			Data:     []interface{}{0.95},
+		}
+
+		body, err := json.Marshal(tensor)
+		assert.NoError(t, err)
+
+		var decoded RESTInferOutputTensor
+		err = json.Unmarshal(body, &decoded)
+		assert.NoError(t, err)
+		assert.Equal(t, "output", decoded.Name)
+	})
+}

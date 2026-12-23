@@ -1,5 +1,5 @@
 # TVM model run inside the gateway.
 version: 1
-workload: {kind: tvm, modelDir: /shared/model, numThreads: 4}
+workload: {kind: tvm, modelDir: /shared/model, numThreads: 4, workers: 2}
 interfaces:
   - {kind: openinference, model_name: model, grpc_port: 9000}

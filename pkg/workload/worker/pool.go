@@ -259,14 +259,22 @@ func (p *Pool) launch(worker *proc) error {
 	p.mu.Unlock()
 
 	p.opts.Logger.Debug("worker started", "worker_id", worker.id, "pid", process.Pid())
-	go p.read(worker, conn, process, initDone)
-	go p.watch(worker, conn, process, initDone)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		p.read(worker, conn, process, initDone)
+	}()
+	go p.watch(worker, conn, process, initDone, readDone)
 	p.notify()
 	return nil
 }
 
 // errClosed is returned by launch when the pool is closed.
 var errClosed = errors.New("the pool is closed")
+
+// lastFramesGrace bounds the wait for the reader of a worker that exited to
+// reach the end of its connection.
+const lastFramesGrace = 500 * time.Millisecond
 
 // read handles the frames of one incarnation of a worker until its
 // connection ends.
@@ -428,8 +436,16 @@ func contentTypeOr(contentType string) string {
 
 // watch waits for the process of a worker to exit, fails what it was doing
 // and restarts it.
-func (p *Pool) watch(worker *proc, conn net.Conn, process *supervisor.Process, initDone chan struct{}) {
+func (p *Pool) watch(worker *proc, conn net.Conn, process *supervisor.Process, initDone, readDone chan struct{}) {
 	<-process.Done()
+	// The last frames of the worker may still be in the socket, above all the
+	// fatal one that says why it exits: the reader takes them before the
+	// connection is closed. A process the worker left behind may hold the
+	// other end open, so the wait is bounded.
+	select {
+	case <-readDone:
+	case <-time.After(lastFramesGrace):
+	}
 	conn.Close()
 	exitCode, _ := process.ExitCode()
 

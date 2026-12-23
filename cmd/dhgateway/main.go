@@ -22,11 +22,14 @@ import (
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/config"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/extproc"
 	httpiface "github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/http"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/job"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/openinference"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/obs"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/supervisor"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/workload/tvm"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/workload/worker"
 )
 
@@ -129,20 +132,32 @@ func supported(cfg *config.Config) error {
 		}
 	case config.KindCommand:
 	case config.KindTVM:
-		return errors.New("workload kind tvm is not implemented yet (phase 2 of the plan)")
+		if !tvm.Available {
+			return errors.New("workload kind tvm needs a gateway built with the tvm tag: this one was built without it")
+		}
 	case config.KindServer:
 		return errors.New("workload kind server is not implemented yet (phase 5 of the plan)")
 	case config.KindWorker:
 		return errors.New("workload kind worker is not implemented yet (phase 6 of the plan)")
 	}
 	phases := map[string]int{
-		config.InterfaceOpenInference: 2, config.InterfaceExtProc: 2,
 		config.InterfaceWebSocket: 3, config.InterfaceRTSP: 3, config.InterfaceMJPEG: 3,
 		config.InterfaceOpenAI: 5,
 	}
-	for _, iface := range cfg.Interfaces {
+	for index, iface := range cfg.Interfaces {
 		if phase, later := phases[iface.Kind]; later {
 			return fmt.Errorf("interface kind %s is not implemented yet (phase %d of the plan)", iface.Kind, phase)
+		}
+		// what the schema cannot say about the attributes of an interface
+		var err error
+		switch iface.Kind {
+		case config.InterfaceOpenInference:
+			_, err = openinference.NewConfiguration(iface.Decode)
+		case config.InterfaceExtProc:
+			_, err = extproc.NewConfiguration(iface.Decode)
+		}
+		if err != nil {
+			return fmt.Errorf("invalid configuration:\n  at /interfaces/%d: %v", index, err)
 		}
 	}
 	return nil
@@ -241,12 +256,216 @@ func runJob(ctx context.Context, cfg *config.Config, env []string, gates *obs.Ga
 	return job.Run(ctx, opts)
 }
 
+// service is a running interface.
+type service interface {
+	Shutdown(ctx context.Context) error
+}
+
 func runService(ctx context.Context, cfg *config.Config, env []string, gates *obs.Gates, logger *slog.Logger) int {
+	// fatal receives the exit code of the gateway when it cannot go on
+	fatal := make(chan int, 1)
+	gates.Set(obs.GateStarted, obs.GatePending, "")
+	gates.Set(obs.GateInitialized, obs.GatePending, "")
+	gates.Set(obs.GateWarm, obs.GateSkipped, "")
+
+	var (
+		workload    core.Workload
+		maxInFlight int
+		exitCode    int
+	)
+	switch cfg.Workload.Kind {
+	case config.KindTVM:
+		workload, exitCode = startTVM(cfg, gates, logger)
+		// each copy of the model runs one inference at a time: the others queue
+		maxInFlight = cfg.Workload.Workers
+	default:
+		var pool *worker.Pool
+		pool, exitCode = startPython(ctx, cfg, env, gates, logger, fatal)
+		if pool != nil {
+			workload, maxInFlight = pool, pool.Capacity()
+		}
+	}
+	if workload == nil {
+		return exitCode
+	}
+	closeWorkload := func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		workload.Close(closeCtx) // nolint: errcheck
+	}
+
+	if cfg.Workload.MaxInFlight != nil {
+		maxInFlight = *cfg.Workload.MaxInFlight
+	}
+	// An inference may take long, and a client of a model server expects to
+	// queue for it: the wait for capacity is longer where there is an
+	// openinference interface, as it has always been.
+	queueTimeout := 10 * time.Second
+	for _, iface := range cfg.Interfaces {
+		if iface.Kind == config.InterfaceOpenInference {
+			queueTimeout = 60 * time.Second
+		}
+	}
+	gateway, err := pipeline.New(workload, pipeline.Options{
+		MaxInFlight:  maxInFlight,
+		QueueTimeout: cfg.Workload.QueueTimeout.Or(queueTimeout),
+		Timeout:      cfg.Workload.Timeout.Or(0),
+		Logger:       logger,
+		AccessLog:    cfg.Log.AccessLog,
+	})
+	if err != nil {
+		logger.Error("the gateway could not start", "error", err.Error())
+		closeWorkload()
+		return 1
+	}
+
+	gates.Set(obs.GateListening, obs.GatePending, "")
+	var services []service
+	for _, iface := range cfg.Interfaces {
+		started, address, err := startInterface(cfg, iface, workload, gateway, logger)
+		if err != nil {
+			logger.Error("the gateway could not start", "interface", iface.Name, "error", err.Error())
+			stopServices(services, time.Second)
+			closeWorkload()
+			if errors.Is(err, errInvalidInterface) {
+				return core.ExitConfig
+			}
+			return 1
+		}
+		services = append(services, started)
+		logger.Info("interface listening", "kind", iface.Kind, "name", iface.Name, "address", address)
+	}
+	gates.Set(obs.GateListening, obs.GatePassed, "")
+
+	exitCode = 0
+	select {
+	case <-ctx.Done():
+		logger.Info("gateway stopping")
+	case exitCode = <-fatal:
+		logger.Error("the workload exited and is not restarted", "exit_code", exitCode)
+		if exitCode == 0 {
+			exitCode = 1
+		}
+	}
+
+	// stop accepting, let the calls in flight finish, then stop the workload
+	gates.Drain()
+	drain := cfg.DrainTimeout.Or(20 * time.Second)
+	stopServices(services, drain)
+	drainCtx, cancel := context.WithTimeout(context.Background(), drain)
+	defer cancel()
+	gateway.Drain(drainCtx)
+	closeWorkload()
+	logger.Info("gateway stopped")
+	return exitCode
+}
+
+func stopServices(services []service, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for _, running := range services {
+		running.Shutdown(ctx) // nolint: errcheck
+	}
+}
+
+// errInvalidInterface marks a failure to start an interface that is a mistake
+// in its configuration.
+var errInvalidInterface = errors.New("invalid interface")
+
+// startInterface starts one interface and returns it with the address, or
+// addresses, it listens on.
+func startInterface(cfg *config.Config, iface config.Interface, workload core.Workload, gateway *pipeline.Gateway, logger *slog.Logger) (service, string, error) {
+	switch iface.Kind {
+	case config.InterfaceHTTP:
+		var attributes config.HTTPInterface
+		if err := iface.Decode(&attributes); err != nil {
+			return nil, "", fmt.Errorf("%w: %v", errInvalidInterface, err)
+		}
+		if attributes.Port == 0 {
+			attributes.Port = config.DefaultHTTPPort
+		}
+		maxBodySize := int64(config.DefaultMaxBodySize)
+		if attributes.MaxBodySize != nil {
+			maxBodySize = int64(*attributes.MaxBodySize)
+		}
+		server, err := httpiface.New(httpiface.Options{
+			Name: iface.Name, Address: fmt.Sprintf(":%d", attributes.Port), MaxBodySize: maxBodySize,
+			Pipeline: gateway, Logger: logger,
+		})
+		if err != nil {
+			return nil, "", err
+		}
+		if err := server.Start(); err != nil {
+			return nil, "", err
+		}
+		return server, server.Addr(), nil
+
+	case config.InterfaceOpenInference:
+		configuration, err := openinference.NewConfiguration(iface.Decode)
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: %v", errInvalidInterface, err)
+		}
+		configuration.Name = iface.Name
+		server, err := openinference.New(openinference.Options{
+			Configuration: configuration, Workload: workload, Pipeline: gateway,
+			Platform: cfg.Workload.Kind, Logger: logger,
+		})
+		if err != nil {
+			return nil, "", err
+		}
+		if err := server.Start(); err != nil {
+			return nil, "", err
+		}
+		addresses := server.RESTAddr()
+		if grpcAddress := server.GRPCAddr(); grpcAddress != "" {
+			if addresses != "" {
+				addresses += " (REST), " + grpcAddress + " (gRPC)"
+			} else {
+				addresses = grpcAddress + " (gRPC)"
+			}
+		}
+		return server, addresses, nil
+
+	case config.InterfaceExtProc:
+		configuration, err := extproc.NewConfiguration(iface.Decode)
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: %v", errInvalidInterface, err)
+		}
+		configuration.Name = iface.Name
+		server, err := extproc.New(extproc.Options{Configuration: configuration, Pipeline: gateway, Logger: logger})
+		if err != nil {
+			return nil, "", err
+		}
+		if err := server.Start(); err != nil {
+			return nil, "", err
+		}
+		return server, server.Addr(), nil
+	}
+	return nil, "", fmt.Errorf("%w: kind %s is not implemented", errInvalidInterface, iface.Kind)
+}
+
+// startTVM loads the model into the gateway. It returns the workload, or nil
+// and the exit code of the gateway.
+func startTVM(cfg *config.Config, gates *obs.Gates, logger *slog.Logger) (core.Workload, int) {
+	gates.Set(obs.GateStarted, obs.GatePassed, "the model runs inside the gateway")
+	gates.Set(obs.GateInitialized, obs.GatePending, "loading the model")
+	model, err := tvm.New(tvm.Options{
+		ModelDir: cfg.Workload.ModelDir, NumThreads: cfg.Workload.NumThreads, Workers: cfg.Workload.Workers, Logger: logger,
+	})
+	if err != nil {
+		logger.Error("the model could not be loaded", "error", err.Error())
+		return nil, core.ExitInitFailed
+	}
+	gates.Set(obs.GateInitialized, obs.GatePassed, "")
+	return model, 0
+}
+
+// startPython starts the pool of Python workers and waits until they are
+// ready. It returns the pool, or nil and the exit code of the gateway.
+func startPython(ctx context.Context, cfg *config.Config, env []string, gates *obs.Gates, logger *slog.Logger, fatal chan<- int) (*worker.Pool, int) {
 	workload := cfg.Workload
 	// the function logs at the level of the gateway
 	env = supervisor.SetEnv(worker.PythonEnv(env), "DH_LOG_LEVEL", cfg.Log.Level)
-	// fatal receives the exit code of the gateway when it cannot go on
-	fatal := make(chan int, 1)
 	pool := worker.NewPool(worker.Options{
 		Command:     worker.PythonWorkerCommand(env, workload.Handler, workload.Concurrency),
 		Env:         env,
@@ -256,6 +475,10 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 		Logger:      logger,
 		OnStarted:   func() { gates.Set(obs.GateStarted, obs.GatePassed, "") },
 		OnState: func(state worker.State) {
+			if ctx.Err() != nil {
+				// the gateway is stopping: workers that leave are not a failure
+				return
+			}
 			switch {
 			case state.Ready == state.Total:
 				gates.Set(obs.GateInitialized, obs.GatePassed, "")
@@ -278,101 +501,21 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 			gates.Kill(fmt.Sprintf("worker %d does not come back", workerID))
 		},
 	})
-	gates.Set(obs.GateStarted, obs.GatePending, "")
-	gates.Set(obs.GateInitialized, obs.GatePending, "")
-	gates.Set(obs.GateWarm, obs.GateSkipped, "")
-	closePool := func() {
+	if err := pool.Start(ctx); err != nil {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		pool.Close(closeCtx) // nolint: errcheck
-	}
-	started := make(chan error, 1)
-	go func() { started <- pool.Start(ctx) }()
-	if err := <-started; err != nil {
-		closePool()
 		var initErr *worker.InitError
 		switch {
 		case errors.As(err, &initErr):
 			logger.Error("the function could not be initialised", "worker_id", initErr.WorkerID, "error", initErr.Message, "traceback", initErr.Traceback)
-			return core.ExitInitFailed
+			return nil, core.ExitInitFailed
 		case ctx.Err() != nil:
-			return 0 // asked to stop while starting
+			return nil, 0 // asked to stop while starting
 		default:
 			logger.Error("the workload could not be started", "error", err.Error())
-			return core.ExitStart
+			return nil, core.ExitStart
 		}
 	}
-
-	maxInFlight := pool.Capacity()
-	if workload.MaxInFlight != nil {
-		maxInFlight = *workload.MaxInFlight
-	}
-	gateway, err := pipeline.New(pool, pipeline.Options{
-		MaxInFlight:  maxInFlight,
-		QueueTimeout: workload.QueueTimeout.Or(10 * time.Second),
-		Timeout:      workload.Timeout.Or(0),
-		Logger:       logger,
-		AccessLog:    cfg.Log.AccessLog,
-	})
-	if err != nil {
-		logger.Error("the gateway could not start", "error", err.Error())
-		closePool()
-		return 1
-	}
-
-	gates.Set(obs.GateListening, obs.GatePending, "")
-	var servers []*httpiface.Server
-	for _, iface := range cfg.Interfaces {
-		var attributes config.HTTPInterface
-		if err := iface.Decode(&attributes); err != nil {
-			logger.Error("invalid interface", "name", iface.Name, "error", err.Error())
-			closePool()
-			return core.ExitConfig
-		}
-		if attributes.Port == 0 {
-			attributes.Port = config.DefaultHTTPPort
-		}
-		maxBodySize := int64(config.DefaultMaxBodySize)
-		if attributes.MaxBodySize != nil {
-			maxBodySize = int64(*attributes.MaxBodySize)
-		}
-		server, err := httpiface.New(httpiface.Options{
-			Name: iface.Name, Address: fmt.Sprintf(":%d", attributes.Port), MaxBodySize: maxBodySize,
-			Pipeline: gateway, Logger: logger,
-		})
-		if err == nil {
-			err = server.Start()
-		}
-		if err != nil {
-			logger.Error("the gateway could not start", "error", err.Error())
-			closePool()
-			return 1
-		}
-		servers = append(servers, server)
-		logger.Info("interface listening", "kind", iface.Kind, "name", iface.Name, "address", server.Addr())
-	}
-	gates.Set(obs.GateListening, obs.GatePassed, "")
-
-	exitCode := 0
-	select {
-	case <-ctx.Done():
-		logger.Info("gateway stopping")
-	case exitCode = <-fatal:
-		logger.Error("the workload exited and is not restarted", "exit_code", exitCode)
-		if exitCode == 0 {
-			exitCode = 1
-		}
-	}
-
-	// stop accepting, let the calls in flight finish, then stop the workload
-	gates.Drain()
-	drainCtx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout.Or(20*time.Second))
-	defer cancel()
-	for _, server := range servers {
-		server.Shutdown(drainCtx) // nolint: errcheck
-	}
-	gateway.Drain(drainCtx)
-	closePool()
-	logger.Info("gateway stopped")
-	return exitCode
+	return pool, 0
 }

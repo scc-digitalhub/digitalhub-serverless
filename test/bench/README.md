@@ -205,6 +205,28 @@ on the same laptop as the baselines.
 `http-async-io-c32` sets the gateway's `concurrency` to 32, which lets an async handler
 overlap its requests: the 64 connections of the client are then the limit.
 
+## The gateway after phase 2
+
+[results/phase2-gateway-darwin-arm64.json](results/phase2-gateway-darwin-arm64.json): the
+gateway now serves `openinference`, so its two scenarios run against it. The others are
+within the noise of the phase 1 run.
+
+| Scenario | Today's processor | Gateway |
+|---|---|---|
+| `openinference-rest` | 159 req/s, p50 50.1 ms, 57.7 CPU ms/req | 160 req/s, p50 49.7 ms, 57.1 CPU ms/req |
+| `openinference-grpc` | 201 req/s, p50 39.9 ms, 15.8 CPU ms/req | 214 req/s, p50 37.2 ms, 16.0 CPU ms/req |
+| `binary-size` | 70.8 MB | 22.7 MB |
+
+Both scenarios hand the tensor to the Python handler as JSON, as today, and most of
+their time is Python decoding 150 000 numbers. The binary grew by 4.4 MB with the two
+new interfaces, which bring in gRPC, protobuf and the Envoy API types.
+
+The cost of the interface alone, without a function, is measured by the benchmarks of
+its package: `go test -run xxx -bench ToFunction ./pkg/iface/openinference/` (about 28 ms
+of the REST request above and 4.5 ms of the gRPC one are validation and conversion).
+Run these scenarios on a machine that has been awake for a while: right after a wake
+from sleep the same code measured half the throughput.
+
 ## Not covered
 
 - TVM: the runtime needs its native libraries and a cgo build. This covers

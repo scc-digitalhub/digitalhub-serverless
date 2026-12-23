@@ -262,6 +262,15 @@ func startGateway(opts Options, fn Function) (*Instance, error) {
 		if fn.JobInput != "" {
 			iface["input"] = fn.JobInput
 		}
+	case KindOpenInference:
+		// the attributes sit next to the kind
+		for name, value := range fn.Attributes {
+			iface[name] = value
+		}
+		workload["workers"] = fn.Workers
+		if fn.QueueTimeout > 0 {
+			workload["queueTimeout"] = fn.QueueTimeout.String()
+		}
 	default:
 		return nil, fmt.Errorf("the gateway does not implement the %s interface yet", fn.Kind)
 	}

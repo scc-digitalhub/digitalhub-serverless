@@ -86,3 +86,15 @@ def test_logger_respects_the_level():
     stream = io.StringIO()
     Logger(level="warn", stream=stream).info("hidden")
     assert stream.getvalue() == ""
+
+
+def test_extproc_events_give_header_values_as_bytes():
+    from dhserverless import loader
+
+    frame = {"t": "event", "id": "1", "kind": "extproc", "name": "guard", "headers": {"processing-phase": "2"},
+             "content_type": "", "ts": 1767225600000}
+    event = loader.build_event(frame, b"body")
+    assert event.headers == {"processing-phase": b"2"}
+    assert event.get_header("processing-phase") == b"2"
+    # the other interfaces give text
+    assert loader.build_event(dict(frame, kind="http"), b"").headers == {"processing-phase": "2"}

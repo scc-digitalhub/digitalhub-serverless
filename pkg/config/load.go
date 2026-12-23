@@ -213,6 +213,9 @@ func (c *Config) applyDefaults() error {
 		c.Workload.Workers = max(c.Workload.Workers, 1)
 		c.Workload.Concurrency = max(c.Workload.Concurrency, 1)
 	}
+	if c.Workload.Kind == KindTVM {
+		c.Workload.Workers = max(c.Workload.Workers, 1)
+	}
 	names := map[string]bool{}
 	for index := range c.Interfaces {
 		iface := &c.Interfaces[index]
