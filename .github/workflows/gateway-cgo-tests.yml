@@ -52,6 +52,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
+      # the modules are downloaded once, kept between runs, and given to the
+      # container read-only
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Download the modules
+        run: go mod download
 
       # The image is built for the TVM release this source pins. Its layers,
       # the compiled TVM runtime among them, are kept between runs in the cache
@@ -82,4 +91,6 @@ jobs:
           cache-to: type=gha,mode=max,scope=gateway-cgo-${{ matrix.arch }}
 
       - name: Build and test the gateway with the tvm and openh264 tags
-        run: docker run --rm -v "$PWD":/src:ro dhgateway-cgo
+        run: |
+          docker run --rm -e GOPROXY=off -v "$PWD":/src:ro \
+            -v "$(go env GOMODCACHE)":/go/pkg/mod:ro dhgateway-cgo

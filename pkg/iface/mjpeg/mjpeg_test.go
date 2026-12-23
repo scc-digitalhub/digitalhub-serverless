@@ -45,7 +45,7 @@ func eventually(t *testing.T, what string, condition func() bool) {
 
 func TestConfiguration(t *testing.T) {
 	got := configuration(t, `{"kind": "mjpeg", "url": "http://camera:8080/stream"}`)
-	if got.Name != "mjpeg" || got.URL != "http://camera:8080/stream" || got.ProcessingFactor != 1 || got.Sink != nil {
+	if got.Name != "mjpeg" || got.URL != "http://camera:8080/stream" || got.ProcessingFactor != 1 || got.IdleTimeout != 30 || got.Sink != nil {
 		t.Errorf("Defaults: %+v", got)
 	}
 	got = configuration(t, `{"kind": "mjpeg", "name": "gate", "url": "https://camera/stream", "processing_factor": 5,
@@ -58,6 +58,7 @@ func TestConfiguration(t *testing.T) {
 		`{"url": "camera/stream"}`:        "must be an http or https URL",
 		`{"url": "rtsp://camera/stream"}`: "must be an http or https URL",
 		`{"url": "http://camera", "processing_factor": 0}`:   "processing_factor must be >= 1",
+		`{"url": "http://camera", "idle_timeout": -1}`:       "idle_timeout must not be negative",
 		`{"url": "http://camera", "processing_factor": "2"}`: "invalid mjpeg interface",
 	} {
 		_, err := NewConfiguration(func(target any) error { return json.Unmarshal([]byte(attributes), target) })
@@ -393,6 +394,54 @@ func TestTheInterfaceConnectsAgain(t *testing.T) {
 	}
 	if text := log.String(); !strings.Contains(text, "connecting again") || strings.Contains(text, "secret") {
 		t.Errorf("Unexpected log:\n%s", text)
+	}
+}
+
+func TestAStreamThatStallsIsConnectedToAgain(t *testing.T) {
+	// the camera keeps its connection open and stops sending
+	source := newCamera(t)
+	recorder := &pipelinetest.Recorder{}
+	log := &syncWriter{}
+	server := startInterface(t, Options{
+		Configuration:     configuration(t, fmt.Sprintf(`{"url": %q}`, source.server.URL)),
+		Pipeline:          recorder.Pipeline(),
+		ReconnectInterval: 10 * time.Millisecond,
+		IdleTimeout:       150 * time.Millisecond,
+		Logger:            slog.New(slog.NewTextHandler(log, nil)),
+	})
+	eventually(t, "the interface to connect", server.Connected)
+	// frames that keep coming keep the connection: each one starts the wait anew
+	for index := range 5 {
+		source.send(t, fmt.Sprint("frame ", index))
+		time.Sleep(60 * time.Millisecond)
+	}
+	if got := source.connections.Load(); got != 1 {
+		t.Fatalf("%d connections while frames were arriving every 60 ms", got)
+	}
+	// then nothing: the interface gives the stream up and comes back
+	eventually(t, "a new connection", func() bool { return source.connections.Load() >= 2 })
+	if text := log.String(); !strings.Contains(text, "no frame for 150ms") {
+		t.Errorf("Unexpected log:\n%s", text)
+	}
+	eventually(t, "the interface to connect again", server.Connected)
+	source.send(t, "after")
+	eventually(t, "a frame of the new connection", func() bool {
+		events := recorder.Events()
+		return len(events) > 0 && string(events[len(events)-1].Body) == "after"
+	})
+}
+
+func TestAStreamMayBeIdleForEverWhenAskedTo(t *testing.T) {
+	source := newCamera(t)
+	server := startInterface(t, Options{
+		Configuration:     configuration(t, fmt.Sprintf(`{"url": %q, "idle_timeout": 0}`, source.server.URL)),
+		Pipeline:          (&pipelinetest.Recorder{}).Pipeline(),
+		ReconnectInterval: 10 * time.Millisecond,
+	})
+	eventually(t, "the interface to connect", server.Connected)
+	time.Sleep(300 * time.Millisecond)
+	if got := source.connections.Load(); got != 1 || !server.Connected() {
+		t.Errorf("%d connections to a camera that may be silent", got)
 	}
 }
 

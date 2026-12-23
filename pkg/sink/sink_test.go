@@ -88,6 +88,7 @@ func TestNewKnowsEveryKindAndRefusesTheRest(t *testing.T) {
 		`{"kind": "websocket", "url": "ws://x", "messageType": "invalid"}`: "invalid message type",
 		`{"kind": "rtsp", "type": "invalid"}`:                              "invalid rtsp type",
 		`{"kind": "rtsp", "type": "audio", "sample_rate": 0}`:              "must be positive",
+		`{"kind": "rtsp", "rtp_port": 8001}`:                               "rtp_port must be an even port",
 		`{"kind": "mjpeg", "port": "eighty"}`:                              "failed to parse mjpeg sink configuration",
 	} {
 		_, err := sink.New(json.RawMessage(attributes), nil)
@@ -613,19 +614,46 @@ func testJPEG(t *testing.T, width, height int) []byte {
 	return encoded.Bytes()
 }
 
-// startRTSP starts an rtsp sink, or skips the test when the fixed UDP ports
-// of the sink are taken on this machine.
+// startRTSP starts an rtsp sink.
 func startRTSP(t *testing.T, attributes string) sink.Sink {
 	t.Helper()
 	created := create(t, attributes)
 	if err := created.Start(); err != nil {
-		if strings.Contains(err.Error(), "address already in use") {
-			t.Skipf("a port of the RTSP sink is taken on this machine: %v", err)
-		}
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { created.Stop(context.Background()) }) // nolint: errcheck
 	return created
+}
+
+// freeRTPPort returns an even UDP port that is free, together with the next
+// one, at the time of the call.
+func freeRTPPort(t *testing.T) int {
+	t.Helper()
+	for range 200 {
+		first, err := net.ListenUDP("udp", &net.UDPAddr{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := first.LocalAddr().(*net.UDPAddr).Port
+		first.Close()
+		if port%2 != 0 || port > 65534 {
+			continue
+		}
+		pair := []*net.UDPConn{}
+		for _, candidate := range []int{port, port + 1} {
+			if conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: candidate}); err == nil {
+				pair = append(pair, conn)
+			}
+		}
+		for _, conn := range pair {
+			conn.Close()
+		}
+		if len(pair) == 2 {
+			return port
+		}
+	}
+	t.Skip("no free pair of UDP ports was found")
+	return 0
 }
 
 // playRTSP reads the stream at url over TCP and gives every packet to onPacket.
@@ -657,7 +685,8 @@ func playRTSP(t *testing.T, url string, onPacket func(format.Format, *rtp.Packet
 
 func TestRTSPSinkServesFramesAsVideo(t *testing.T) {
 	port := freePort(t)
-	created := startRTSP(t, fmt.Sprintf(`{"kind": "rtsp", "port": %d, "path": "/processed", "type": "video"}`, port))
+	// over TCP only: the test client asks for TCP, and no UDP port is taken
+	created := startRTSP(t, fmt.Sprintf(`{"kind": "rtsp", "port": %d, "path": "/processed", "type": "video", "rtp_port": 0}`, port))
 
 	var mu sync.Mutex
 	var frames [][]byte
@@ -737,7 +766,7 @@ func TestRTSPSinkServesFramesAsVideo(t *testing.T) {
 
 func TestRTSPSinkServesSamplesAsAudio(t *testing.T) {
 	port := freePort(t)
-	created := startRTSP(t, fmt.Sprintf(`{"kind": "rtsp", "port": %d, "type": "audio", "sample_rate": 8000, "channels": 2}`, port))
+	created := startRTSP(t, fmt.Sprintf(`{"kind": "rtsp", "port": %d, "type": "audio", "sample_rate": 8000, "channels": 2, "rtp_port": 0}`, port))
 
 	var mu sync.Mutex
 	var samples []byte
@@ -804,13 +833,82 @@ func TestRTSPSinkServesSamplesAsAudio(t *testing.T) {
 	}
 }
 
+func TestTwoRTSPSinksInOneGateway(t *testing.T) {
+	// each on its own ports: the RTSP port, and the pair of UDP ports
+	firstRTP, firstPort := freeRTPPort(t), freePort(t)
+	first := startRTSP(t, fmt.Sprintf(`{"kind": "rtsp", "port": %d, "rtp_port": %d}`, firstPort, firstRTP))
+	secondRTP := freeRTPPort(t)
+	second := startRTSP(t, fmt.Sprintf(`{"kind": "rtsp", "port": %d, "rtp_port": %d, "path": "/second"}`, freePort(t), secondRTP))
+	if err := second.Write(context.Background(), testJPEG(t, 64, 48), nil); err != nil {
+		t.Errorf("Write to the second sink: %v", err)
+	}
+
+	// a third one on the UDP ports of the first does not start, and the
+	// error names the attribute to change
+	clash := create(t, fmt.Sprintf(`{"kind": "rtsp", "port": %d, "rtp_port": %d}`, freePort(t), firstRTP))
+	err := clash.Start()
+	if err == nil {
+		clash.Stop(context.Background()) // nolint: errcheck
+		t.Fatal("Two sinks started on the same UDP ports")
+	}
+	if !strings.Contains(err.Error(), fmt.Sprintf("rtp_port %d", firstRTP)) {
+		t.Errorf("Start = %v, want the error to name rtp_port", err)
+	}
+
+	// a client that asks for UDP, as players do by default, is served over it
+	parsed, _ := base.ParseURL(fmt.Sprintf("rtsp://127.0.0.1:%d/stream", firstPort))
+	protocol := gortsplib.ProtocolUDP
+	client := &gortsplib.Client{Scheme: "rtsp", Host: parsed.Host, Protocol: &protocol}
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	session, _, err := client.Describe(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SetupAll(session.BaseURL, session.Medias); err != nil {
+		t.Fatalf("SETUP over UDP: %v", err)
+	}
+	var packets atomic.Int32
+	client.OnPacketRTPAny(func(*description.Media, format.Format, *rtp.Packet) { packets.Add(1) })
+	if _, err := client.Play(nil); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a packet over UDP", func() bool {
+		if err := first.Write(context.Background(), testJPEG(t, 64, 48), nil); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		return packets.Load() > 0
+	})
+
+	// and a sink without UDP refuses that transport, which a player answers
+	// by asking for TCP
+	tcpOnlyPort := freePort(t)
+	startRTSP(t, fmt.Sprintf(`{"kind": "rtsp", "port": %d, "rtp_port": 0}`, tcpOnlyPort))
+	parsed, _ = base.ParseURL(fmt.Sprintf("rtsp://127.0.0.1:%d/stream", tcpOnlyPort))
+	udpOnly := &gortsplib.Client{Scheme: "rtsp", Host: parsed.Host, Protocol: &protocol}
+	if err := udpOnly.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer udpOnly.Close()
+	session, _, err = udpOnly.Describe(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := udpOnly.SetupAll(session.BaseURL, session.Medias); err == nil {
+		t.Error("A sink without UDP ports accepted the UDP transport")
+	}
+}
+
 func TestRTSPSinkFailsToStartOnATakenPort(t *testing.T) {
 	listener, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	created := create(t, fmt.Sprintf(`{"kind": "rtsp", "port": %d}`, listener.Addr().(*net.TCPAddr).Port))
+	created := create(t, fmt.Sprintf(`{"kind": "rtsp", "port": %d, "rtp_port": 0}`, listener.Addr().(*net.TCPAddr).Port))
 	if err := created.Start(); err == nil {
 		t.Error("Expected the start to fail: the port is taken")
 	}

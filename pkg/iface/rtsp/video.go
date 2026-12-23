@@ -140,10 +140,14 @@ func (v *videoSource) close() {
 	}
 }
 
-// EncodeFrameToJPEG converts a YUV frame to JPEG format with the specified quality
+// EncodeFrameToJPEG converts a YUV frame to JPEG format with the specified
+// quality. The frame is planar 4:2:0: width × height bytes of luma, then two
+// planes of chroma of (width+1)/2 × (height+1)/2 bytes each, which is how the
+// decoder packs it and how the image package lays it out. With an odd width
+// or height the planes of chroma are not a quarter of the luma.
 func EncodeFrameToJPEG(yuv []byte, width, height int, quality int) ([]byte, error) {
 	ySize := width * height
-	uvSize := ySize / 4
+	uvSize := ((width + 1) / 2) * ((height + 1) / 2)
 	if width <= 0 || height <= 0 || len(yuv) < ySize+2*uvSize {
 		return nil, fmt.Errorf("a frame of %d bytes is not %d×%d YUV 4:2:0", len(yuv), width, height)
 	}
@@ -155,7 +159,7 @@ func EncodeFrameToJPEG(yuv []byte, width, height int, quality int) ([]byte, erro
 
 	copy(img.Y, yuv[:ySize])
 	copy(img.Cb, yuv[ySize:ySize+uvSize])
-	copy(img.Cr, yuv[ySize+uvSize:])
+	copy(img.Cr, yuv[ySize+uvSize:ySize+2*uvSize])
 
 	var buf bytes.Buffer
 	err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality})

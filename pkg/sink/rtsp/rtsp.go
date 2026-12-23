@@ -38,7 +38,14 @@ type Configuration struct {
 	Type       string `json:"type,omitempty"` // "video" or "audio"
 	SampleRate int    `json:"sample_rate,omitempty"`
 	Channels   int    `json:"channels,omitempty"`
+	// RTPPort is the UDP port clients are sent RTP from, for those that ask
+	// for the UDP transport; RTCP uses the next one. It must be even. Zero
+	// serves over TCP only, inside the RTSP connection. Default 8000.
+	RTPPort *int `json:"rtp_port,omitempty"`
 }
+
+// DefaultRTPPort is the UDP port of RTP when the configuration names none.
+const DefaultRTPPort = 8000
 
 // Sink implements RTSP streaming using gortsplib
 type Sink struct {
@@ -83,6 +90,14 @@ func New(attributes json.RawMessage, logger *slog.Logger) (*Sink, error) {
 
 	if config.SampleRate < 1 || config.Channels < 1 {
 		return nil, errors.New("rtsp sample_rate and channels must be positive")
+	}
+
+	if config.RTPPort == nil {
+		port := DefaultRTPPort
+		config.RTPPort = &port
+	}
+	if port := *config.RTPPort; port < 0 || port > 65534 || port%2 != 0 {
+		return nil, fmt.Errorf("rtsp rtp_port must be an even port, or 0 for TCP only, got %d", port)
 	}
 
 	return &Sink{
@@ -149,14 +164,20 @@ func (s *Sink) Start() error {
 			sink:   s,
 			logger: s.logger,
 		},
-		RTSPAddress:    fmt.Sprintf(":%d", s.configuration.Port),
-		UDPRTPAddress:  ":8000", // RTP port for UDP transport
-		UDPRTCPAddress: ":8001", // RTCP port for UDP transport
+		RTSPAddress: fmt.Sprintf(":%d", s.configuration.Port),
+	}
+	ports := fmt.Sprintf("port %d", s.configuration.Port)
+	if rtpPort := *s.configuration.RTPPort; rtpPort != 0 {
+		// the UDP transport: RTP on one port, RTCP on the next
+		server.UDPRTPAddress = fmt.Sprintf(":%d", rtpPort)
+		server.UDPRTCPAddress = fmt.Sprintf(":%d", rtpPort+1)
+		ports += fmt.Sprintf(", rtp_port %d and UDP port %d after it", rtpPort, rtpPort+1)
 	}
 
 	// Start the server first to initialize it
 	if err := server.Start(); err != nil {
-		return fmt.Errorf("failed to start RTSP server: %w", err)
+		// the ports are named: two sinks in one gateway need different ones
+		return fmt.Errorf("failed to start RTSP server (%s): %w", ports, err)
 	}
 
 	// Now create the server stream after server is initialized
@@ -224,19 +245,23 @@ func (s *Sink) Write(ctx context.Context, data []byte, metadata map[string]any) 
 // ensureJPEGDimensionsValid ensures JPEG dimensions are multiples of 8
 // by decoding, cropping if needed, and re-encoding
 func ensureJPEGDimensionsValid(jpegData []byte) ([]byte, error) {
-	// Decode JPEG to get dimensions
-	img, err := jpeg.Decode(bytes.NewReader(jpegData))
+	// The dimensions are in the header: a frame that needs no cropping, which
+	// is nearly every frame, is not decoded.
+	header, err := jpeg.DecodeConfig(bytes.NewReader(jpegData))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode JPEG: %w", err)
 	}
-
-	bounds := img.Bounds()
-	width := bounds.Dx()
-	height := bounds.Dy()
+	width := header.Width
+	height := header.Height
 
 	// Check if dimensions are already valid
 	if width%8 == 0 && height%8 == 0 {
 		return jpegData, nil
+	}
+
+	img, err := jpeg.Decode(bytes.NewReader(jpegData))
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode JPEG: %w", err)
 	}
 
 	// Crop to nearest multiple of 8 (round down)

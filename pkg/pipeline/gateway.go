@@ -181,17 +181,35 @@ func (g *Gateway) TryInvoke(ctx context.Context, call Call, ev *core.Event) (*co
 
 func (g *Gateway) invoke(ctx context.Context, call Call, ev *core.Event, wait bool) (*core.Response, error) {
 	begin := time.Now()
-	ctx, span := g.start(ctx, call)
 	attributes := metric.WithAttributes(attribute.String("dh.interface", call.Interface), attribute.String("dh.interface.name", call.Name))
 
-	if err := g.enter(); err != nil {
-		g.finish(ctx, span, call, begin, 0, 0, 0, err)
-		return nil, err
+	// A call that does not wait asks for capacity first, before anything is
+	// recorded of it. Its caller asks as often as a source has items, and
+	// "not now" is the state of the workload, not an error of the gateway:
+	// it leaves no span, no rejection and no line in the access log.
+	admitted := false
+	if !wait {
+		if err := g.enter(); err != nil {
+			return nil, err
+		}
+		if err := g.admit(ctx, false); err != nil {
+			g.inFlight.Done()
+			return nil, err
+		}
+		admitted = true
 	}
-	if err := g.admit(ctx, wait); err != nil {
-		g.inFlight.Done()
-		g.finish(ctx, span, call, begin, time.Since(begin), 0, 0, err)
-		return nil, err
+
+	ctx, span := g.start(ctx, call)
+	if !admitted {
+		if err := g.enter(); err != nil {
+			g.finish(ctx, span, call, begin, 0, 0, 0, err)
+			return nil, err
+		}
+		if err := g.admit(ctx, true); err != nil {
+			g.inFlight.Done()
+			g.finish(ctx, span, call, begin, time.Since(begin), 0, 0, err)
+			return nil, err
+		}
 	}
 	waited := time.Since(begin)
 	g.waiting.Record(ctx, waited.Seconds(), attributes)
@@ -218,6 +236,11 @@ func (g *Gateway) invoke(ctx context.Context, call Call, ev *core.Event, wait bo
 		}
 		if err == nil {
 			err = streamErr
+		}
+		if !wait && errors.Is(err, core.ErrBusy) {
+			// the workload itself had no room for a call that does not wait
+			g.decline(ctx, span, call, begin)
+			return
 		}
 		g.finish(ctx, span, call, begin, waited, upstream, status, err)
 	}
@@ -315,6 +338,18 @@ func (g *Gateway) start(ctx context.Context, call Call) (context.Context, trace.
 		propagator.Inject(ctx, call.Carrier)
 	}
 	return ctx, span
+}
+
+// decline ends the span of a call that did not wait and that the workload had
+// no room for. The gateway admitted it, so it has a span; like a call that
+// was not admitted it is not an error, not a rejection and not in the access
+// log.
+func (g *Gateway) decline(ctx context.Context, span trace.Span, call Call, begin time.Time) {
+	span.SetAttributes(attribute.Bool("dh.gateway.declined", true))
+	span.End()
+	g.opts.Logger.Log(ctx, slog.LevelDebug, "call declined: the workload is busy",
+		"interface", call.Interface, "name", call.Name, "operation", call.Operation,
+		"duration_ms", milliseconds(time.Since(begin)))
 }
 
 // finish ends the span of a call, counts a rejection and writes the access log.

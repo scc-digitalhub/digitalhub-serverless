@@ -40,11 +40,14 @@ built where it is used and not pushed to a registry.
 or, step by step:
 
     docker build -f Dockerfile.gateway-cgo -t dhgateway-cgo .
-    docker run --rm -v "$PWD":/src:ro -v "$(go env GOMODCACHE)":/go/pkg/mod dhgateway-cgo
+    go mod download
+    docker run --rm -e GOPROXY=off -v "$PWD":/src:ro -v "$(go env GOMODCACHE)":/go/pkg/mod:ro dhgateway-cgo
 
 The first build compiles the TVM runtime and takes a few minutes; later builds reuse it.
 The image is rebuilt only when the pinned TVM release, `compile_model.py` or the
-Dockerfile changes. The second mount is optional: it saves downloading the modules.
+Dockerfile changes. Both mounts are read-only: the container runs as root and leaves
+nothing behind on the host. Without the second mount and `GOPROXY=off` the container
+downloads the modules itself.
 
 ## What the run does
 
@@ -62,7 +65,7 @@ Dockerfile changes. The second mount is optional: it saves downloading the modul
 
 Anything else runs the same way, for example a shell with the libraries in place:
 
-    docker run --rm -it -v "$PWD":/src dhgateway-cgo bash
+    docker run --rm -it -v "$PWD":/src:ro dhgateway-cgo bash
     go build -tags "tvm openh264" -o /tmp/dhgateway ./cmd/dhgateway
 
 ## Not covered

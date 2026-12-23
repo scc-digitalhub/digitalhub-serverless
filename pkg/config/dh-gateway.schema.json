@@ -1320,6 +1320,11 @@
           "minimum": 1,
           "description": "Process one frame in every N. Default 1."
         },
+        "idle_timeout": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Seconds without a frame after which the stream is taken for dead and connected to again. 0 waits for ever. Default 30."
+        },
         "sink": {
           "$ref": "#/$defs/sink"
         }
@@ -1434,6 +1439,13 @@
         "channels": {
           "type": "integer",
           "minimum": 1
+        },
+        "rtp_port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65534,
+          "multipleOf": 2,
+          "description": "UDP port of RTP for clients that ask for the UDP transport; RTCP uses the next one. Even. 0 serves over TCP only. Default 8000: two rtsp sinks in one gateway need different ones."
         }
       },
       "required": [

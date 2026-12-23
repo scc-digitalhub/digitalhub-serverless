@@ -45,6 +45,13 @@ const DefaultMaxMessageSize = 63 << 20
 // reading.
 const writeTimeout = 10 * time.Second
 
+// A client is pinged at an interval and has a while to show that it is there,
+// with a pong or with a message.
+const (
+	DefaultPingInterval = 30 * time.Second
+	DefaultPongTimeout  = 10 * time.Second
+)
+
 // Options configure the interface.
 type Options struct {
 	Configuration *Configuration
@@ -54,7 +61,14 @@ type Options struct {
 	MaxClients int
 	// MaxMessageSize bounds a message. Default DefaultMaxMessageSize.
 	MaxMessageSize int64
-	Logger         *slog.Logger
+	// PingInterval is how often each client is pinged, and PongTimeout how
+	// long after a ping it may stay silent before its connection is closed
+	// and its place given up. A client that vanished without closing, as
+	// happens behind an ingress, would otherwise keep its place for good.
+	// Defaults: DefaultPingInterval and DefaultPongTimeout.
+	PingInterval time.Duration
+	PongTimeout  time.Duration
+	Logger       *slog.Logger
 	// MeterProvider defaults to the global one.
 	MeterProvider metric.MeterProvider
 }
@@ -108,6 +122,12 @@ func New(opts Options) (*Server, error) {
 	}
 	if opts.MaxMessageSize <= 0 {
 		opts.MaxMessageSize = DefaultMaxMessageSize
+	}
+	if opts.PingInterval <= 0 {
+		opts.PingInterval = DefaultPingInterval
+	}
+	if opts.PongTimeout <= 0 {
+		opts.PongTimeout = DefaultPongTimeout
 	}
 	configuration := opts.Configuration
 	opts.Logger = opts.Logger.With("interface", Kind, "name", configuration.Name)
@@ -261,16 +281,33 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.opts.Logger.Info("WebSocket client connected", "connection", connected.id, "remote", r.RemoteAddr, "clients", count)
 
 	go s.dispatch(connected)
+	go s.keepAlive(connected)
 
+	// Reading has a deadline that every sign of life moves on: a pong, which
+	// answers the pings of keepAlive, or a message. A client that shows none
+	// is gone, whatever the state of its connection.
+	alive := func() {
+		conn.SetReadDeadline(time.Now().Add(s.opts.PingInterval + s.opts.PongTimeout)) // nolint: errcheck
+	}
+	conn.SetPongHandler(func(string) error {
+		alive()
+		return nil
+	})
+	alive()
 	conn.SetReadLimit(s.opts.MaxMessageSize)
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
-			if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived) && s.ctx.Err() == nil {
+			var timeout net.Error
+			switch {
+			case errors.As(err, &timeout) && timeout.Timeout():
+				s.opts.Logger.Info("WebSocket client is gone: it answered no ping", "connection", connected.id)
+			case !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived) && s.ctx.Err() == nil:
 				s.opts.Logger.Debug("WebSocket read ended", "connection", connected.id, "error", err.Error())
 			}
 			break
 		}
+		alive()
 		connected.input.Push(data)
 	}
 
@@ -307,6 +344,27 @@ func (s *Server) newClient(conn *websocket.Conn) (*client, error) {
 	}
 	connected.buffer = buffer
 	return connected, nil
+}
+
+// keepAlive pings the client at an interval, until its connection is over.
+func (s *Server) keepAlive(connected *client) {
+	ticker := time.NewTicker(s.opts.PingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-connected.gone:
+			return
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		// a control frame goes out between the frames of an answer
+		if err := connected.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
+			// the reader of the connection sees it closed and cleans up
+			connected.conn.Close()
+			return
+		}
+	}
 }
 
 // dispatch gives the workload, at every interval, what the client sent.

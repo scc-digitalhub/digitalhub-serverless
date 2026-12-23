@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -48,7 +49,10 @@ type Options struct {
 	MaxFrameSize int
 	// ReconnectInterval defaults to DefaultReconnectInterval.
 	ReconnectInterval time.Duration
-	Logger            *slog.Logger
+	// IdleTimeout, when positive, replaces the idle_timeout of the
+	// configuration; it is for tests, which cannot wait whole seconds.
+	IdleTimeout time.Duration
+	Logger      *slog.Logger
 	// MeterProvider defaults to the global one.
 	MeterProvider metric.MeterProvider
 }
@@ -85,6 +89,9 @@ func New(opts Options) (*Server, error) {
 		opts.ReconnectInterval = DefaultReconnectInterval
 	}
 	configuration := opts.Configuration
+	if opts.IdleTimeout <= 0 {
+		opts.IdleTimeout = time.Duration(configuration.IdleTimeout) * time.Second
+	}
 	opts.Logger = opts.Logger.With("interface", Kind, "name", configuration.Name)
 	s := &Server{opts: opts, source: media.RedactURL(configuration.URL)}
 
@@ -181,7 +188,10 @@ func (s *Server) streamFrames() {
 }
 
 func (s *Server) connectAndStream() error {
-	request, err := http.NewRequestWithContext(s.ctx, http.MethodGet, s.opts.Configuration.URL, nil)
+	// the context of this connection, which the idle timer ends
+	ctx, cancel := context.WithCancel(s.ctx)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, s.opts.Configuration.URL, nil)
 	if err != nil {
 		return err
 	}
@@ -208,12 +218,33 @@ func (s *Server) connectAndStream() error {
 	s.setConnected(true)
 	s.opts.Logger.Info("connected to the MJPEG stream", "url", s.source)
 
+	// A stream that is open and sends nothing is not a stream: a camera that
+	// hangs, or a proxy that holds its end of the connection, would otherwise
+	// be waited for without end. Reading has no deadline of its own, so the
+	// connection is cut when no frame arrived for too long, and the caller
+	// connects again.
+	var idle *time.Timer
+	var stalled atomic.Bool
+	if s.opts.IdleTimeout > 0 {
+		idle = time.AfterFunc(s.opts.IdleTimeout, func() {
+			stalled.Store(true)
+			cancel()
+		})
+		defer idle.Stop()
+	}
+
 	reader := newFrameReader(response.Body, boundary, s.opts.MaxFrameSize)
 	factor := int64(s.opts.Configuration.ProcessingFactor)
 	for {
 		frame, err := reader.next()
 		if err != nil {
+			if stalled.Load() {
+				return fmt.Errorf("no frame for %s", s.opts.IdleTimeout)
+			}
 			return err
+		}
+		if idle != nil {
+			idle.Reset(s.opts.IdleTimeout)
 		}
 		s.mu.Lock()
 		s.frames++

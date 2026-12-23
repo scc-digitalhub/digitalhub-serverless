@@ -13,6 +13,10 @@ import (
 // DefaultProcessingFactor processes every frame.
 const DefaultProcessingFactor = 1
 
+// DefaultIdleTimeout is how long a stream may send no frame, in seconds,
+// before it is taken for dead and connected to again.
+const DefaultIdleTimeout = 30
+
 // Configuration holds the attributes of an mjpeg interface, with the names
 // of README.md.
 type Configuration struct {
@@ -22,6 +26,10 @@ type Configuration struct {
 	URL string `json:"url"`
 	// ProcessingFactor N gives one frame in every N to the function.
 	ProcessingFactor int `json:"processing_factor"`
+	// IdleTimeout is how many seconds the stream may go without a frame
+	// before the interface connects again: a camera can keep its connection
+	// open and send nothing. Zero waits for ever.
+	IdleTimeout int `json:"idle_timeout"`
 	// Sink describes where the answers go: its kind and, next to it, the
 	// attributes of that kind. Empty for none.
 	Sink json.RawMessage `json:"sink"`
@@ -30,7 +38,7 @@ type Configuration struct {
 // NewConfiguration returns the configuration of an interface, which decode
 // reads from the configuration file.
 func NewConfiguration(decode func(target any) error) (*Configuration, error) {
-	configuration := Configuration{ProcessingFactor: DefaultProcessingFactor}
+	configuration := Configuration{ProcessingFactor: DefaultProcessingFactor, IdleTimeout: DefaultIdleTimeout}
 	if err := decode(&configuration); err != nil {
 		return nil, fmt.Errorf("invalid mjpeg interface: %w", err)
 	}
@@ -43,6 +51,9 @@ func NewConfiguration(decode func(target any) error) (*Configuration, error) {
 	}
 	if configuration.ProcessingFactor < 1 {
 		return nil, errors.New("invalid mjpeg interface: processing_factor must be >= 1")
+	}
+	if configuration.IdleTimeout < 0 {
+		return nil, errors.New("invalid mjpeg interface: idle_timeout must not be negative")
 	}
 	if configuration.Name == "" {
 		configuration.Name = Kind

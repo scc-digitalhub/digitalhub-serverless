@@ -138,6 +138,55 @@ func TestEncodeFrameToJPEG(t *testing.T) {
 	}
 }
 
+// A frame of one colour stays of that colour whatever its size. With an odd
+// width or height the planes of chroma are larger than a quarter of the luma:
+// taking them for a quarter leaves part of the picture without its colour.
+func TestEncodeFrameToJPEGKeepsTheColourOfOddSizes(t *testing.T) {
+	for _, size := range [][2]int{{32, 16}, {33, 16}, {32, 17}, {33, 17}, {1, 1}, {5, 3}} {
+		width, height := size[0], size[1]
+		chroma := ((width + 1) / 2) * ((height + 1) / 2)
+		yuv := make([]byte, width*height+2*chroma)
+		for index := range yuv {
+			switch {
+			case index < width*height:
+				yuv[index] = 128 // luma
+			case index < width*height+chroma:
+				yuv[index] = 240 // Cb: strongly blue
+			default:
+				yuv[index] = 100 // Cr
+			}
+		}
+		encoded, err := EncodeFrameToJPEG(yuv, width, height, 95)
+		if err != nil {
+			t.Errorf("%d×%d: %v", width, height, err)
+			continue
+		}
+		picture, err := jpeg.Decode(bytes.NewReader(encoded))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bounds := picture.Bounds(); bounds.Dx() != width || bounds.Dy() != height {
+			t.Errorf("%d×%d came out as %d×%d", width, height, bounds.Dx(), bounds.Dy())
+		}
+		for y := range height {
+			for x := range width {
+				red, _, blue, _ := picture.At(x, y).RGBA()
+				// every pixel is the same blue; one that lost its chroma is grey or green
+				if blue>>8 < 200 || red>>8 > 140 {
+					t.Errorf("%d×%d: the pixel at (%d, %d) has red %d and blue %d, want the blue of the frame", width, height, x, y, red>>8, blue>>8)
+				}
+			}
+		}
+		// a frame that holds a quarter of the luma for each plane, as before,
+		// is too short for an odd size and is refused, not read past
+		if width%2 == 1 || height%2 == 1 {
+			if _, err := EncodeFrameToJPEG(yuv[:width*height+2*(width*height/4)], width, height, 95); err == nil {
+				t.Errorf("%d×%d: a frame with too little chroma was accepted", width, height)
+			}
+		}
+	}
+}
+
 func TestContainsIDR(t *testing.T) {
 	if !containsIDR([][]byte{{0x67}, {0x68}, {0x65, 1, 2}}) {
 		t.Error("An access unit with a NAL unit of type 5 holds a key frame")

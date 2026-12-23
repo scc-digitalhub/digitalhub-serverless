@@ -330,3 +330,116 @@ func TestBusyFromTheWorkloadIsCountedAsARejection(t *testing.T) {
 		t.Errorf("Expected to wait the queue timeout, waited %s", waited)
 	}
 }
+
+// rejections sums dh.gateway.rejected over all its attributes.
+func rejections(t *testing.T, reader *sdkmetric.ManualReader) int64 {
+	t.Helper()
+	var collected metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &collected); err != nil {
+		t.Fatal(err)
+	}
+	var total int64
+	for _, scope := range collected.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name == "dh.gateway.rejected" {
+				for _, point := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					total += point.Value
+				}
+			}
+		}
+	}
+	return total
+}
+
+// A media interface asks for capacity at the rate of its source. "Not now" is
+// the state of the workload: it must not look like a gateway that fails.
+func TestACallThatDoesNotWaitIsNotAnErrorWhenTheWorkloadIsBusy(t *testing.T) {
+	spans := tracetest.NewSpanRecorder()
+	reader := sdkmetric.NewManualReader()
+	var log bytes.Buffer
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	// what the workload does with a call; the test changes it between calls
+	answer := "hold"
+	gateway := newGateway(t, &fakeWorkload{invoke: func(context.Context, *core.Event) (*core.Response, error) {
+		switch answer {
+		case "busy":
+			return nil, core.ErrBusy
+		case "hold":
+			started <- struct{}{}
+			<-release
+		}
+		return &core.Response{StatusCode: 200}, nil
+	}}, Options{
+		MaxInFlight: 1, QueueTimeout: 50 * time.Millisecond, AccessLog: true,
+		TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)),
+		MeterProvider:  sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)),
+		Logger:         slog.New(slog.NewJSONHandler(&log, nil)),
+	})
+
+	// the only slot is taken
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		gateway.Invoke(context.Background(), testCall, &core.Event{}) // nolint: errcheck
+	}()
+	<-started
+	for range 100 {
+		if _, err := gateway.TryInvoke(context.Background(), testCall, &core.Event{}); !errors.Is(err, core.ErrBusy) {
+			t.Fatalf("Expected busy, got %v", err)
+		}
+	}
+	if ended := spans.Ended(); len(ended) != 0 {
+		t.Errorf("%d spans for calls that were not admitted", len(ended))
+	}
+	if count := rejections(t, reader); count != 0 {
+		t.Errorf("dh.gateway.rejected = %d for calls that did not wait", count)
+	}
+	if log.Len() != 0 {
+		t.Errorf("Unexpected access log:\n%s", log.String())
+	}
+
+	// a call that waits and is turned away is a rejection, as before
+	if _, err := gateway.Invoke(context.Background(), testCall, &core.Event{}); !errors.Is(err, core.ErrBusy) {
+		t.Fatalf("Expected busy, got %v", err)
+	}
+	if count := rejections(t, reader); count != 1 {
+		t.Errorf("dh.gateway.rejected = %d after a call that waited in vain, want 1", count)
+	}
+	close(release)
+	<-done
+
+	// The gateway has room but the workload has not: the call was admitted,
+	// so it has a span, which is not an error either.
+	before := len(spans.Ended())
+	log.Reset()
+	answer = "busy"
+	if _, err := gateway.TryInvoke(context.Background(), testCall, &core.Event{}); !errors.Is(err, core.ErrBusy) {
+		t.Fatalf("Expected busy, got %v", err)
+	}
+	ended := spans.Ended()
+	if len(ended) != before+1 {
+		t.Fatalf("%d spans for an admitted call", len(ended)-before)
+	}
+	declined := ended[len(ended)-1]
+	marked := false
+	for _, kv := range declined.Attributes() {
+		if kv.Key == "dh.gateway.declined" && kv.Value.AsBool() {
+			marked = true
+		}
+	}
+	if declined.Status().Code == codes.Error || !marked {
+		t.Errorf("The span of a declined call has status %v, marked as declined: %v", declined.Status(), marked)
+	}
+	if count := rejections(t, reader); count != 1 {
+		t.Errorf("dh.gateway.rejected = %d after a declined call, want it unchanged", count)
+	}
+	if strings.Contains(log.String(), `"msg":"call"`) {
+		t.Errorf("A declined call is in the access log:\n%s", log.String())
+	}
+	// and its slot is free again
+	answer = "answer"
+	if _, err := gateway.TryInvoke(context.Background(), testCall, &core.Event{}); err != nil {
+		t.Errorf("The slot of a declined call was not released: %v", err)
+	}
+}

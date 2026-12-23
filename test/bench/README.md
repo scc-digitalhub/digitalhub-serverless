@@ -242,8 +242,10 @@ processor was measured again in the same session
 | `rtsp-video` | 10.1 of 10 frames/s, 30.2 CPU ms per frame, frame age p50 and p99 33 ms | 10.0 of 10 frames/s, 28.5 CPU ms per frame, frame age p50 and p99 33 ms |
 | `binary-size` | 70.8 MB | 24.7 MB |
 
-Both targets process everything their source offers, so the CPU for each item is what
-there is to compare. `rtsp-audio` has only 50 windows in its ten seconds, which is at the
+Both targets process everything their source offers, and nothing is dropped: the source
+skips no frame, and every frame it sends comes out at the sink. That is by construction,
+since these scenarios never give the function more than it can do. The CPU for each item
+is what there is to compare. `rtsp-audio` has only 50 windows in its ten seconds, which is at the
 resolution of the CPU measurement on macOS: runs of either target have given between 2.6
 and 6.4 ms. The binary grew by 2 MB with the RTSP and WebSocket
 libraries. The file holds the function scenarios; the pass-through ones do not apply to

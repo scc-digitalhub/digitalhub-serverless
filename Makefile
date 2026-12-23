@@ -279,9 +279,12 @@ CONTAINER_TOOL ?= docker
 gateway-cgo-image:
 	$(CONTAINER_TOOL) build -f Dockerfile.gateway-cgo -t $(GATEWAY_CGO_IMAGE) .
 
-# builds the gateway with the tvm and openh264 tags in that image and tests it
+# Builds the gateway with the tvm and openh264 tags in that image and tests it.
+# The modules are downloaded here and given to the container read-only: it
+# runs as root and must not leave files of its own in the cache of the host.
 .PHONY: test-gateway-cgo
 test-gateway-cgo: gateway-cgo-image
-	$(CONTAINER_TOOL) run --rm -v "$(CURDIR)":/src:ro \
-		-v "$(shell go env GOMODCACHE)":/go/pkg/mod \
+	go mod download
+	$(CONTAINER_TOOL) run --rm -e GOPROXY=off -v "$(CURDIR)":/src:ro \
+		-v "$(shell go env GOMODCACHE)":/go/pkg/mod:ro \
 		$(GATEWAY_CGO_IMAGE)

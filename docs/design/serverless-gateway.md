@@ -506,6 +506,13 @@ Media interfaces put a one-slot "latest frame" buffer in front of `TryInvoke`: a
 that arrives while the workload is busy replaces the pending one (`dh.events.dropped`).
 `processing_factor` keeps working as today. Section 6.7.4 has the details.
 
+`TryInvoke` asks for capacity before anything is recorded of the call. A media interface
+asks at the rate of its source, and "not now" is the state of the workload, not a failure
+of the gateway: it leaves no span, is not counted in `dh.gateway.rejected` and is not in
+the access log. When the gateway has room and the workload itself has none, the call has
+a span, which ends without an error status and with `dh.gateway.declined`. What a busy
+workload costs is counted where it is known, in `dh.events.dropped`.
+
 This replaces `AllocateWorkerAndSubmitEvent`, `SubmitEventToWorker`, worker indexes and
 extproc's per-worker arrays. Jobs do not use the pipeline (section 6.6.5).
 
@@ -1067,7 +1074,8 @@ a caller that could be told "busy". They share one mechanism, in `pkg/iface/medi
   always given the latest frame, not the oldest one of a queue.
 - The pipeline is asked with `TryInvoke`. When it has no capacity, because another
   interface is using the workload, the item goes back to the slot and is offered again
-  after 250 ms, unless a newer one has arrived by then.
+  after 250 ms, unless a newer one has arrived by then. Being told "busy" is not an
+  error in the telemetry of the gateway (section 6.5).
 - Answers are delivered in the order of the items, also when several workers process
   them at the same time. Delivery is one answer at a time: a slow sink holds back the
   taking of new items, so frames are replaced in the slot and nothing queues behind it.
@@ -1095,6 +1103,10 @@ given without its password, in events as in logs and telemetry.
 - Both readers connect in the background and connect again 5 s after a stream ends or
   cannot be reached. A camera that is not there yet does not fail the start of the
   gateway, which would load the function again at every attempt.
+- A stream that stays open and sends nothing is given up too, and connected to again:
+  `mjpeg` after `idle_timeout` seconds without a frame (default 30, 0 for never), `rtsp`
+  after the read timeout of its library (10 s). A camera that hangs, or a proxy that
+  holds its end of the connection, does not leave the function idle.
 - `rtsp` sets up only the media it was asked for: the audio of a camera does not get
   the packets of its video. Audio that is linear PCM is depacketized and turned
   little-endian; any other audio format is given as its packets carry it.
@@ -1104,6 +1116,8 @@ given without its password, in events as in logs and telemetry.
   encoded as a JPEG.
 - `mjpeg` reads `multipart/x-mixed-replace`: a part with a `Content-Length` by its
   length, a part without one up to the next boundary. A frame may be at most 32 MiB.
+- A frame of H.264 may have an odd width or height: its colour planes are then half the
+  size rounded up, in the decoder as in the JPEG.
 
 **`websocket`**
 
@@ -1115,6 +1129,11 @@ given without its password, in events as in logs and telemetry.
   what the number of workers of the trigger meant before.
 - A client that leaves cancels its call. At shutdown the port closes, the answers under
   way are sent, and the clients get a close frame with status 1001 (going away).
+- Each client is pinged every 30 s. One that shows no sign of life for 10 s after a
+  ping, neither a pong nor a message, is taken for gone: its connection is closed and
+  its place is free. Without this a client that vanished behind an ingress, which keeps
+  its own end of the connection open, would hold its place, and with the default of one
+  place every other client would be answered 503.
 - A message may be at most 63 MiB, what one event holds.
 
 **Sinks** (`pkg/sink`)
@@ -1130,6 +1149,12 @@ The attributes are those of today, next to `kind`. A sink that listens fails the
 the gateway when its port is taken. One that connects does not fail it when its
 destination is not there yet: the `websocket` sink tries again every 5 s and refuses what
 it is given meanwhile.
+
+The `rtsp` sink has one more attribute, `rtp_port`: the UDP port it sends RTP from to
+clients that ask for the UDP transport, with RTCP on the next one. It is even, 8000 by
+default as today, and 0 serves over TCP only, inside the RTSP connection, which is what
+passes a Kubernetes Service. Two `rtsp` sinks in one gateway need different ones; the
+error of a port that is taken names the attribute.
 
 **Differences from today's triggers and sinks**
 
@@ -1162,6 +1187,13 @@ it is given meanwhile.
   a taken port at the start (today in the log only).
 - `processing_interval` must be at least 1 (0 stops today's processor) and `trim_bytes`
   between 1 and `max_bytes` (today 0 lets the window grow without end).
+- An MJPEG stream that stalls is connected to again (today it is waited for without
+  end), and a WebSocket client that vanished loses its place (today it keeps it).
+- The UDP ports of the `rtsp` sink can be set (today 8000 and 8001 are fixed, so two
+  such sinks cannot start). The sink reads the size of a frame from its header and
+  decodes only a frame it has to crop (today every frame).
+- H.264 frames of an odd width or height keep their colour (today the planes are
+  misaligned and the JPEG is skewed, without an error).
 
 ### 6.8 Lifecycle
 
@@ -1250,8 +1282,9 @@ drainTimeout: 20s
   defaults as a whole: an option left out is off.
 - A `sink` is flattened like an interface: its attributes sit next to `kind`.
 - `websocket` requires `websocket_addr`; `max_clients` is optional (section 6.7.4).
-  `rtsp` requires `rtsp_url` and `mjpeg` requires `url`. `rtsp` with `media_type: video`
-  needs a gateway built with the `openh264` tag.
+  `rtsp` requires `rtsp_url` and `mjpeg` requires `url`; `mjpeg` takes `idle_timeout`
+  and the `rtsp` sink `rtp_port`. `rtsp` with `media_type: video` needs a gateway built
+  with the `openh264` tag.
 - The schema is [pkg/config/dh-gateway.schema.json](../../pkg/config/dh-gateway.schema.json).
   It is normative where it differs from the excerpt above, and it also encodes the
   support matrix of section 6.2.
@@ -1301,7 +1334,7 @@ drainTimeout: 20s
 | `dh.gateway.wait.duration` | histogram, time waiting for admission |
 | `dh.gateway.rejected` | counter, by reason (`busy`, `timeout`, `upstream`, `shutdown`, `too_large`) |
 | `dh.gateway.observe.skipped` | counter, bodies that could not be observed |
-| `dh.events.dropped` | counter, media frames dropped |
+| `dh.events.dropped` | counter, media frames dropped: replaced by a newer one before the workload could take them |
 | `dh.job.duration` | histogram, with the exit code |
 | `dh.workload.restarts` | counter |
 | `dh.workload.ready` | gauge |
@@ -1641,8 +1674,9 @@ with the processor measured in the same session
 | RTSP H.264 1280×720 at 30 frames/s, the latest frame every 100 ms | 10.1 of 10 frames/s, 30.2 CPU ms per frame, frame age 33 ms | 10.0 of 10 frames/s, 28.5 CPU ms per frame, frame age 33 ms |
 | Stripped binary, without TVM and OpenH264 | 70.8 MB | 24.7 MB |
 
-All three are bound by their source, and both targets process everything it offers: the
-figure to compare is the CPU for each item. The audio scenario has 50 windows in its ten
+All three are bound by their source, and both targets process everything it offers: no
+frame is dropped, by the gateway or by the source, which the scenarios ensure by never
+giving the function more than it can do. The figure to compare is the CPU for each item. The audio scenario has 50 windows in its ten
 seconds, which is at the resolution of the CPU measurement: runs of either target
 have given between 2.6 and 6.4 ms. The benchmark does not overload the function, so
 it does not show the difference a slow function makes; the end-to-end test

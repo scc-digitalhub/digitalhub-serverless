@@ -62,8 +62,13 @@ int decode_frame(ISVCDecoder *decoder, unsigned char *data, int len,
         *width = sDstBufInfo.UsrData.sSystemBuffer.iWidth;
         *height = sDstBufInfo.UsrData.sSystemBuffer.iHeight;
 
+        // 4:2:0: one chroma sample for two luma samples in each direction,
+        // rounded up, so that an odd width or height keeps its last column
+        // and row of colour
+        int uvWidth = (*width + 1) / 2;
+        int uvHeight = (*height + 1) / 2;
         int ySize = (*width) * (*height);
-        int uvSize = ySize / 4;
+        int uvSize = uvWidth * uvHeight;
         int totalSize = ySize + 2 * uvSize;
 
         *yuv_data = (unsigned char*)malloc(totalSize);
@@ -81,14 +86,14 @@ int decode_frame(ISVCDecoder *decoder, unsigned char *data, int len,
             dst += *width;
         }
 
-        for (int i = 0; i < (*height / 2); i++) {
-            memcpy(dst, pData[1] + i * uvStride, *width / 2);
-            dst += (*width / 2);
+        for (int i = 0; i < uvHeight; i++) {
+            memcpy(dst, pData[1] + i * uvStride, uvWidth);
+            dst += uvWidth;
         }
 
-        for (int i = 0; i < (*height / 2); i++) {
-            memcpy(dst, pData[2] + i * uvStride, *width / 2);
-            dst += (*width / 2);
+        for (int i = 0; i < uvHeight; i++) {
+            memcpy(dst, pData[2] + i * uvStride, uvWidth);
+            dst += uvWidth;
         }
 
         return totalSize;

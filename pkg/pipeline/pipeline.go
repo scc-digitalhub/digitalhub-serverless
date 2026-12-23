@@ -46,7 +46,11 @@ type Pipeline interface {
 	// and returns core.ErrBusy after it.
 	Invoke(ctx context.Context, call Call, ev *core.Event) (*core.Response, error)
 	// TryInvoke is Invoke without waiting: it returns core.ErrBusy at once
-	// when there is no capacity. Used by the media interfaces.
+	// when there is no capacity. Used by the media interfaces, which ask as
+	// often as their source has items. That answer is not a failure of the
+	// gateway and is not recorded as one: it is no error span, it is not
+	// counted as a rejection and it is not in the access log. What a busy
+	// workload means is for the caller to say (dh.events.dropped).
 	TryInvoke(ctx context.Context, call Call, ev *core.Event) (*core.Response, error)
 	// Stream is the stream path: fn relays the protocol to the workload and
 	// returns the status it relayed (an HTTP status or a gRPC code) or the

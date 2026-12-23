@@ -493,6 +493,102 @@ func TestShutdownDoesNotWaitForAClientThatDoesNotRead(t *testing.T) {
 	}
 }
 
+func TestAClientThatVanishesGivesUpItsPlace(t *testing.T) {
+	recorder := &pipelinetest.Recorder{Answer: ack}
+	server, err := New(Options{
+		Configuration: configuration(t, `{"websocket_addr": "127.0.0.1:0", "processing_interval": 10}`),
+		Pipeline:      recorder.Pipeline(), MaxClients: 1,
+		PingInterval: 40 * time.Millisecond, PongTimeout: 60 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Shutdown(context.Background()) // nolint: errcheck
+	url := "ws://" + server.Addr() + Path
+
+	// A client whose connection stays open and that is not there any more:
+	// it reads nothing, so it answers no ping. It holds the only place.
+	vanished := connect(t, url)
+	if _, response, err := websocket.DefaultDialer.Dial(url, nil); err == nil || response == nil || response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("A second client while the place is taken: %v %v, want 503", response, err)
+	}
+	eventually(t, "the place of the vanished client to be free", func() bool { return server.Clients() == 0 })
+	if _, _, err := vanished.ReadMessage(); err == nil {
+		t.Error("The connection of the vanished client is still open")
+	}
+
+	// A client that is there keeps its place for as long as it likes: it
+	// answers the pings while it waits for messages, without sending any.
+	present := connect(t, url)
+	pings := make(chan struct{}, 64)
+	present.SetPingHandler(func(data string) error {
+		pings <- struct{}{}
+		return present.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
+	})
+	read := make(chan string, 4)
+	go func() {
+		for {
+			_, message, err := present.ReadMessage()
+			if err != nil {
+				close(read)
+				return
+			}
+			read <- string(message)
+		}
+	}()
+	for range 6 {
+		select {
+		case <-pings:
+		case <-time.After(5 * time.Second):
+			t.Fatal("The client was not pinged")
+		}
+	}
+	if got := server.Clients(); got != 1 {
+		t.Fatalf("Clients() = %d: a client that answers its pings lost its place", got)
+	}
+	present.WriteMessage(websocket.TextMessage, []byte("still here")) // nolint: errcheck
+	select {
+	case answer := <-read:
+		if answer != "ACK: still here" {
+			t.Errorf("Answer = %q", answer)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("No answer after six pings")
+	}
+}
+
+func TestAClientThatOnlySendsKeepsItsPlace(t *testing.T) {
+	// It never reads, so it answers no ping, but its messages show it is there.
+	recorder := &pipelinetest.Recorder{Answer: func(context.Context, *core.Event) (*core.Response, error) {
+		return &core.Response{StatusCode: 204}, nil
+	}}
+	server, err := New(Options{
+		Configuration: configuration(t, `{"websocket_addr": "127.0.0.1:0", "processing_interval": 10}`),
+		Pipeline:      recorder.Pipeline(),
+		PingInterval:  40 * time.Millisecond, PongTimeout: 60 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Shutdown(context.Background()) // nolint: errcheck
+	conn := connect(t, "ws://"+server.Addr()+Path)
+	for index := range 12 {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprint("reading ", index))); err != nil {
+			t.Fatalf("Message %d could not be sent: %v", index, err)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if got := server.Clients(); got != 1 {
+		t.Errorf("Clients() = %d: a client that keeps sending lost its place", got)
+	}
+}
+
 func TestAMessageOverTheLimitEndsTheConnection(t *testing.T) {
 	recorder := &pipelinetest.Recorder{Answer: ack}
 	server, err := New(Options{
