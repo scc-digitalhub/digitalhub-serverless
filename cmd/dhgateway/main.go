@@ -325,7 +325,9 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 		started, address, err := startInterface(cfg, iface, workload, gateway, logger)
 		if err != nil {
 			logger.Error("the gateway could not start", "interface", iface.Name, "error", err.Error())
-			stopServices(services, time.Second)
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
+			stopServices(stopCtx, services)
+			stopCancel()
 			closeWorkload()
 			if errors.Is(err, errInvalidInterface) {
 				return core.ExitConfig
@@ -350,19 +352,17 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 
 	// stop accepting, let the calls in flight finish, then stop the workload
 	gates.Drain()
-	drain := cfg.DrainTimeout.Or(20 * time.Second)
-	stopServices(services, drain)
-	drainCtx, cancel := context.WithTimeout(context.Background(), drain)
+	// one deadline bounds both steps, so the whole drain fits in drainTimeout
+	drainCtx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout.Or(20*time.Second))
 	defer cancel()
+	stopServices(drainCtx, services)
 	gateway.Drain(drainCtx)
 	closeWorkload()
 	logger.Info("gateway stopped")
 	return exitCode
 }
 
-func stopServices(services []service, timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+func stopServices(ctx context.Context, services []service) {
 	for _, running := range services {
 		running.Shutdown(ctx) // nolint: errcheck
 	}

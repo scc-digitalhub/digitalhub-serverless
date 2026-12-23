@@ -64,13 +64,10 @@ type openInference struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
-
-	// shutdownTimeout bounds the graceful phase of Stop (defaultShutdownTimeout when 0)
-	shutdownTimeout time.Duration
 }
 
-// defaultShutdownTimeout bounds how long Stop lets in-flight requests finish
-// before closing the remaining connections: a client holding a connection or
+// defaultShutdownTimeout bounds how long Shutdown lets in-flight requests
+// finish when its context has no deadline: a client holding a connection or
 // stream open must not keep the gateway from terminating.
 const defaultShutdownTimeout = 5 * time.Second
 
@@ -162,21 +159,21 @@ func (oi *openInference) GRPCAddr() string {
 }
 
 // Shutdown stops accepting requests and lets those in flight finish until ctx
-// is done, and for at most the shutdown timeout; then it closes what is left.
+// is done (for defaultShutdownTimeout when ctx has no deadline); then it closes
+// what is left.
 func (oi *openInference) Shutdown(ctx context.Context) error {
 	oi.cancel()
 
-	timeout := oi.shutdownTimeout
-	if timeout <= 0 {
-		timeout = defaultShutdownTimeout
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultShutdownTimeout)
+		defer cancel()
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 
 	if oi.restServer != nil {
 		if err := oi.restServer.Shutdown(ctx); err != nil {
 			oi.logger.Warn("REST server did not shut down in time, closing its connections",
-				"timeout", timeout.String(), "error", err)
+				"error", err)
 			oi.restServer.Close() // nolint: errcheck
 		}
 	}
@@ -190,8 +187,7 @@ func (oi *openInference) Shutdown(ctx context.Context) error {
 		select {
 		case <-stopped:
 		case <-ctx.Done():
-			oi.logger.Warn("gRPC server did not shut down in time, closing its connections",
-				"timeout", timeout.String())
+			oi.logger.Warn("gRPC server did not shut down in time, closing its connections")
 			// Stop closes listeners and connections at once, but returns only when
 			// every handler has: one blocked in a function call would block it, so
 			// it is not waited for

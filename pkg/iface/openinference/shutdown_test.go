@@ -57,12 +57,15 @@ func startTestServers(t *testing.T, r core.Workload) *openInference {
 	return oi
 }
 
-// stopWithin runs Stop and fails the test if it takes longer than limit.
-func stopWithin(t *testing.T, oi *openInference, limit time.Duration) time.Duration {
+// stopWithin runs Shutdown with a graceful period and fails the test if it
+// takes longer than limit.
+func stopWithin(t *testing.T, oi *openInference, graceful, limit time.Duration) time.Duration {
 	start := time.Now()
 	stopped := make(chan struct{})
 	go func() {
-		oi.Shutdown(context.Background()) // nolint: errcheck
+		ctx, cancel := context.WithTimeout(context.Background(), graceful)
+		defer cancel()
+		oi.Shutdown(ctx) // nolint: errcheck
 		close(stopped)
 	}()
 	select {
@@ -82,7 +85,7 @@ func TestStopDoesNotWaitForeverOnInFlightRequests(t *testing.T) {
 	r := &blockingRuntime{release: make(chan struct{})}
 	defer close(r.release)
 	oi := startTestServers(t, r)
-	oi.shutdownTimeout = 300 * time.Millisecond
+	const graceful = 300 * time.Millisecond
 
 	// an inference that never completes, on each protocol
 	restURL := fmt.Sprintf("http://127.0.0.1:%d/v2/models/test-model/infer", oi.configuration.RESTPort)
@@ -106,8 +109,8 @@ func TestStopDoesNotWaitForeverOnInFlightRequests(t *testing.T) {
 	require.Eventually(t, func() bool { return r.inFlight.Load() == 2 }, 5*time.Second, 10*time.Millisecond,
 		"both requests must be in flight before stopping")
 
-	elapsed := stopWithin(t, oi, 5*time.Second)
-	require.GreaterOrEqual(t, elapsed, oi.shutdownTimeout, "in-flight requests get the graceful period")
+	elapsed := stopWithin(t, oi, graceful, 5*time.Second)
+	require.GreaterOrEqual(t, elapsed, graceful, "in-flight requests get the graceful period")
 }
 
 // Stop right after Start must find the servers: they used to be created by the
@@ -116,7 +119,7 @@ func TestStopRightAfterStart(t *testing.T) {
 	r := &blockingRuntime{release: make(chan struct{})}
 	defer close(r.release)
 	oi := startTestServers(t, r)
-	stopWithin(t, oi, 5*time.Second)
+	stopWithin(t, oi, time.Second, 5*time.Second)
 
 	_, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/v2/health/live", oi.configuration.RESTPort))
 	require.Error(t, err, "the REST server must be stopped")
