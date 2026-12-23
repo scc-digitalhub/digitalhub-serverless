@@ -342,13 +342,25 @@ interfaces:
       for packet in codec.parse(new) + codec.parse(None):
           for frame in codec.decode(packet):
               pass
-      image = frame.to_ndarray(format="rgb24")   # the latest frame
+      if frame is None:      # the decoder has no picture to give yet
+          return             # no answer: nothing goes to the sink
+      image = frame.to_ndarray(format="rgb24")   # the latest frame, without B-frames
       ...
   ```
 
   The function counts for itself what it has given its decoder, because an event may be
   replaced by a newer one before it reaches the function. Each worker process has its
   own decoder.
+
+  A kept decoder gives the latest frame only on a stream without B-frames, which is
+  what most cameras send. It is never flushed, as the first example flushes its own,
+  because a flushed decoder takes no more input; and a decoder that is not flushed
+  holds back the pictures it may still have to put in order. On a stream with B-frames
+  it is therefore behind the latest frame by that many pictures (2 to 5 in a test with
+  three B-frames in a row), and has none to give for the first events of a group.
+  PyAV's `codec.has_b_frames` says, once frames were decoded, whether the decoder is
+  reordering. A function that needs the latest frame of such a stream decodes each
+  event on its own, as in the first example.
 
   Decoding is then the function's: the image that ships the decoder, here PyAV's wheel
   with FFmpeg, is the one that distributes it.

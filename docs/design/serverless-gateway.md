@@ -1147,7 +1147,11 @@ given without its password, in events as in logs and telemetry.
   number is unchanged, an event is the one before it with frames added at its end, and
   the function gives its decoder only what it has not given it yet. The gateway does
   not say where the new frames begin: an event can be replaced by a newer one before
-  it reaches the function, so only the function knows what it has seen.
+  it reaches the function, so only the function knows what it has seen. A kept decoder
+  cannot be flushed, so on a stream with B-frames it is behind the latest frame by the
+  pictures it holds back to reorder, and has none for the first events of a group.
+  Only decoding each event on its own gives the latest frame there. This is the
+  function's choice, and the README says so next to its examples.
 - Both H.264 paths start at a key frame and need a stream that has them periodically.
   A stream that only refreshes gradually (intra refresh) has no key frame after its
   first: joined later it gives nothing, and joined at the start its group fills and
