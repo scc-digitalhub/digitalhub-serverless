@@ -294,17 +294,18 @@ interfaces:
   `height` in `event.fields`. A camera that sends MJPEG has its frames given as they
   came, in any build of the gateway. H.264 is decoded, which needs a gateway built with
   the `openh264` tag and the OpenH264 library; the published images do not have it (see
-  [H.264 video and OpenH264](docs/openh264.md)), and in them a session with an H.264
-  stream ends with an error that says so, and is tried again. A stream that offers both
-  is read as MJPEG.
+  [H.264 video and OpenH264](docs/openh264.md)). In them a camera that sends only H.264
+  is not read: the gateway logs an error that says so and what to set, once, and looks
+  at the stream again every minute. It stays ready, and the function is never called,
+  so read the log of a video function that gets no frames. A stream that offers both is
+  read as MJPEG.
 - Video, `video_output: h264`: the H.264 of the stream, not decoded, in any build. Each
   event is `video/h264`, an Annex B stream from the latest key frame, with the SPS and
   PPS before it, up to the latest frame: it decodes on its own, and its last picture is
-  the latest frame. `event.fields` has `frames`, how many it holds, and `width` and
-  `height` when the SPS gives them. An event is due when a frame arrived since the last
-  one; until the first key frame there is none, and a group holds at most 32 MiB, the
-  frames past it waiting for the next key frame. Decode it in the function, for example
-  with PyAV:
+  the latest frame. `event.fields` has `frames`, how many it holds, `group`, a number
+  that changes at every key frame, and `width` and `height` when the SPS gives them. An
+  event is due when a frame arrived since the last one. Decode it in the function, for
+  example with PyAV:
 
   ```python
   import av
@@ -321,8 +322,42 @@ interfaces:
       ...
   ```
 
+  This decodes every frame since the key frame again at each event: half a group of
+  pictures on average. With a camera at 30 frames/s, a key frame every 2 s and
+  `processing_interval: 100`, that is about 300 frames decoded each second to look at
+  10. A function can keep its decoder instead and give it only what is new: while
+  `group` is unchanged, an event is the one before it with frames added at its end.
+
+  ```python
+  import av
+
+  decoder = {"group": None, "fed": 0, "codec": None}   # of this worker
+
+  def handler(context, event):
+      if event.fields["group"] != decoder["group"]:     # a key frame: start again
+          decoder.update(group=event.fields["group"], fed=0, codec=av.CodecContext.create("h264", "r"))
+      codec = decoder["codec"]
+      new, decoder["fed"] = event.body[decoder["fed"]:], len(event.body)
+      frame = None
+      for packet in codec.parse(new) + codec.parse(None):
+          for frame in codec.decode(packet):
+              pass
+      image = frame.to_ndarray(format="rgb24")   # the latest frame
+      ...
+  ```
+
+  The function counts for itself what it has given its decoder, because an event may be
+  replaced by a newer one before it reaches the function. Each worker process has its
+  own decoder.
+
   Decoding is then the function's: the image that ships the decoder, here PyAV's wheel
   with FFmpeg, is the one that distributes it.
+- H.264, decoded or not, needs a stream with periodic key frames (IDR frames). Nothing
+  is given before the first key frame of a session, and a group holds at most 32 MiB:
+  the frames past it wait for the next key frame. A stream that only refreshes gradually
+  (intra refresh) has no key frame after its first: joined later it gives nothing, and
+  joined at the start it stops once the group is full. The gateway logs a warning when
+  it has waited 10 s for a key frame, and again every minute while it waits.
 - A stream that ends, stalls or cannot be reached is connected to again after 5 s.
 
 ### MJPEG

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"fmt"
 	"image/jpeg"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,5 +110,39 @@ func TestVideoBecomesTheLatestFrameAsAJPEG(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if got := len(recorder.Events()); got != count {
 		t.Errorf("%d events without a new frame", got-count)
+	}
+}
+
+// The decoder starts at a key frame too: a stream that has none since the
+// session began gives no frame, and that is said in the log.
+func TestDecodingWaitsForAKeyFrameAndSaysSo(t *testing.T) {
+	defer func(wait, reminder time.Duration) { keyFrameWait, keyFrameReminder = wait, reminder }(keyFrameWait, keyFrameReminder)
+	keyFrameWait, keyFrameReminder = 30*time.Millisecond, time.Hour
+	frames, sps, pps := accessUnits(t, syntheticVideo)
+	video := &format.H264{PayloadTyp: 96, SPS: sps, PPS: pps, PacketizationMode: 1}
+	reader, err := newDecodedSource(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.close()
+	log := &syncWriter{}
+	reader.setLogger(testLogger(log))
+	stream := newFakeH264(t, video)
+	// frames 10 to 19 need the key frame before them, which was not seen
+	stream.send(reader, frames[10]...)
+	time.Sleep(50 * time.Millisecond)
+	for _, frame := range frames[11:20] {
+		stream.send(reader, frame...)
+	}
+	if reader.emit() != nil {
+		t.Error("A frame without a key frame to decode it from")
+	}
+	if text := log.String(); strings.Count(text, "level=WARN") != 1 || !strings.Contains(text, "no key frame since the session began") {
+		t.Errorf("Expected one warning:\n%s", text)
+	}
+	// frame 30 is a key frame
+	stream.send(reader, frames[30]...)
+	if ready := reader.emit(); ready == nil || ready.contentType != "image/jpeg" {
+		t.Errorf("No frame after the key frame: %+v", ready)
 	}
 }

@@ -6,7 +6,10 @@ package rtsp
 import (
 	"bytes"
 	"fmt"
+	"log/slog"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
@@ -20,6 +23,61 @@ var maxGroupBytes = 32 << 20
 
 // startCode comes before every NAL unit of an Annex B stream.
 var startCode = []byte{0, 0, 0, 1}
+
+// keyFrameWait is how long a stream may send pictures without a key frame
+// before that is said in the log, and keyFrameReminder how often it is said
+// again while it lasts. Variables for the tests.
+var (
+	keyFrameWait     = 10 * time.Second
+	keyFrameReminder = time.Minute
+)
+
+// groupSequence numbers the groups of pictures given by this gateway, across
+// sessions and interfaces: a function never sees the same number for two
+// different groups.
+var groupSequence atomic.Uint64
+
+// keyFrames watches a stream for the key frames that the H.264 sources start
+// from. Both sources need periodic ones, IDR frames: a stream that has none,
+// or only the first of its session, gives the function nothing, and without a
+// word in the log nobody would know why.
+type keyFrames struct {
+	logger *slog.Logger
+	// when the wait for a key frame began, zero while none is awaited
+	waiting time.Time
+	// when the wait was last said in the log
+	warned time.Time
+}
+
+// setLogger gives the source the logger of its interface.
+func (k *keyFrames) setLogger(logger *slog.Logger) {
+	k.logger = logger
+}
+
+// arrived notes a key frame: nothing is awaited.
+func (k *keyFrames) arrived() {
+	k.waiting, k.warned = time.Time{}, time.Time{}
+}
+
+// missing notes a picture that cannot be given because a key frame has to
+// come first, and says so once the wait is long, with why it is awaited.
+func (k *keyFrames) missing(why string) {
+	now := time.Now()
+	if k.waiting.IsZero() {
+		k.waiting = now
+		return
+	}
+	if now.Sub(k.waiting) < keyFrameWait || (!k.warned.IsZero() && now.Sub(k.warned) < keyFrameReminder) {
+		return
+	}
+	k.warned = now
+	if k.logger == nil {
+		return
+	}
+	k.logger.Warn("the video has no key frame to start from: nothing is given to the function until one arrives",
+		"reason", why, "waiting", now.Sub(k.waiting).Round(time.Second).String(),
+		"hint", "the stream needs periodic key frames (IDR); one that only refreshes gradually (intra refresh) has none")
+}
 
 // bitstreamSource gives the function the H.264 video of an RTSP session
 // without decoding it (video_output h264). It keeps the access units from the
@@ -37,6 +95,7 @@ type bitstreamSource struct {
 	}
 
 	mu sync.Mutex
+	keyFrames
 	// the latest parameter sets, of the description or of the stream
 	sps, pps []byte
 	// the size the latest SPS gives, 0 when it could not be read
@@ -47,6 +106,8 @@ type bitstreamSource struct {
 	group []byte
 	// access units with a picture in group
 	frames int
+	// the number of the group, of groupSequence
+	id uint64
 	// group could not take the latest frame: the frames wait for the next
 	// key frame
 	full bool
@@ -113,15 +174,28 @@ func (b *bitstreamSource) packet(pkt *rtp.Packet, forma format.Format) {
 			group = appendUnit(group, accessUnit[0])
 			accessUnit = accessUnit[1:]
 		}
-		if !sps && b.sps != nil {
-			group = appendUnit(group, b.sps)
-		}
-		if !pps && b.pps != nil {
-			group = appendUnit(group, b.pps)
+		// A key frame that lacks either parameter set is given both, the SPS
+		// first: a PPS refers to its SPS, and a decoder that starts here must
+		// have read the SPS before. They are the latest ones, those of this
+		// access unit included, so one it carries itself is only repeated.
+		if !sps || !pps {
+			if b.sps != nil {
+				group = appendUnit(group, b.sps)
+			}
+			if b.pps != nil {
+				group = appendUnit(group, b.pps)
+			}
 		}
 		b.group, b.frames, b.full = group, 0, false
-	} else if b.group == nil || b.full {
-		// joined between two key frames, or nothing more fits
+		b.id = groupSequence.Add(1)
+		b.arrived()
+	} else if b.group == nil {
+		// joined between two key frames
+		b.missing("no key frame since the session began")
+		return
+	} else if b.full {
+		// nothing more fits
+		b.missing(fmt.Sprintf("the pictures since the last key frame are over %d bytes, the most one event holds", maxGroupBytes))
 		return
 	}
 
@@ -131,6 +205,7 @@ func (b *bitstreamSource) packet(pkt *rtp.Packet, forma format.Format) {
 	}
 	if len(b.group)+size > maxGroupBytes {
 		b.full = true
+		b.missing(fmt.Sprintf("the pictures since the last key frame are over %d bytes, the most one event holds", maxGroupBytes))
 		return
 	}
 	for _, unit := range accessUnit {
@@ -172,7 +247,9 @@ func (b *bitstreamSource) emit() *item {
 	// limited to its length, what the event is appended to does not reach
 	// into the group either
 	body := b.group[:len(b.group):len(b.group)]
-	fields := map[string]any{"frames": b.frames}
+	// group names the group of pictures: while it stays the same, an event
+	// is the one before it with frames added at its end
+	fields := map[string]any{"frames": b.frames, "group": b.id}
 	if b.width > 0 && b.height > 0 {
 		fields["width"], fields["height"] = b.width, b.height
 	}

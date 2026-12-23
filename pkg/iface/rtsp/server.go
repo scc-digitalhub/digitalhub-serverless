@@ -41,6 +41,11 @@ const Kind = "rtsp"
 // again to a stream that ended or could not be reached.
 const DefaultReconnectInterval = 5 * time.Second
 
+// DefaultUnsupportedInterval is how long it waits before it looks again at a
+// stream this gateway cannot give as configured: trying again does not help
+// until the camera or the configuration changes.
+const DefaultUnsupportedInterval = time.Minute
+
 // Options configure the interface.
 type Options struct {
 	Configuration *Configuration
@@ -50,7 +55,9 @@ type Options struct {
 	Lanes int
 	// ReconnectInterval defaults to DefaultReconnectInterval.
 	ReconnectInterval time.Duration
-	Logger            *slog.Logger
+	// UnsupportedInterval defaults to DefaultUnsupportedInterval.
+	UnsupportedInterval time.Duration
+	Logger              *slog.Logger
 	// MeterProvider defaults to the global one.
 	MeterProvider metric.MeterProvider
 }
@@ -100,6 +107,9 @@ func New(opts Options) (*Server, error) {
 	}
 	if opts.ReconnectInterval <= 0 {
 		opts.ReconnectInterval = DefaultReconnectInterval
+	}
+	if opts.UnsupportedInterval <= 0 {
+		opts.UnsupportedInterval = DefaultUnsupportedInterval
 	}
 	opts.Logger = opts.Logger.With("interface", Kind, "name", configuration.Name)
 	s := &Server{opts: opts, stream: media.RedactURL(configuration.RTSPURL)}
@@ -177,17 +187,35 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // session ends.
 func (s *Server) read() {
 	defer s.wg.Done()
+	unsupported := false
 	for {
 		err := s.session()
 		if s.ctx.Err() != nil {
 			return
 		}
-		s.opts.Logger.Warn("RTSP session ended, connecting again",
-			"url", s.stream, "retry_in", s.opts.ReconnectInterval.String(), "error", fmt.Sprint(err))
+		wait := s.opts.ReconnectInterval
+		if errors.Is(err, ErrNoH264) {
+			// Not a stream that went away: this gateway cannot give this
+			// video as it is configured to, and trying again changes
+			// nothing. It is an error, said once; the stream is looked at
+			// again now and then, for a camera that changes its codec.
+			wait = s.opts.UnsupportedInterval
+			level := slog.LevelError
+			if unsupported {
+				level = slog.LevelDebug
+			}
+			unsupported = true
+			s.opts.Logger.Log(s.ctx, level, "the video of the RTSP stream cannot be given to the function: it is never called",
+				"url", s.stream, "retry_in", wait.String(), "error", err.Error())
+		} else {
+			unsupported = false
+			s.opts.Logger.Warn("RTSP session ended, connecting again",
+				"url", s.stream, "retry_in", wait.String(), "error", fmt.Sprint(err))
+		}
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-time.After(s.opts.ReconnectInterval):
+		case <-time.After(wait):
 		}
 	}
 }
@@ -249,6 +277,9 @@ func (s *Server) session() error {
 		return err
 	}
 	defer reader.close()
+	if watched, ok := reader.(interface{ setLogger(*slog.Logger) }); ok {
+		watched.setLogger(s.opts.Logger)
+	}
 	for _, medi := range medias {
 		if _, err := client.Setup(session.BaseURL, medi, 0, 0); err != nil {
 			return fmt.Errorf("setup of the %s: %w", configuration.MediaType, err)

@@ -12,12 +12,14 @@ default build (`CGO_ENABLED=0`, a static binary):
 | Build tag | What it adds | Library |
 |---|---|---|
 | `tvm` | the `tvm` workload: a compiled model run inside the gateway | `libtvm_runtime`, `libtvm_ffi` and the headers of `tvm-ffi` |
-| `openh264` | H.264 video for the `rtsp` interface (`media_type: video`) | `libopenh264` |
+| `openh264` | H.264 given as JPEG frames by the `rtsp` interface (`video_output: jpeg`) | `libopenh264` |
 
 `cuda` goes with `tvm` and adds the CUDA backend; it is built by `images/tvm` only.
 
-A gateway built without a tag refuses at startup the configuration that needs it, with
-exit code 125 and a message that names the tag.
+A gateway built without `tvm` refuses a `tvm` workload at startup, with exit code 125 and
+a message that names the tag. One built without `openh264` still reads video: MJPEG as
+it comes and H.264 undecoded (`video_output: h264`); an H.264 camera it would have to
+decode is reported in its log, once, with what to set.
 
 ## The image
 

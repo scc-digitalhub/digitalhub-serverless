@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -431,4 +432,209 @@ func TestOnlyTheChosenFormatIsRead(t *testing.T) {
 	if ready := reader.emit(); ready != nil {
 		t.Errorf("An event of another format: %v", ready.fields)
 	}
+}
+
+// A decoder that starts on a group reads its parameter sets in order: the
+// SPS, then the PPS that refers to it. A key frame that carries one of the two
+// is given both before it, in that order.
+func TestAKeyFrameWithOneParameterSetIsGivenBothInOrder(t *testing.T) {
+	sps, pps := parameterSets(t)
+	video := &format.H264{PayloadTyp: 96, SPS: sps, PPS: pps, PacketizationMode: 1}
+	for name, test := range map[string]struct {
+		accessUnit [][]byte
+		want       []h264.NALUType
+	}{
+		"its SPS only": {[][]byte{sps, unitIDR},
+			[]h264.NALUType{h264.NALUTypeSPS, h264.NALUTypePPS, h264.NALUTypeSPS, h264.NALUTypeIDR}},
+		"its PPS only": {[][]byte{pps, unitIDR},
+			[]h264.NALUType{h264.NALUTypeSPS, h264.NALUTypePPS, h264.NALUTypePPS, h264.NALUTypeIDR}},
+		"its SPS, after a delimiter": {[][]byte{unitAUD, sps, unitIDR},
+			[]h264.NALUType{h264.NALUTypeAccessUnitDelimiter, h264.NALUTypeSPS, h264.NALUTypePPS, h264.NALUTypeSPS, h264.NALUTypeIDR}},
+		"both": {[][]byte{sps, pps, unitIDR},
+			[]h264.NALUType{h264.NALUTypeSPS, h264.NALUTypePPS, h264.NALUTypeIDR}},
+	} {
+		reader, err := newBitstreamSource(video)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newFakeH264(t, video).send(reader, test.accessUnit...)
+		if got := unitTypes(t, reader.emit().body); fmt.Sprint(got) != fmt.Sprint(test.want) {
+			t.Errorf("A key frame with %s: units %v, want %v", name, got, test.want)
+		}
+	}
+
+	// A new SPS that comes with a key frame, without its PPS, is the one given
+	// first: the stored PPS follows it.
+	changed := append(bytes.Clone(sps), 0x80)
+	reader, err := newBitstreamSource(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newFakeH264(t, video).send(reader, changed, unitIDR)
+	if got := units(t, reader.emit().body); len(got) != 4 || !bytes.Equal(got[0], changed) || !bytes.Equal(got[1], pps) {
+		t.Errorf("Units %v", unitTypes(t, reader.emit().body))
+	}
+
+	// and such a group decodes: the key frame of the synthetic video with its
+	// PPS taken out, and the frames after it
+	frames, _, _ := accessUnits(t, syntheticVideo)
+	reader, err = newBitstreamSource(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := newFakeH264(t, video)
+	var withoutPPS [][]byte
+	for _, unit := range frames[0] {
+		if h264.NALUType(unit[0]&0x1f) != h264.NALUTypePPS {
+			withoutPPS = append(withoutPPS, unit)
+		}
+	}
+	if len(withoutPPS) != len(frames[0])-1 {
+		t.Fatalf("The first frame of the synthetic video has %d units and no PPS among them", len(frames[0]))
+	}
+	stream.send(reader, withoutPPS...)
+	for _, frame := range frames[1:10] {
+		stream.send(reader, frame...)
+	}
+	ready := reader.emit()
+	if decoded, ran := decodeWithFFmpeg(t, ready.body, 1280, 720); ran && len(decoded) != 10 {
+		t.Errorf("%d of 10 frames decoded from a group whose key frame came without its PPS", len(decoded))
+	}
+}
+
+// The events of one group carry its number: a function that keeps a decoder
+// feeds it only what is new, and starts again when the number changes.
+func TestAGroupHasANumberThatAFunctionCanFollow(t *testing.T) {
+	video := &format.H264{PayloadTyp: 96, PacketizationMode: 1}
+	reader, err := newBitstreamSource(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := newFakeH264(t, video)
+
+	// what a function with a decoder of its own does with the events
+	var group any
+	var fed int
+	var decoderInput [][]byte // what it gave its decoder, one stream for each group
+	consume := func(ready *item) {
+		if ready.fields["group"] != group {
+			group, fed = ready.fields["group"], 0
+			decoderInput = append(decoderInput, nil)
+		}
+		last := len(decoderInput) - 1
+		decoderInput[last] = append(decoderInput[last], ready.body[fed:]...)
+		fed = len(ready.body)
+	}
+
+	stream.send(reader, unitIDR)
+	first := reader.emit()
+	consume(first)
+	stream.send(reader, unitNonIDR)
+	// an event the function never sees: a newer one replaced it in the buffer
+	skipped := reader.emit()
+	stream.send(reader, unitNonIDR)
+	third := reader.emit()
+	consume(third)
+	if first.fields["group"] != skipped.fields["group"] || first.fields["group"] != third.fields["group"] {
+		t.Errorf("Events of one group have the numbers %v, %v and %v", first.fields["group"], skipped.fields["group"], third.fields["group"])
+	}
+	// a key frame: another number, and the decoder starts again
+	stream.send(reader, unitIDR)
+	stream.send(reader, unitNonIDR)
+	fourth := reader.emit()
+	consume(fourth)
+	if fourth.fields["group"] == first.fields["group"] {
+		t.Errorf("Two groups have the number %v", fourth.fields["group"])
+	}
+	// the decoder was given each group once, whole, whatever it missed
+	if len(decoderInput) != 2 || !bytes.Equal(decoderInput[0], third.body) || !bytes.Equal(decoderInput[1], fourth.body) {
+		t.Errorf("The decoder was given %d streams of %d and %d bytes, want the two groups of %d and %d",
+			len(decoderInput), len(decoderInput[0]), len(decoderInput[len(decoderInput)-1]), len(third.body), len(fourth.body))
+	}
+
+	// another session, another source: its groups do not take the numbers of this one
+	other, err := newBitstreamSource(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newFakeH264(t, video).send(other, unitIDR)
+	if number := other.emit().fields["group"]; number == first.fields["group"] || number == fourth.fields["group"] {
+		t.Errorf("A group of another session has the number %v of a group of this one", number)
+	}
+	// the number reaches a worker as JSON
+	if _, isNumber := first.fields["group"].(uint64); !isNumber {
+		t.Errorf("The number of a group is a %T", first.fields["group"])
+	}
+}
+
+// A stream without the key frames the source starts from gives the function
+// nothing. That is said in the log, once and not for every picture.
+func TestAStreamWithoutKeyFramesIsReported(t *testing.T) {
+	defer func(wait, reminder time.Duration, limit int) {
+		keyFrameWait, keyFrameReminder, maxGroupBytes = wait, reminder, limit
+	}(keyFrameWait, keyFrameReminder, maxGroupBytes)
+	keyFrameWait, keyFrameReminder = 30*time.Millisecond, time.Hour
+	video := &format.H264{PayloadTyp: 96, PacketizationMode: 1}
+
+	// joined after the only key frame of a stream that refreshes gradually
+	log := &syncWriter{}
+	reader, err := newBitstreamSource(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.setLogger(testLogger(log))
+	stream := newFakeH264(t, video)
+	stream.send(reader, unitNonIDR)
+	if log.String() != "" {
+		t.Errorf("A warning for the first picture of a session:\n%s", log.String())
+	}
+	time.Sleep(50 * time.Millisecond)
+	for range 20 {
+		stream.send(reader, unitNonIDR)
+	}
+	if reader.emit() != nil {
+		t.Error("An event without a key frame")
+	}
+	text := log.String()
+	if strings.Count(text, "level=WARN") != 1 || !strings.Contains(text, "no key frame since the session began") || !strings.Contains(text, "periodic key frames") {
+		t.Errorf("Expected one warning that says what the stream lacks:\n%s", text)
+	}
+	// a key frame ends the wait, and a new wait is reported again
+	stream.send(reader, unitIDR)
+	if reader.emit() == nil {
+		t.Fatal("No event after the key frame")
+	}
+
+	// joined at the key frame: the group fills, and then nothing is given
+	log = &syncWriter{}
+	reader, err = newBitstreamSource(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.setLogger(testLogger(log))
+	maxGroupBytes = 3 * (4 + len(unitIDR))
+	stream = newFakeH264(t, video)
+	stream.send(reader, unitIDR)
+	stream.send(reader, unitNonIDR)
+	stream.send(reader, unitNonIDR)
+	stream.send(reader, unitNonIDR) // does not fit
+	if log.String() != "" {
+		t.Errorf("A warning the moment a group is full:\n%s", log.String())
+	}
+	time.Sleep(50 * time.Millisecond)
+	for range 20 {
+		stream.send(reader, unitNonIDR)
+	}
+	text = log.String()
+	if strings.Count(text, "level=WARN") != 1 || !strings.Contains(text, "the most one event holds") {
+		t.Errorf("Expected one warning about the group that is full:\n%s", text)
+	}
+	// a source without a logger says nothing and does not fail
+	silent, err := newBitstreamSource(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newFakeH264(t, video).send(silent, unitNonIDR)
+	time.Sleep(50 * time.Millisecond)
+	newFakeH264(t, video).send(silent, unitNonIDR)
 }

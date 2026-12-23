@@ -7,8 +7,8 @@
 # one configuration works with both.
 # See docs/design/serverless-gateway.md, section 6.11.
 #
-# H.264 video over RTSP (rtsp interface, media_type: video) is left out unless
-# the image is built for it:
+# Decoding H.264 video over RTSP (rtsp interface, media_type: video with
+# video_output: jpeg) is left out unless the image is built for it:
 #
 #   docker build -f Dockerfile.handler --build-arg WITH_OPENH264=true .
 #
@@ -18,12 +18,15 @@
 # distributes such an image distributes an H.264 decoder that Cisco's licence
 # for its own binaries does not cover. Read docs/openh264.md before publishing
 # an image built with it. Without it the gateway is the static binary of the
-# layer, and refuses media_type: video at startup.
+# layer. It still reads video: MJPEG as it comes, and H.264 undecoded with
+# video_output: h264. A camera that sends only H.264 is then not read with
+# video_output: jpeg, which the gateway says in its log.
 ARG PYTHON_VERSION=3.12
 ARG WITH_OPENH264=false
-# With OpenH264 the gateway is linked against the C library and the OpenH264
-# of this Debian release: the stage that builds it and the image that runs it
-# share it.
+# The Debian release of the image. The wheels are built on it too: one built
+# from source is linked against the C library of where it was built, and must
+# find the same one where it is imported. With OpenH264 the gateway is linked
+# against the C library and the OpenH264 of this release as well.
 ARG DEBIAN_RELEASE=trixie
 # the package of the OpenH264 library in that release
 ARG OPENH264_PACKAGE=libopenh264-8
@@ -65,7 +68,7 @@ RUN if [ "${WITH_OPENH264}" = "true" ]; then \
     fi
 
 # --- wheels ---
-FROM python:${PYTHON_VERSION}-slim AS python-wheels
+FROM python:${PYTHON_VERSION}-slim-${DEBIAN_RELEASE} AS python-wheels
 ARG DH_SDK_VERSION
 ARG DH_PYTHON_VERSION
 ARG DH_CONTAINER_VERSION

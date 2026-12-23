@@ -1098,7 +1098,7 @@ a caller that could be told "busy". They share one mechanism, in `pkg/iface/medi
 | `mjpeg` | one JPEG frame, as the camera sent it | `image/jpeg`, no method; `url` and `path` are the stream | `frame_num` (counted over all frames, also those `processing_factor` skips), `url`, `timestamp` |
 | `rtsp`, audio | the latest window of samples, little-endian | `application/octet-stream`, `rtsp` | `url`, `media_type`, and for linear PCM `sample_rate`, `channels`, `bit_depth` |
 | `rtsp`, video, `video_output: jpeg` | the latest frame as a JPEG: an MJPEG frame as it came, an H.264 frame decoded and encoded at quality 80 | `image/jpeg`, `rtsp` | `url`, `media_type`, `width`, `height` |
-| `rtsp`, video, `video_output: h264` | the H.264 of the stream, not decoded: Annex B from the latest key frame, with the SPS and PPS before it, up to the latest frame | `video/h264`, `rtsp` | `url`, `media_type`, `frames`, and `width`, `height` when the SPS gives them |
+| `rtsp`, video, `video_output: h264` | the H.264 of the stream, not decoded: Annex B from the latest key frame, with the SPS and PPS before it, up to the latest frame | `video/h264`, `rtsp` | `url`, `media_type`, `frames`, `group` (a number that changes at every key frame), and `width`, `height` when the SPS gives them |
 | `websocket` | the latest message of a client or, with `is_stream`, the latest window of the bytes it sent | `application/octet-stream`, `websocket` | `connection`, which names the client |
 
 The window (`chunk_bytes`, `max_bytes`, `trim_bytes`) is the one of today: the stream is
@@ -1126,17 +1126,34 @@ given without its password, in events as in logs and telemetry.
 - H.264 as JPEG frames is decoded with OpenH264, which needs a gateway built with cgo
   and the `openh264` tag. Every frame is decoded; at each interval the latest one is
   encoded as a JPEG. A gateway built without it cannot know before a session whether
-  a camera sends MJPEG or H.264, so it accepts the configuration, and a session with
-  H.264 ends with an error that names `video_output: h264` and the build tag, and is
-  tried again.
+  a camera sends MJPEG or H.264, so it accepts the configuration. A session with H.264
+  then ends with an error that names `video_output: h264` and the build tag. This is
+  not a stream that went away, and trying again does not help: the error is logged
+  once, at error level, and the stream is looked at again every minute, for a camera
+  that changes what it sends. The gateway stays ready meanwhile and the function is
+  never called: the log is where this shows.
 - H.264 with `video_output: h264` is not decoded: the NAL units are taken out of their
-  packets and written as Annex B. The interface keeps the group from the latest random
-  access unit (an IDR, or a recovery point) and gives it whenever a frame was added,
-  so that every event decodes on its own, whatever the function saw before, and its
-  last picture is the latest frame. The latest parameter sets, of the description or
-  of the stream, are written before a key frame that does not carry its own. Units
-  without a picture are not a frame. A group holds at most 32 MiB; frames past it wait
-  for the next key frame. The operation of the calls is `segment`.
+  packets and written as Annex B. The interface keeps the group from the latest key
+  frame (an IDR, or a recovery point that needs no further frame) and gives it whenever
+  a frame was added, so that every event decodes on its own, whatever the function saw
+  before, and its last picture is the latest frame. The latest parameter sets, of the
+  description or of the stream, are written before a key frame that does not carry
+  both, the SPS first. Units without a picture are not a frame. A group holds at most
+  32 MiB; frames past it wait for the next key frame. The operation of the calls is
+  `segment`.
+- Each event of `video_output: h264` repeats its group from the key frame, so a
+  function that decodes each event on its own decodes half a group on average for
+  every event. The `group` field lets a function keep its decoder instead: while the
+  number is unchanged, an event is the one before it with frames added at its end, and
+  the function gives its decoder only what it has not given it yet. The gateway does
+  not say where the new frames begin: an event can be replaced by a newer one before
+  it reaches the function, so only the function knows what it has seen.
+- Both H.264 paths start at a key frame and need a stream that has them periodically.
+  A stream that only refreshes gradually (intra refresh) has no key frame after its
+  first: joined later it gives nothing, and joined at the start its group fills and
+  the events stop. Neither is supported. The interface logs a warning when it has
+  waited 10 s for a key frame, and again every minute while it waits, so that a
+  function that is never called has a reason in the log.
 - `mjpeg` reads `multipart/x-mixed-replace`: a part with a `Content-Length` by its
   length, a part without one up to the next boundary. A frame may be at most 32 MiB.
 - A frame of H.264 may have an odd width or height: its colour planes are then half the
@@ -1388,20 +1405,22 @@ Images:
 - Same user (8877).
 
 Two things the gateway does need cgo and a native library, and are left out of the
-default, static build. Each is a build tag, and a gateway built without it refuses at
-startup, with exit 125, the configuration that needs it:
+default, static build. Each is a build tag. A gateway built without `tvm` refuses a
+`tvm` workload at startup, with exit 125. One built without `openh264` accepts video,
+because what a camera sends is known only in a session (section 6.7.4):
 
 | Build tag | What it adds | Which image has it |
 |---|---|---|
 | none | – | the layer (`Dockerfile.layer`), whose gateway is mounted into images of any base and so stays a static binary; the full image (`Dockerfile.handler`) as it is published |
-| `openh264` | H.264 video for `rtsp` (`media_type: video`), with libopenh264 | no published image. The full image built with `--build-arg WITH_OPENH264=true`: it owns its base, and build stage and image share one Debian release |
+| `openh264` | H.264 given as JPEG frames by `rtsp` (`video_output: jpeg`), with libopenh264 | no published image. The full image built with `--build-arg WITH_OPENH264=true`: it owns its base, and build stage and image share one Debian release |
 | `tvm`, and `cuda` with it | the `tvm` workload, with the TVM runtime | the TVM images (`images/tvm`), which hold nothing else |
 
 The H.264 decoder is opt-in at build time, as it is today, because of the patents on the
 codec and not because of the code: an image with a distribution's OpenH264 distributes a
 decoder that Cisco's licence for its own binaries does not cover
 ([docs/openh264.md](../openh264.md)). So one configuration works for the layer and the
-full image, and both refuse RTSP video unless the full image was built for it.
+full image. Both read MJPEG over RTSP, and H.264 undecoded with `video_output: h264`;
+neither gives H.264 as JPEG frames unless the full image was built for it.
 
 `Dockerfile.cgo` is the image these builds are tested in: the Go toolchain, the
 TVM runtime compiled from the pinned release, compiled test models and OpenH264
@@ -1677,9 +1696,11 @@ The HTTP scenarios are where phase 1 left them. TVM has no scenario (section 10)
       Not run as they are: `websocket_stream` and the handlers of the two `rtsp`
       scenarios, which need Whisper and YOLO; the `rtsp` runs used a handler that reads
       the audio and decodes the frame.
-- [x] Video in the images: no published image has the H.264 decoder, as today, and a
-      gateway without it refuses `rtsp` with `media_type: video` at startup, where
-      today's processor fails when the trigger starts. The full image takes the build
+- [x] Video in the images: no published image has the H.264 decoder, as today. When
+      this phase was done a gateway without it refused `rtsp` with `media_type: video`
+      at startup; since the video modes were added it accepts it, gives MJPEG and
+      undecoded H.264, and reports an H.264 camera it cannot decode in its log
+      (section 6.7.4). The full image takes the build
       argument `WITH_OPENH264=true`, which builds its gateway with cgo and the
       `openh264` tag and installs the library (section 6.11,
       [docs/openh264.md](../openh264.md)). Built that way for linux/arm64 and run as

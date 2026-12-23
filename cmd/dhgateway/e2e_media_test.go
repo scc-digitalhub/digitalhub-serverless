@@ -662,6 +662,10 @@ health: {address: "127.0.0.1:HEALTH_PORT"}
 		frameCount < 1 || frameCount > 10 || seen.FieldTypes["frames"] != "int" {
 		t.Errorf("Unexpected fields: %v (%v)", seen.Fields, seen.FieldTypes)
 	}
+	// the number of the group, by which a function keeps its decoder between events
+	if group, _ := seen.Fields["group"].(float64); group < 1 || seen.FieldTypes["group"] != "int" {
+		t.Errorf("The group of the event is %v (%s)", seen.Fields["group"], seen.FieldTypes["group"])
+	}
 
 	g.cmd.Process.Signal(syscall.SIGTERM) // nolint: errcheck
 	if code := g.exit(15 * time.Second); code != 0 {

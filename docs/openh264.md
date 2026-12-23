@@ -25,8 +25,9 @@ No published image contains an H.264 decoder:
 | TVM (`images/tvm`) | built with cgo for TVM only | no |
 
 In a gateway without the decoder, a session with an H.264 stream to give as JPEG frames
-ends with an error that names the build tag and `video_output: h264`, and is tried
-again. Everything else works in every image:
+ends with an error that names the build tag and `video_output: h264`. The error is
+logged once, the function is never called, and the stream is looked at again every
+minute; the gateway stays ready. Everything else works in every image:
 
 - **MJPEG over RTSP** (RFC 2435), which many cameras offer on a second stream: its
   frames are JPEGs, given as they came. JPEG is not encumbered in the way H.264 is, and

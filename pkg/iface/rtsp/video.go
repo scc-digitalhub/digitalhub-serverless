@@ -71,6 +71,7 @@ type decodedSource struct {
 	}
 
 	mu sync.Mutex
+	keyFrames
 	// nil once closed: the packets of a session that is ending are dropped
 	decoder *OpenH264Decoder
 	// the decoder can start only at a key frame
@@ -123,9 +124,11 @@ func (v *decodedSource) packet(pkt *rtp.Packet, forma format.Format) {
 	}
 	if !v.firstIDR {
 		if !containsIDR(accessUnit) {
+			v.missing("no key frame since the session began")
 			return
 		}
 		v.firstIDR = true
+		v.arrived()
 	}
 	yuv, width, height, err := v.decoder.Decode(accessUnit)
 	if err != nil || yuv == nil {
