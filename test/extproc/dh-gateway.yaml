@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+# SPDX-License-Identifier: Apache-2.0
+
+# An Envoy external processor: the function sees the request on its way to the
+# upstream service and the response on its way back, and may change both.
+version: 1
+name: my-function
+workload: {kind: python, handler: "test_handler:handler_serve", workers: 4}
+interfaces:
+  - kind: extproc
+    type: wrapprocessor
+    port: 5051
+    gracefulShutdownTimeout: 5
+    maxConcurrentStreams: 100
+    processingOptions:
+      logStream: false
+      logPhases: false
+      updateExtProcHeader: false
+      updateDurationHeader: false
+      requestIdHeaderName: x-request-id
+      bufferStreamedBodies: true
+      perRequestBodyBufferBytes: 102400
+      decompressBodies: true

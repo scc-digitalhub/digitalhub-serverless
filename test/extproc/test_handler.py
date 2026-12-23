@@ -3,11 +3,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-import nuclio_sdk
 
-def handler_serve(context: nuclio_sdk.Context, event: nuclio_sdk.Event):
+def handler_serve(context, event):
+    # the header values of an ext_proc event are bytes
     phase = event.headers.get('processing-phase').decode('utf-8')
-    context.logger.info_with('Invoked processing phase', phase=phase)    
+    context.logger.info_with('Invoked processing phase', phase=phase)
     # context.logger.info_with('Invoked method', method=event.method)
     # context.logger.info_with('Invoked path', path=event.path)
     context.logger.info_with('Invoked body', body=event.body.decode('utf-8'))
@@ -19,4 +19,4 @@ def handler_serve(context: nuclio_sdk.Context, event: nuclio_sdk.Event):
     if phase == '5':
         return event.body.decode('utf-8') + " - postprocessed"
     # default response
-    return "Hello, from Nuclio :]"
+    return "Hello, from the function :]"

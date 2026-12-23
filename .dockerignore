@@ -1,16 +1,7 @@
 *
-!pkg
 !cmd
-!test
+!pkg
 !py
-
-!.bin
 
 !go.mod
 !go.sum
-
-pkg/dashboard/ui/node_modules
-pkg/dashboard/ui/dist
-
-**/Dockerfile
-**/Dockerfile.alpine

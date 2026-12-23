@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+# SPDX-License-Identifier: Apache-2.0
+
+version: 1
+name: text-service
+workload: {kind: python, handler: "text:handler", workers: 2}
+interfaces:
+  - kind: openinference
+    model_name: text
+    model_version: "1"
+    rest_port: 18082
+    grpc_port: 19082
+    input_tensors:
+      - name: text
+        datatype: BYTES
+        shape: [-1]
+    output_tensors:
+      - name: upper
+        datatype: BYTES
+        shape: [-1]
+      - name: length
+        datatype: INT32
+        shape: [-1]
+      - name: sha256
+        datatype: BYTES
+        shape: [-1]
+# each example has its own health port, so that they run side by side
+health: {address: "127.0.0.1:18182"}

@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+# SPDX-License-Identifier: Apache-2.0
+
+version: 1
+name: tensor-echo
+workload: {kind: python, handler: "echo:handler", workers: 2}
+interfaces:
+  - kind: openinference
+    model_name: echo
+    model_version: "1"
+    rest_port: 18080
+    grpc_port: 19080
+    # The echo accepts any tensor: -1 marks a variable dimension.
+    input_tensors:
+      - name: x
+        datatype: FP32
+        shape: [-1]
+    output_tensors:
+      - name: x
+        datatype: FP32
+        shape: [-1]
+# each example has its own health port, so that they run side by side
+health: {address: "127.0.0.1:18180"}

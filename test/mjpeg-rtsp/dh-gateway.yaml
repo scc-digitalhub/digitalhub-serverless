@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
 # SPDX-License-Identifier: Apache-2.0
 
-# The mjpeg-rtsp scenario under the gateway: frames of an MJPEG stream to the
+# The mjpeg-rtsp scenario: frames of an MJPEG stream to the
 # function, what it returns served as RTSP video on rtsp://localhost:7554/processed.
 version: 1
 name: mjpeg-to-rtsp

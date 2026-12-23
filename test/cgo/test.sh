@@ -6,11 +6,11 @@
 # Builds the gateway with everything it does through cgo and tests it: the TVM
 # workload against the real runtime and compiled models, the H.264 decoder,
 # and the whole end-to-end suite against that executable. It runs in the image
-# of Dockerfile.gateway-cgo, with the repository at /src (test/cgo/README.md).
+# of Dockerfile.cgo, with the repository at /src (test/cgo/README.md).
 set -eu
 
-: "${TVM_VERSION:?run this in the image of Dockerfile.gateway-cgo}"
-: "${TVM_GIT_COMMIT:?run this in the image of Dockerfile.gateway-cgo}"
+: "${TVM_VERSION:?run this in the image of Dockerfile.cgo}"
+: "${TVM_GIT_COMMIT:?run this in the image of Dockerfile.cgo}"
 
 # the image is built for one TVM release: the one this source pins
 if ! grep -qF "\"tvm_commit\": \"$TVM_GIT_COMMIT\"" images/tvm/release-images.json; then

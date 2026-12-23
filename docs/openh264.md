@@ -19,8 +19,8 @@ No published image contains an H.264 decoder:
 
 | Image | Gateway | `media_type: video` |
 |---|---|---|
-| layer (`Dockerfile.gateway-layer`) | static binary | refused at startup |
-| full (`Dockerfile.gateway-handler`), default build | static binary | refused at startup |
+| layer (`Dockerfile.layer`) | static binary | refused at startup |
+| full (`Dockerfile.handler`), default build | static binary | refused at startup |
 | TVM (`images/tvm`) | built with cgo for TVM only | refused at startup |
 
 A gateway without the decoder refuses the configuration with exit code 125 and a message
@@ -53,9 +53,9 @@ video needed a build with the `openh264` tag on a machine that had the library.
 
 ## An image with video
 
-`Dockerfile.gateway-handler` takes a build argument:
+`Dockerfile.handler` takes a build argument:
 
-    docker build -f Dockerfile.gateway-handler --build-arg WITH_OPENH264=true -t my-registry/dh-handler:video .
+    docker build -f Dockerfile.handler --build-arg WITH_OPENH264=true -t my-registry/dh-handler:video .
 
 With it the gateway is built with cgo and the `openh264` tag, and the OpenH264 package of
 the image's Debian release is installed. The image carries the label
@@ -80,7 +80,7 @@ Debian and Ubuntu, Homebrew's `openh264` on macOS) and the library where it runs
 
 ## The test image
 
-`Dockerfile.gateway-cgo` installs the distribution's OpenH264 so that the decoder is
+`Dockerfile.cgo` installs the distribution's OpenH264 so that the decoder is
 tested, on a laptop and in CI ([test/cgo](../test/cgo/README.md)). It is a development
 tool: the workflow builds it on the runner and keeps its layers in the workflow cache.
 It is not pushed to a registry, and should not be.

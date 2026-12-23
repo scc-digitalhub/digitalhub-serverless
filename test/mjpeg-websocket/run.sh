@@ -1,14 +1,18 @@
 #!/bin/bash
+# Runs this scenario under the gateway (cmd/dhgateway). From the repository
+# root:
+#
+#     sh ./test/mjpeg-websocket/run.sh
+#
+# The function runs with the python3 of PATH, or with the interpreter that
+# DH_PYTHON names; it needs the packages test_handler.py imports and nothing
+# else.
 
 # get current dir. Should be project root
 CURRENT_DIR=$(pwd)
 
-# set PYTHONPATH
-export PYTHONPATH=$CURRENT_DIR/test/mjpeg-websocket
+# the function, and the worker package of this repository
+export PYTHONPATH=$CURRENT_DIR/test/mjpeg-websocket:$CURRENT_DIR/py${PYTHONPATH:+:$PYTHONPATH}
 echo "PYTHONPATH: $PYTHONPATH"
 
-# set NUCLIO_PYTHON_WRAPPER_PATH
-export NUCLIO_PYTHON_WRAPPER_PATH=$CURRENT_DIR/test/nuclio-wrapper/_nuclio_wrapper.py
-echo "NUCLIO_PYTHON_WRAPPER_PATH: $NUCLIO_PYTHON_WRAPPER_PATH"
-
-go run ./cmd/processor --config=${CURRENT_DIR}/test/mjpeg-websocket/mjpeg-websocket-processor.yaml
+go run ./cmd/dhgateway run --config ${CURRENT_DIR}/test/mjpeg-websocket/dh-gateway.yaml

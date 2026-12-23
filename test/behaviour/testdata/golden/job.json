@@ -16,7 +16,7 @@
     "output": "{\"body\": \"{\\\"text\\\": \\\"job input\\\"}\", \"body_type\": \"bytes\", \"greeting\": \"set by init_context\", \"handler\": \"returns_none\", \"trigger_kind\": \"job\"}"
   },
   "status-201": {
-    "exit_code": 1,
+    "exit_code": 0,
     "output": "{\"body\": \"{\\\"text\\\": \\\"job input\\\"}\", \"body_type\": \"bytes\", \"greeting\": \"set by init_context\", \"handler\": \"status_201\", \"trigger_kind\": \"job\"}"
   },
   "status-500": {

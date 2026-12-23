@@ -3,11 +3,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-import nuclio_sdk
 import json
 import numpy as np
 
-def handler(context: nuclio_sdk.Context, event: nuclio_sdk.Event):
+def handler(context, event):
     """
     Handler for OpenInference requests.
     Processes inference requests and returns predictions.

@@ -11,27 +11,24 @@ This test demonstrates the integration between MJPEG trigger and RTSP sink. It r
 
 ## Prerequisites
 
-- Python 3.x with nuclio-sdk
+- Python 3.x; the function needs nothing installed
 - No external dependencies required (RTSP server uses native Go implementation)
 
 ## Configuration
 
-The configuration is defined in `mjpeg-rtsp-processor.yaml`:
+The configuration is defined in `dh-gateway.yaml`:
 
 ```yaml
-triggers:
-  mjpeg:
-    kind: mjpeg
-    attributes:
-      url: "http://77.222.181.11:8080/mjpg/video.mjpg"  # Source MJPEG stream
-      processing_factor: 1  # Process every frame
-      sink:
-        kind: rtsp
-        attributes:
-          port: 8554        # RTSP server port (default: 8554)
-          path: "/processed"  # Stream path
-          type: "video"     # Stream type (video or audio)
-    maxWorkers: 4
+# The mjpeg-rtsp scenario: frames of an MJPEG stream to the
+# function, what it returns served as RTSP video on rtsp://localhost:7554/processed.
+version: 1
+name: mjpeg-to-rtsp
+workload: {kind: python, handler: "test_handler:handler_serve", workers: 4}
+interfaces:
+  - kind: mjpeg
+    url: "http://77.222.181.11:8080/mjpg/video.mjpg"
+    processing_factor: 1
+    sink: {kind: rtsp, port: 7554, path: /processed, type: video}
 ```
 
 ## Running the Test
@@ -41,13 +38,13 @@ triggers:
    sh ./test/mjpeg-rtsp/run.sh
    ```
 
-3. The processor will:
+3. The gateway will:
    - Connect to the MJPEG stream at the configured URL
-   - Start FFmpeg in RTSP server mode (listening for connections)
+   - Start the RTSP sink (it listens for connections)
    - Process frames through the Python handler
    - Stream output to connected RTSP clients
 
-4. **Important**: The RTSP server starts immediately and waits for clients to connect. After starting the processor, connect with a player like VLC or ffplay:
+4. **Important**: The RTSP server starts immediately and waits for clients to connect. After starting the gateway, connect with a player like VLC or ffplay:
    ```bash
    ffplay rtsp://localhost:7554/processed
    
@@ -79,7 +76,7 @@ You can customize the handler to:
 ### RTSP stream not working / Connection refused
 - The RTSP server uses native Go implementation (gortsplib)
 - Check if port 7554 is available (or the port you configured)
-- Verify the RTSP server started (check processor logs for "Starting RTSP sink")
+- Verify the RTSP server started (check the gateway logs for "Starting RTSP sink")
 - Try a different RTSP client (ffplay, VLC, mpv)
 - Make sure to use `rtsp://localhost:7554/processed` (match the configured port and path)
 
@@ -104,6 +101,6 @@ The native Go RTSP implementation:
 
 ## Files
 
-- `run.sh` - Script to start the processor
-- `mjpeg-rtsp-processor.yaml` - Function configuration
+- `run.sh` - Script to start the gateway
+- `dh-gateway.yaml` - Configuration of the gateway
 - `test_handler.py` - Python handler implementing frame processing

@@ -1,0 +1,63 @@
+# Tests of the serverless gateway and of its Python worker, without cgo: the
+# TVM workload and the H.264 decoder are tested by gateway-cgo-tests.yml.
+name: Test gateway
+
+on:
+  pull_request:
+    paths:
+      - "**/*.go"
+      - "**/*.proto"
+      - "**/testdata/**"
+      - "py/**"
+      - "test/behaviour/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/gateway-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "**/*.go"
+      - "**/*.proto"
+      - "**/testdata/**"
+      - "py/**"
+      - "test/behaviour/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/gateway-tests.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      # the worker needs nothing installed; pytest runs its own tests and numpy
+      # the tensor tests that use it
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the test packages of the Python worker
+        run: python -m pip install pytest numpy
+      - name: Vet
+        run: go vet ./cmd/... ./pkg/... ./test/...
+      - name: Test the gateway
+        run: DH_TEST_PYTHON="$(command -v python)" go test -race ./cmd/dhgateway/ ./pkg/...
+      - name: Test the Python worker
+        working-directory: py
+        run: python -m pytest -q tests
+      - name: Test the behaviour of the handler API
+        run: DH_TEST_PYTHON="$(command -v python)" go test ./test/behaviour/

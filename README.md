@@ -3,260 +3,412 @@
 [![license](https://img.shields.io/badge/license-Apache%202.0-blue)](https://github.com/scc-digitalhub/digitalhub-core/LICENSE) ![GitHub Release](https://img.shields.io/github/v/release/scc-digitalhub/digitalhub-serverless)
 ![Status](https://img.shields.io/badge/status-stable-gold)
 
-Nuclio "Serverless"-based framework for Job/serverless executions compatible with DH Core. The product is a set of python images that can be used to run 
-- serverless jobs in a Kubernetes cluster (``job`` trigger).
-- functions as APIs in a Kubernetes cluster (based on Nuclio ``http`` trigger).
-- traffic processing tasks as extensions (``ext_proc``) to Envoy proxy as a service sidecar or standalone.
+A gateway that puts a function, or a compiled model, behind the protocols DigitalHub Core
+exposes it with. The product is a set of images used to run
 
-## Triggers
+- serverless jobs in a Kubernetes cluster (`job` interface),
+- functions as APIs (`http` interface),
+- model servers over the Open Inference Protocol v2 (`openinference` interface),
+- traffic processing tasks as extensions (`ext_proc`) to an Envoy proxy (`extproc` interface),
+- functions over live media and message streams (`websocket`, `rtsp`, `mjpeg` interfaces, with sinks).
 
-- ``http`` - HTTP trigger
-- ``job`` - Job trigger
-- ``websocket`` - WebSocket trigger
-- ``extproc`` - Envoy proxy ExtProc trigger
-- ``openinference`` - Open Inference v2 protocol trigger
-- ``rtsp`` - RTSP trigger for audio (LPCM) and video content (MJPEG, H264)
-- ``mjpeg`` - MJPEG trigger
+The gateway is one Go binary, `dhgateway`. It starts the Python function in worker
+processes, turns what arrives on an interface into events for it, and adds what every
+service needs: health and readiness, limits and timeouts, OpenTelemetry traces and
+metrics, structured logs, a clean stop. The [design document](docs/design/serverless-gateway.md)
+describes it in full; this page is the reference for using it.
 
-### Job Trigger Configuration
+## Quick start
 
-Trigger of type ``job`` extends the family of available triggers with the possibility to execute the container just ones with the predefined
-event defined in the trigger specification.  
-
-### Extproc Trigger Configuration
-
-Trigger of type ``extproc`` extends the family of available triggers with the functionality to handle envoy extProc message processing. See the corresponding
-[Envoy Proxy Specification](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter) for details of the integration configuration.
-
-When exposed, the Envoy proxy ``ProcessingRequest`` messages are handled by the specified runtime implementation. Based on the processor pattern, the 
-handler processes and transforms the incoming request, the outgoing response, or even controls whether the processing may be interrupted. More specifically, the
-following scenarios are available:
-
-- ``preprocessor`` handler: receives the Event object representing the incoming HTTP message (with URL, body, headers, etc) and returns the modified object to be passed to the upstream service.  If response with Status > 0 is returned, it is sent as immediate response. In case of processing error, an error is returned as immediate response.
-- ``postprocessor`` handler: receives the Event object representing the outgoing HTTP message (with URL, body, headers, etc) and returns the modified object to be passed to the client. If response with Status > 0 is returned, it is sent as  response with that status. In case of processing error, an error is returned as immediate response. 
-- ``observeprocessor`` handler: receives both the request and response objects and may perform some processing of that without, however, altering the flow. In fact, the execution of observe processor should be considered asynchronous and its results are ignored.
-- ``wrapprocessor`` handler: receives both the request and response objects and may perform some processing of ther messages. If upon request event it is necesary to prevent the propagation to the upstream service, the wrap processor should return the result as ``nuclio.Response`` with status > 0.. 
-
-In order to see which processing phase is engaged, the request object is equipped with the ``processing-phase`` header with the following values:
-
-- process request headers: 1
-- process request body: 2
-- process response headers: 4
-- process response body: 5
-
-The trigger configuration is defined as follows:
-
-```yaml
-    myextproctrigger:
-      kind: extproc
-      attributes:
-        type: wrapprocessor                        
-        port: 5051                                 
-        gracefulShutdownTimeout: 15
-        maxConcurrentStreams: 100
-        processingOptions:
-          logStream: false
-          logPhases: false
-          requestIdHeaderName: x-request-id
-          bufferStreamedBodies: false
-          perRequestBodyBufferBytes: 102400
-          decompressBodies: true
-      maxWorkers: 4  
-      ...
-```
-
-where 
-
-- ``type`` defines the processing pattern (required)
-- ``port`` defines the gRPC port to expose (required)
-- ``gracefulShutdownTimeout`` timeout for the processor shutdown (15 sec)
-- ``maxConcurrentStreams`` for the gRPC server (100)
-- ``logStream`` and ``logPhases`` define whether to log the processing information for debugging (false)
-- ``requestIdHeaderName`` the name of the request id header as defined by the Envoy proxy (x-request-id)
-- ``bufferStreamedBodies`` whether streamed body should be bufffered with ``perRequestBodyBufferBytes`` specifying the buffer size (false, 0)
-
-- ``decompressBodies`` whether to decompress body for processing (true)
-
-#### Testing
-
-To test the extproc functionality, it is possible to use the [Docker compose application](test/extproc/envoy-compose/docker-compose.yaml) including the Envoy proxy with the predefined [configuration](test/extproc/envoy-compose/envoy.yaml) and a simple upstream service. The Envoy configuration handles all the traffic with the
-extproc gRPC server outside of the compose (``host.docker.internal``, port 5051).
-
-To run / debug the extproc processor, run the predefined script: [test/extproc/run.sh](test/extproc/run.sh). The application relies on a Python runtime and therefore expects a preconfigured Python runtime with the Nuclio python SDK installed.
-
-Once you have the docker container and the application running, you can test it with the following curl command:
-```bash
-curl localhost:8080/resource -X POST -H 'Content-type: text/plain' -d 'hello' -s -vvv
-```
-
-### HTTP Trigger Configuration
-
-Trigger of type `http` exposes REST endpoints and is the most common way to serve APIs and lightweight inference endpoints.
-
-Configuration example:
-
-```yaml
-triggers:
-  myhttp:
-    kind: http
-    attributes:
-      port: 8080
-    maxWorkers: 4
-```
-
-Handler function:
+A function and its configuration:
 
 ```python
+# handler.py
+def init_context(context):          # optional, once per worker process
+    context.greeting = "hello"
+
 def handler(context, event):
-    # event.body contains request body
-    return context.Response(body='ok', status_code=200)
+    context.logger.info_with("called", path=event.path)
+    return {"greeting": context.greeting, "you_sent": event.body}
 ```
 
-Testing:
+```yaml
+# dh-gateway.yaml
+version: 1
+workload: {kind: python, handler: "handler:handler", workers: 1}
+interfaces:
+  - {kind: http, port: 8080}
+```
+
+Run it from a checkout, with the function's directory and the worker package of this
+repository on `PYTHONPATH`:
+
+```bash
+PYTHONPATH=$PWD:$PWD/py go run ./cmd/dhgateway run --config dh-gateway.yaml
+curl localhost:8080/anything -H 'Content-Type: application/json' -d '{"a": 1}'
+curl localhost:8082/ready
+```
+
+In the images the gateway is the container command and reads `/etc/dh/dh-gateway.yaml`.
+
+| Command | Use |
+|---|---|
+| `dhgateway run [--config <file>]` | run. The file is given by the flag, else by `DH_CONFIG`, else it is `/etc/dh/dh-gateway.yaml` |
+| `dhgateway validate --config <file>` | check a configuration without starting anything; exit 0 or 125 |
+| `dhgateway healthcheck` | ask the local health endpoint; exit 0 or 1 (Docker `HEALTHCHECK`) |
+| `dhgateway version` | version and build tags |
+
+## Configuration
+
+One YAML file. Its schema is [pkg/config/dh-gateway.schema.json](pkg/config/dh-gateway.schema.json),
+with valid and invalid examples in [pkg/config/testdata](pkg/config/testdata); unknown keys
+and unsupported combinations are refused at startup with exit code 125.
+
+```yaml
+version: 1
+name: my-function                 # optional; the default OpenTelemetry service name
+
+workload:
+  kind: python                    # python, command (jobs) or tvm
+  handler: handler:handler        # module:function
+  workers: 1                      # Python processes
+  concurrency: 1                  # calls in flight in each process (async handlers)
+  queueTimeout: 10s               # how long a call waits for a free worker; then 503
+  timeout: 0s                     # per call; 0 for none
+  initTimeout: 0s                 # for init_context; 0 for none
+  prepare: {command: ["/bin/bash", "prepare.sh"]}   # run once before the workers start
+
+interfaces:
+  - kind: http                    # job, http, openinference, extproc, websocket, rtsp, mjpeg
+    name: api                     # optional; the default is the kind
+    port: 8080                    # the attributes of the kind sit next to it
+
+health: {address: ":8082"}
+metrics: {prometheus: false}      # true adds GET /metrics on the health port
+log: {level: info, accessLog: false}
+drainTimeout: 20s
+```
+
+The attributes of an interface, and of its sink, are written next to `kind`: there is no
+`attributes:` level. A workload of kind `tvm` serves a compiled model without Python; see
+the [TVM runtime guide](pkg/workload/tvm/README.md).
+
+Environment overrides: `DH_CONFIG`, `DH_HANDLER`, `DH_HTTP_PORT`, `DH_WORKERS`,
+`DH_HEALTH_ADDR`, `DH_LOG_LEVEL`, `DH_METRICS_PROMETHEUS`, `DH_PYTHON` (the interpreter of
+the workers). With no configuration file and `DH_HANDLER` set, the gateway serves that
+handler on an `http` interface.
+
+## Python handler API
+
+- `init_context(context)` is optional and runs once in each worker process.
+- `handler(context, event)` can be `def` or `async def`.
+- The worker package, `dhserverless`, uses only the standard library: nothing is
+  installed for it.
+
+| Object | Members |
+|---|---|
+| `context` | `logger.{debug,info,warn,warning,error}` and their `*_with(msg, **fields)` forms, `Response`, `user_data`, `worker_id` (a string, `"0"` for the first worker), and what `init_context` sets |
+| `event` | `id`, `trigger.{kind,name}`, `method`, `path`, `url`, `headers`, `fields` (a dictionary), `content_type`, `body`, `size`, `timestamp`, `get_header()` |
+| `event.body` | `bytes`; `None` for a request without a body; the decoded value when the content type is exactly `application/json` and the body parses |
+| return value | `str` → 200 `text/plain`; `dict` or `list` → 200 `application/json`; `(status, body)`; `context.Response(body, headers, content_type, status_code)`; `bytes` → 200 `text/plain`; a generator → a streamed response; an exception → 500 with the message and the traceback |
+
+These rules are pinned by [test/behaviour](test/behaviour/README.md).
+
+## Interfaces
+
+- `job` - run the function once and exit
+- `http` - arbitrary HTTP requests
+- `openinference` - Open Inference Protocol v2, REST and gRPC
+- `extproc` - Envoy external processor
+- `websocket` - WebSocket server
+- `rtsp` - reads an RTSP stream: audio (linear PCM) or video (H.264)
+- `mjpeg` - reads an MJPEG stream
+
+`job` stands alone; the others can be combined in one gateway, in front of the same
+function.
+
+### Job
+
+The gateway starts the function, calls the handler once and exits with the result: there
+is no listener and no request.
+
+```yaml
+version: 1
+workload: {kind: python, handler: "handler:handler"}
+interfaces:
+  - kind: job
+    timeout: 1h                   # optional; the job is stopped and exits with 124 after it
+    input: {"text": "hello"}      # optional; event.body of the one call. Or inputFile: <path>
+```
+
+A workload of kind `command` runs any command to completion in place of a Python handler
+(`workload: {kind: command, command: ["/app/job", "--once"]}`).
+
+| Exit code | Meaning |
+|---|---|
+| 0 | the handler returned |
+| 1 | the handler raised, or returned a status outside 2xx |
+| 2 | the import or `init_context` failed |
+| 124 | the `timeout` of the job was exceeded |
+| 125 | the configuration is invalid |
+| 126 | the prepare step failed, or the workload could not be started |
+| 128 + n | the workload was killed by signal n |
+
+### HTTP
+
+Every request, whatever its method and path, is one event; the answer of the handler is
+the response.
+
+```yaml
+interfaces:
+  - kind: http
+    port: 8080                    # default 8080
+    maxBodySize: 4Mi              # default 4Mi; a larger body is answered 413
+```
+
+Query parameters are in `event.fields`. A request that finds no free worker within
+`queueTimeout` is answered 503. An error produced by the gateway itself, as opposed to
+one the function returned, carries the header `X-DH-Gateway-Error` with `busy`,
+`timeout`, `upstream`, `shutdown` or `too_large`.
 
 ```bash
 curl http://localhost:8080/ -X POST -d 'hello'
 ```
 
-### WebSocket Trigger Configuration
+### Extproc
 
-Trigger of type `websocket` accepts websocket connections and forwards messages to the function handler. Useful for real-time bidirectional communication (streams, control channels).
+The `extproc` interface handles the messages of Envoy's external processing filter. See
+the [Envoy Proxy Specification](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter)
+for the configuration of the filter.
 
-Configuration example:
+The handler processes and transforms the incoming request, the outgoing response, or
+decides that the exchange stops. The scenarios, selected by `type`:
+
+- `preprocessor`: receives the event of the incoming HTTP message (URL, body, headers) and returns the modified message for the upstream service. A response with a status above 0 is sent to the client at once, and so is an error.
+- `postprocessor`: receives the event of the outgoing HTTP message and returns the modified message for the client. A response with a status above 0 is sent with that status.
+- `observeprocessor`: receives both messages and may process them without altering the flow. Its results are ignored.
+- `wrapprocessor`: receives both messages and may change them. To keep a request from reaching the upstream service, it returns a `context.Response` with a status above 0.
+
+The phase of the exchange is in the `processing-phase` header of the event:
+
+- request headers: 1
+- request body: 2
+- response headers: 4
+- response body: 5
+
+Header values of an `extproc` event are `bytes`.
 
 ```yaml
-triggers:
-  myws:
-    kind: websocket
-    attributes:
-      port: 8080
-    maxWorkers: 4
+interfaces:
+  - kind: extproc
+    type: wrapprocessor
+    port: 5051
+    gracefulShutdownTimeout: 15
+    maxConcurrentStreams: 100
+    processingOptions:
+      logStream: false
+      logPhases: false
+      requestIdHeaderName: x-request-id
+      bufferStreamedBodies: false
+      perRequestBodyBufferBytes: 102400
+      decompressBodies: true
 ```
 
-Handler behavior:
+- `type` the processing pattern (required)
+- `port` the gRPC port (required)
+- `gracefulShutdownTimeout` seconds the open streams are given at shutdown (15)
+- `maxConcurrentStreams` of the gRPC server (100)
+- `logStream`, `logPhases` log the processing, for debugging (false)
+- `requestIdHeaderName` the request id header of the proxy (`x-request-id`)
+- `bufferStreamedBodies` whether a streamed body is buffered, up to `perRequestBodyBufferBytes` (false, 0)
+- `decompressBodies` whether a body is decompressed for the function (true)
 
-- On connection the handler may receive connection events
-- Received messages are delivered as events to the handler
-- Handler can return responses which are sent back to the client
+`processingOptions`, when given, replace the defaults as a whole: an option that is left
+out is off.
 
-Example handler (simplified):
+To try it, [test/extproc/envoy-compose](test/extproc/envoy-compose/docker-compose.yaml) has
+an Envoy proxy with a [configuration](test/extproc/envoy-compose/envoy.yaml) that sends
+all traffic to an external processor on the host (`host.docker.internal`, port 5051) and
+a simple upstream service. [test/extproc/run.sh](test/extproc/run.sh) runs the processor:
+
+```bash
+curl localhost:8080/resource -X POST -H 'Content-type: text/plain' -d 'hello' -s -vvv
+```
+
+### WebSocket
+
+Clients connect to `/ws` and send messages. At every `processing_interval` the function is
+given what a client sent since the last time, and its answer goes back to that client as
+one message: text when the body is UTF-8, binary otherwise.
+
+```yaml
+interfaces:
+  - kind: websocket
+    websocket_addr: ":9001"       # required
+    processing_interval: 2000     # milliseconds; default 2000
+    is_stream: false              # default false
+    chunk_bytes: 160000           # stream mode; default 160000
+    max_bytes: 1440000            # stream mode; default 1440000
+    trim_bytes: 1120000           # stream mode; default 1120000
+    max_clients: 4                # default: the calls the workload takes (workers × concurrency)
+```
+
+- Without `is_stream` each message stands for itself, and the function is given the
+  latest one of the interval.
+- With `is_stream` what a client sends is one stream of bytes, such as audio samples. The
+  stream is taken in chunks of `chunk_bytes`; the function is given the latest window, of
+  at most `max_bytes` (the oldest `trim_bytes` are dropped when it is over), whenever a
+  new chunk arrived.
+- Each client has its own window. `event.fields["connection"]` names the client.
+- One client more than `max_clients` is answered 503. A client that answers no ping loses
+  its place.
 
 ```python
 def handler(context, event):
-    msg = event.body.decode('utf-8')
-    # echo
-    return context.Response(body=msg, status_code=200)
+    return "ACK: " + event.body.decode("utf-8")
 ```
 
-Testing (ws client):
+### RTSP
 
-```bash
-websocat ws://localhost:8080/
-```
-
-### RTSP Trigger Configuration
-
-Trigger of type `rtsp` enables receiving and streaming media over RTSP, commonly used for camera feeds and audio streams. It integrates with sinks to re-stream or forward processed media.
-
-Configuration example:
+The gateway connects to an RTSP stream, as a client of the camera or media server, and at
+every `processing_interval` gives the function what arrived: the latest window of audio,
+or the latest frame of video as a JPEG. What the function returns goes to the sink.
 
 ```yaml
-triggers:
-  myrtsp:
-    kind: rtsp
-    attributes:
-      url: "rtsp://camera.local:8554/stream"
-    maxWorkers: 4
+interfaces:
+  - kind: rtsp
+    rtsp_url: rtsp://camera.local:8554/stream   # required
+    media_type: audio             # audio (default) or video
+    processing_interval: 2000     # milliseconds; default 2000
+    chunk_bytes: 16000            # audio; default 16000
+    max_bytes: 1440000            # audio; default 1440000
+    trim_bytes: 1120000           # audio; default 1120000
+    sink: {kind: webhook, url: "http://consumer:9000/results"}
 ```
 
-Event structure: frames or audio packets depending on stream type. Handler receives binary payloads with metadata fields such as `timestamp` and `frame_num`.
+- Audio: linear PCM, given little-endian; the window works as in the stream mode of
+  `websocket`. `event.fields` has `sample_rate`, `channels` and `bit_depth`.
+- Video: H.264, given as `image/jpeg` with `width` and `height` in `event.fields`. It
+  needs a gateway built with the `openh264` tag and the OpenH264 library, which the
+  published images do not have: see [H.264 video and OpenH264](docs/openh264.md).
+- A stream that ends, stalls or cannot be reached is connected to again after 5 s.
 
-H.264 video needs a build with the `openh264` tag and the OpenH264 library, which the published images do not have: see [H.264 video and OpenH264](docs/openh264.md).
+### MJPEG
 
-Testing:
+The gateway connects to a Motion JPEG stream over HTTP, extracts its frames and gives them
+to the function. Use cases: video analytics, surveillance, quality control, traffic or
+retail analytics on camera feeds.
+
+```yaml
+interfaces:
+  - kind: mjpeg
+    url: "http://camera.example.com:8080/stream.mjpg"   # required
+    processing_factor: 1          # give the function one frame in N; default 1
+    idle_timeout: 30              # seconds without a frame before reconnecting; default 30, 0 for never
+    sink: {kind: rtsp, port: 8554, path: /processed, type: video}
+```
+
+The event of a frame:
+
+- **Body**: the JPEG image (bytes), content type `image/jpeg`
+- **Fields**: `frame_num` (counted over all frames), `url`, `timestamp`
+
+```python
+import cv2
+import numpy as np
+
+def handler(context, event):
+    image = cv2.imdecode(np.frombuffer(event.body, np.uint8), cv2.IMREAD_COLOR)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    context.logger.info_with("frame", number=event.fields["frame_num"])
+    _, encoded = cv2.imencode(".jpg", gray)
+    return context.Response(body=encoded.tobytes(), content_type="image/jpeg", status_code=200)
+```
+
+### How live sources are processed
+
+`rtsp`, `mjpeg` and `websocket` never make their source wait for the function:
+
+- As many items are with the function at the same time as it takes calls
+  (`workers × concurrency`); their answers reach the sink in the order of the items.
+- An item that arrives while all workers are busy waits in a slot of one, and a newer
+  item replaces it. A function that is slower than its camera is given the latest frame,
+  not an old one; the replaced frames are counted in the metric `dh.events.dropped`.
+- An answer goes to the sink when its status is below 400 and it has a body.
+- The address of a stream is given without its password, in events, logs and telemetry.
+
+### Sinks
+
+`rtsp` and `mjpeg` take a `sink`, where the answers of the function go.
+
+| Kind | What it does | Attributes (defaults) |
+|---|---|---|
+| `mjpeg` | serves each answer as a frame of an MJPEG stream | `port` (8081), `path` (`/stream`), `boundary` (`frame`) |
+| `rtsp` | serves the answers over RTSP: JPEG frames as MJPEG video, or 16-bit little-endian PCM as audio | `port` (8554), `path` (`/stream`), `type` `video` or `audio` (`video`), `sample_rate` (16000), `channels` (1), `rtp_port` (8000; even; 0 for TCP only) |
+| `websocket` | sends each answer as a message on a connection it opens, and reopens | `url` (required), `messageType` `binary` or `text` (`binary`), `timeout` seconds (10) |
+| `webhook` | sends each answer as the body of an HTTP request | `url` (required), `method` (`POST`), `headers`, `timeout` seconds (10), `maxRetries` (3), `retryDelay` seconds (1) |
 
 ```bash
-# Start processor and connect a client (e.g. ffplay)
-ffplay rtsp://localhost:8554/stream
+# with an rtsp sink on port 8554 and path /processed
+ffplay rtsp://localhost:8554/processed
 ```
 
-### OpenInference Trigger Configuration
+[test/](test/README.md) has a scenario for each combination: `test/mjpeg`,
+`test/mjpeg-rtsp`, `test/mjpeg-webhook`, `test/mjpeg-websocket`, `test/rtsp_audio-webhook`,
+`test/rtsp_video-webhook`, `test/websocket_discrete`, `test/websocket_stream`.
 
-Trigger of type ``openinference`` extends the family of available triggers with the functionality to serve machine learning models using the [OpenInference protocol](https://github.com/openmodelio/openinference). This trigger provides standardized REST and gRPC endpoints compatible with inference serving frameworks like NVIDIA Triton, KServe, and other OpenInference-compliant systems.
+### OpenInference
 
-The trigger exposes the following endpoints:
+The `openinference` interface serves a model with the
+[Open Inference Protocol v2](https://github.com/kserve/open-inference-protocol),
+over REST and gRPC, compatible with NVIDIA Triton, KServe and other clients of the
+protocol.
 
-#### REST Endpoints (HTTP/JSON)
+#### REST endpoints
 
-- `GET /v2/health/live` - Server liveness check
-- `GET /v2/health/ready` - Server readiness check
-- `GET /v2/models/{model_name}/versions/{version}/ready` - Model readiness check
-- `GET /v2/models/{model_name}/versions/{version}` - Model metadata (inputs/outputs schema)
-- `POST /v2/models/{model_name}/versions/{version}/infer` - Perform inference
+- `GET /v2/health/live` - server liveness
+- `GET /v2/health/ready` - server readiness
+- `GET /v2/models/{model_name}/versions/{version}/ready` - model readiness
+- `GET /v2/models/{model_name}/versions/{version}` - model metadata (inputs and outputs)
+- `POST /v2/models/{model_name}/versions/{version}/infer` - inference
 
-#### gRPC Endpoints
+The `/versions/{version}` part can be left out.
 
-The trigger implements the `GRPCInferenceService` from the OpenInference protocol specification:
+#### gRPC
 
-- `ServerLive` - Server liveness check
-- `ServerReady` - Server readiness check  
-- `ModelReady` - Model readiness check
-- `ServerMetadata` - Server metadata
-- `ModelMetadata` - Model metadata with tensor definitions
-- `ModelInfer` - Perform inference
+The `GRPCInferenceService` of the protocol: `ServerLive`, `ServerReady`, `ModelReady`,
+`ServerMetadata`, `ModelMetadata`, `ModelInfer`.
 
 #### Configuration
 
-The trigger configuration is defined as follows:
-
 ```yaml
-triggers:
-  myopeninferencetrigger:
-    kind: openinference
-    attributes:
-      model_name: my-model              # Model name (default: "model")
-      model_version: "1.0"               # Model version (default: "1")
-      rest_port: 8080                    # REST API port (default: 8080)
-      grpc_port: 9000                    # gRPC port (default: 9000)
-      enable_rest: true                  # Enable REST endpoints (default: true)
-      enable_grpc: true                  # Enable gRPC endpoints (default: true)
-      input_tensors:                     # Input tensor definitions
-        - name: input
-          datatype: FP32
-          shape: [1, 3, 224, 224]
-      output_tensors:                    # Output tensor definitions
-        - name: output
-          datatype: FP32
-          shape: [1, 1000]
-    maxWorkers: 4
+interfaces:
+  - kind: openinference
+    model_name: my-model              # default "model"
+    model_version: "1.0"              # default "1"
+    rest_port: 8080                   # default 8080
+    grpc_port: 9000                   # default 9000
+    enable_rest: true                 # default true
+    enable_grpc: true                 # default true
+    input_tensors:                    # what the metadata endpoints advertise
+      - name: input
+        datatype: FP32
+        shape: [1, 3, 224, 224]
+    output_tensors:
+      - name: output
+        datatype: FP32
+        shape: [1, 1000]
 ```
 
-**Model signature.** The tensors above are what the trigger advertises on
-`GET /v2/models/<name>` and `ModelMetadata`. A runtime that knows its model's own
-signature can supply it instead, by implementing `TensorMetadataProvider`
-(`ModelTensors() (inputs, outputs []TensorDef)`); the trigger prefers it and falls back
-to this configuration otherwise, so runtimes that do not implement it are unaffected.
-The `tvm` runtime does implement it, reading `metadata.json` next to `model.so` — which
-is also how the quantization params of an int8 model reach the client without anyone
-declaring them by hand. Note the gRPC `ModelMetadata` cannot carry those params: the
-generated v2 proto has no `parameters` field on `TensorMetadata`.
+**Model signature.** The tensors above are what the interface advertises on
+`GET /v2/models/<name>` and `ModelMetadata`; they are not enforced on requests to a
+function. A workload that knows the signature of its model supplies it instead: the
+`tvm` workload reads `metadata.json` next to `model.so`, which is also how the
+quantization parameters of an int8 model reach the client. Quantized tensors may declare
+`scale`, `zero_point` and `quantized_dimension`, published under the v2 `parameters` map;
+the gRPC `ModelMetadata` cannot carry them.
 
-A TVM scalar response includes an empty shape array (`"shape":[]`). For CPU and CUDA image selection, see the [TVM runtime guide](pkg/workload/tvm/README.md).
-
-**Configuration Parameters:**
-
-- `model_name` - Name of the model being served (required)
-- `model_version` - Version identifier for the model (default: "1")
-- `rest_port` - TCP port for REST API endpoints (default: 8080)
-- `grpc_port` - TCP port for gRPC service (default: 9000)
-- `enable_rest` - Enable REST API endpoints (default: true)
-- `enable_grpc` - Enable gRPC service (default: true)
-- `input_tensors` - Array of input tensor definitions with name, datatype, and shape.
-  Quantized models may add `scale`, `zero_point` and `quantized_dimension`, published to
-  clients under the v2 `parameters` map — see *Model signature* below.
-- `output_tensors` - Array of output tensor definitions with name, datatype, and shape
-
-**Supported Data Types:**
+**Supported data types:**
 
 `BOOL`, `UINT8`, `UINT16`, `UINT32`, `UINT64`, `INT8`, `INT16`, `INT32`, `INT64`, `FP16`, `BF16`, `FP32`, `FP64`, `BYTES`
 
@@ -270,14 +422,15 @@ The handler always sees tensors in the REST (JSON) form, whichever protocol the 
 
 - Requests are validated before the handler runs: the datatype must be supported, every element
   must fit it (e.g. `INT8` in -128..127), and the element count must match the shape.
-- `data` from gRPC clients is a flat, row-major array. From REST clients it is passed as sent,
-  flat or nested.
-- Output `data` may be flat or nested (e.g. `ndarray.tolist()`), or a single value for a scalar.
-  Each output needs a `datatype`. The `shape`, when given, must match the element count;
-  when omitted, it is inferred. Outputs that do not fit their datatype or shape fail the request
-  instead of reaching the client.
-- Non-finite floats may be written as `"NaN"`, `"Infinity"` and `"-Infinity"`, as nuclio's
-  JSON encoder does.
+- `data` from gRPC clients is a flat, row-major array, with floats written as floats. From
+  REST clients it is passed as sent, flat or nested.
+- Output `data` may be flat or nested (e.g. `ndarray.tolist()`), or a single value for a scalar;
+  nesting must be regular. Each output needs a `datatype`. The `shape`, when given, must match
+  the element count; when omitted, it is inferred. Outputs that do not fit their datatype or
+  shape fail the request instead of reaching the client.
+- Values that are not finite are the strings `"NaN"`, `"Infinity"` and `"-Infinity"` in the
+  JSON form. The bare words Python's `json` writes for them in an answer are accepted too.
+- numpy scalars and arrays are not JSON: answer `array.tolist()`.
 - `BYTES` elements are strings: plain text when the bytes are valid UTF-8, otherwise base64,
   marked by the tensor parameter `"content_type": "base64"`. To return binary `BYTES`,
   base64 them and set that parameter on the output tensor. gRPC clients receive the decoded
@@ -286,31 +439,25 @@ The handler always sees tensors in the REST (JSON) form, whichever protocol the 
   same status and the body `{"error": "<message>"}`; over gRPC with the matching status code.
   The message is the `error` field of a JSON body, or the body text.
 
-**Handler Function:**
+Section 6.7.3 of the [design](docs/design/serverless-gateway.md) has the complete rules.
 
-The handler function receives an event with the inference request and should return a response in the OpenInference format:
+**Handler function:**
 
 ```python
+import json
+
 def handler(context, event):
-    # Parse input tensors from event.body
-    request = json.loads(event.body)
+    request = event.body                      # the inference request, decoded
     inputs = request["inputs"]
-    
-    # Perform inference
+
     # ... your model inference code ...
-    
-    # Return output tensors
+
     return context.Response(
         body=json.dumps({
-            "model_name": request["model_name"],
-            "model_version": request["model_version"],
+            "model_name": event.headers["X-Model-Name"],
+            "model_version": event.headers["X-Model-Version"],
             "outputs": [
-                {
-                    "name": "output",
-                    "datatype": "FP32",
-                    "shape": [1, 1000],
-                    "data": output_data
-                }
+                {"name": "output", "datatype": "FP32", "shape": [1, 1000], "data": output_data}
             ]
         }),
         headers={},
@@ -321,286 +468,91 @@ def handler(context, event):
 
 #### Testing
 
-To test the OpenInference trigger functionality, use the test suite in the [test/openinference/](test/openinference/) directory. The test suite includes:
-
-- Python inference handler example
-- REST API test client with comprehensive test scenarios
-- gRPC client test examples
-- Sample configuration
-
-To run the test:
+[test/openinference/](test/openinference/README.md) has three example services and a pytest
+suite that tests them over REST, gRPC and Triton's clients:
 
 ```bash
-# Start the processor with the OpenInference trigger
+python -m pip install -r test/openinference/integration/requirements.txt
+python -m pytest test/openinference/integration
+```
+
+```bash
+# a single service by hand
 ./test/openinference/run.sh
 
-# In another terminal, run the REST API tests
-cd test/openinference
-python3 test_rest_client.py
-
-# Or run the gRPC tests
-python3 test_grpc_client.py
-```
-
-Example REST API test:
-
-```bash
-# Check server liveness
 curl http://localhost:8080/v2/health/live
-
-# Get model metadata
 curl http://localhost:8080/v2/models/test-model/versions/1.0
-
-# Perform inference
 curl -X POST http://localhost:8080/v2/models/test-model/versions/1.0/infer \
   -H "Content-Type: application/json" \
-  -d '{
-    "inputs": [{
-      "name": "input",
-      "datatype": "FP32",
-      "shape": [1, 3],
-      "data": [1.0, 2.0, 3.0]
-    }]
-  }'
+  -d '{"inputs": [{"name": "input", "datatype": "FP32", "shape": [1, 3], "data": [1.0, 2.0, 3.0]}]}'
 ```
 
-### MJPEG Trigger Configuration
+## Health, telemetry and logs
 
-Trigger of type ``mjpeg`` enables processing of frames from Motion JPEG (MJPEG) video streams in real-time. MJPEG is a video compression format where each frame is individually compressed as a JPEG image and is commonly used in IP cameras, webcams, and video surveillance systems.
+- **Health**, on port 8082: `GET /ready`, `GET /live` and `GET /startup` answer with the
+  readiness gates of the gateway, naming the one that is pending (the prepare step, the
+  start of the workers, `init_context`, the interfaces).
+- **Telemetry**: OpenTelemetry, configured only through the standard `OTEL_*` variables,
+  and off when no exporter is configured. One server span for each call, with the trace
+  context of the client honoured and passed on to the function; metrics for durations,
+  rejections and dropped media frames. `metrics.prometheus: true` adds a scrape endpoint,
+  `GET /metrics`, on the health port.
+- **Logs**: JSON lines on standard output, from the gateway and from `context.logger`,
+  with `trace_id` and `span_id` where there is a trace.
+- **Stop**: on SIGTERM the gateway stops accepting work, lets the calls in flight finish
+  within `drainTimeout`, stops the workers and exits.
 
-The MJPEG trigger connects to an MJPEG stream URL, extracts individual frames, and passes them to your function handler for processing. This enables use cases such as:
+## Images
 
-- **Video Analytics**: Real-time object detection, face recognition, motion detection
-- **Surveillance**: Monitor camera feeds for security events
-- **Quality Control**: Inspect manufacturing processes via camera feeds
-- **Traffic Monitoring**: Analyze traffic patterns from road cameras
-- **Retail Analytics**: Count customers, analyze behavior patterns
-
-### Configuration
-
-The trigger configuration is defined as follows:
-
-```yaml
-triggers:
-  mjpeg_stream:
-    kind: mjpeg
-    attributes:
-      url: "http://camera.example.com:8080/stream.mjpg"  # MJPEG stream URL (required)
-      processing_factor: 1                                # Frame sampling (default: 1)
-      sink:                                               # Optional sink configuration
-        kind: rtsp                                        # Sink type (rtsp, websocket, webhook, mjpeg)
-        attributes:
-          port: 8554
-          path: "/stream"
-    maxWorkers: 4
-```
-
-**Configuration Parameters:**
-
-- `url` - URL of the MJPEG stream to connect to (required)
-  - Example: `http://192.168.1.100:8080/video.mjpg`
-- `processing_factor` - Controls frame sampling to reduce processing load (default: 1)
-  - Value `1`: process every frame
-  - Value `2`: process every 2nd frame (50% frame drop)
-  - Value `5`: process every 5th frame (80% frame drop)
-  - Must be >= 1
-- `sink` - Optional sink configuration for output streaming (see Sink documentation)
-
-#### Event Structure
-
-When a frame is processed, the handler receives an event with:
-
-- **Body**: Raw JPEG image data (bytes)
-- **Content-Type**: `image/jpeg`
-- **Fields**:
-  - `frame_num`: Sequential frame number (int64)
-  - `url`: The source MJPEG stream URL
-  - `timestamp`: Frame capture timestamp
-
-#### Handler Function
-
-Example Python handler for processing MJPEG frames:
-
-```python
-def handler(context, event):
-    # Get the JPEG frame data
-    frame_data = event.body
-    
-    # Get frame metadata
-    frame_num = event.get_field("frame_num")
-    url = event.get_field("url")
-    
-    context.logger.info(f"Processing frame {frame_num} from {url}")
-    context.logger.info(f"Frame size: {len(frame_data)} bytes")
-    
-    # Process the frame (e.g., save, analyze with CV library)
-    # ...
-    
-    return context.Response(
-        body=frame_data,  # Return processed frame
-        content_type="image/jpeg",
-        status_code=200
-    )
-```
-
-Example handler with image processing using OpenCV:
-
-```python
-import cv2
-import numpy as np
-
-def handler(context, event):
-    # Decode JPEG frame
-    nparr = np.frombuffer(event.body, np.uint8)
-    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-    
-    # Perform image processing (e.g., face detection)
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    faces = face_cascade.detectMultiScale(gray, 1.1, 4)
-    
-    # Draw rectangles around faces
-    for (x, y, w, h) in faces:
-        cv2.rectangle(img, (x, y), (x+w, y+h), (255, 0, 0), 2)
-    
-    frame_num = event.get_field("frame_num")
-    context.logger.info(f"Detected {len(faces)} faces in frame {frame_num}")
-    
-    # Encode back to JPEG
-    _, encoded = cv2.imencode('.jpg', img)
-    
-    return context.Response(
-        body=encoded.tobytes(),
-        content_type="image/jpeg",
-        status_code=200
-    )
-```
-
-#### Behavior
-
-**Stream Connection:**
-- The trigger automatically connects to the MJPEG stream on start
-- If the connection is lost, it automatically retries every 5 seconds
-- The trigger continues running until explicitly stopped
-
-**Frame Processing:**
-- Frames are extracted from the multipart MIME stream
-- Each frame is wrapped as a Nuclio event
-- The event is submitted to an available worker for processing
-- If `processing_factor > 1`, frames are dropped to reduce load
-
-**Error Handling:**
-- Connection errors trigger automatic reconnection
-- Frame parsing errors are logged but don't stop the stream
-- Worker allocation failures are logged (event is dropped)
-
-## Sink Integration
-
-The MJPEG trigger supports optional sink configuration for outputting processed frames. Available sinks include:
-
-- **RTSP**: Stream to RTSP clients (native Go implementation using gortsplib)
-- **WebSocket**: Stream to WebSocket clients
-- **Webhook**: Send frames to HTTP endpoints
-- **MJPEG**: Re-stream as MJPEG
-
-Example with RTSP sink:
-
-```yaml
-triggers:
-  mjpeg_camera:
-    kind: mjpeg
-    attributes:
-      url: "http://camera.local/stream.mjpg"
-      processing_factor: 1
-      sink:
-        kind: rtsp
-        attributes:
-          port: 8554
-          path: "/processed"
-          type: "video"
-    maxWorkers: 4
-```
-
-After starting the processor, clients can connect to the RTSP stream:
+| Image | Built from | Content |
+|---|---|---|
+| `digitalhub-serverless` (layer) | [Dockerfile.layer](Dockerfile.layer) | `/opt/dh`: the gateway as a static binary, `uv`, the Python worker and the wheels of the DigitalHub SDK. `FROM scratch`: it is mounted as a volume into an image that has Python |
+| `python-runtime` (full) | [Dockerfile.handler](Dockerfile.handler) | Python, the DigitalHub SDK and runtimes installed, and the same `/opt/dh` |
+| `tvm-runtime-go` | [images/tvm](images/tvm/RELEASE.md) | the gateway with the TVM runtime, for compiled models; see the [TVM runtime guide](pkg/workload/tvm/README.md) |
 
 ```bash
-ffplay rtsp://localhost:8554/processed
-# or
-vlc rtsp://localhost:8554/processed
+make layer-image handler-image PYTHON_VERSION=3.12 SERVERLESS_LABEL=dev
 ```
 
-### Testing
+Both images are built for one Python version (`--build-arg PYTHON_VERSION`, 3.10 to 3.14 in
+the release workflows). The full image takes `--build-arg WITH_OPENH264=true` for H.264
+video over RTSP; it is off in the published images, and
+[docs/openh264.md](docs/openh264.md) says why and what to check before publishing an image
+built with it.
 
-To test the MJPEG trigger functionality, use the test examples in the [test/](test/) directory:
-
-- `test/mjpeg/` - Basic MJPEG stream processing
-- `test/mjpeg-rtsp/` - MJPEG to RTSP streaming
-- `test/mjpeg-webhook/` - MJPEG with webhook sink
-- `test/mjpeg-websocket/` - MJPEG with WebSocket sink
-
-Example test run:
+To run the full image, mount the function into the home directory, where the workers
+start, and its configuration:
 
 ```bash
-# Start the MJPEG processor
-./test/mjpeg-rtsp/run.sh
-
-# In another terminal, connect to the output stream
-ffplay rtsp://localhost:8554/processed
+docker run --rm -p 8080:8080 -p 8082:8082 \
+  -v "$PWD/handler.py:/home/nonroot/handler.py:ro" \
+  -v "$PWD/dh-gateway.yaml:/etc/dh/dh-gateway.yaml:ro" \
+  ghcr.io/scc-digitalhub/digitalhub-serverless/python-runtime:3.12-latest
 ```
-
-### Performance Considerations
-
-- **Frame Rate**: Use `processing_factor` to control CPU/memory usage
-- **Worker Pool**: Configure adequate workers to handle frame processing rate
-- **Network**: Ensure stable network connection to the MJPEG source
-- **Processing Time**: If processing takes longer than frame interval, increase `processing_factor`
 
 ## Development
 
 See CONTRIBUTING for contribution instructions.
 
-### Build container images
-
-To build the container image, you need to:
-
-Clone the repository and navigate to the `digitalhub-serverless` directory. The build process consists of three main steps:
-
-- Build the processor image (modify the `Makefile` file to change the SERVERLESS_DOCKER_REPO and SERVERLESS_CACHE_REPO variable to your Docker repository, e.g., `docker.io/yourusername`)
-
 ```bash
-make processor
+make dhgateway            # the static binary, in .bin/
+make test                 # Go tests, the tests of the Python worker, the handler API
+make test-gateway-cgo     # the builds that need native libraries: TVM and H.264
+make bench                # benchmarks
 ```
 
-- Build the base image (chooses the Python 3 version from 9, 10, 11 or 12)
+| Where | What |
+|---|---|
+| [cmd/dhgateway](cmd/dhgateway) | the command, and its end-to-end tests |
+| [pkg/iface](pkg/iface), [pkg/sink](pkg/sink) | the interfaces and the sinks |
+| [pkg/workload](pkg/workload), [pkg/pipeline](pkg/pipeline) | the Python worker pool and the TVM workload; what is applied to every call |
+| [py/dhserverless](py/dhserverless) | the Python worker |
+| [docs/design/serverless-gateway.md](docs/design/serverless-gateway.md), [docs/spec/worker-protocol.md](docs/spec/worker-protocol.md) | the design, and the protocol between gateway and worker |
+| [test/](test/README.md) | scenarios, the behaviour and openinference suites, benchmarks, the cgo image |
 
-```bash
-docker build -t python-base-3-<ver> -f ./Dockerfile/Dockerfile-base-3-<ver> .
-```
-
-- Build the onbuild image (Modify the `Dockerfile/Dockerfile-onbuild-3-<ver>` file to change the SERVERLESS_DOCKER_REP variable to your Docker repository, e.g., `docker.io/yourusername`)
-
-```bash
-docker build -t python-onbuild-3-<ver> -f ./Dockerfile/Dockerfile-onbuild-3-<ver> .
-```
-
-- Build the runtime image  (Modify the `Dockerfile/Dockerfile-handler-3-<ver>` file to change the NUCLIO_BASE_IMAGE and NUCLIO_ONBUILD_IMAGE variables that point to the base and onbuild image you just built, e.g., `python-onbuild-3-<ver>`)
-
-```bash
-
-docker build -t python-runtime-3-<ver> -f ./Dockerfile/Dockerfile-handler-3-<ver> --build-arg GIT_TAG=<some-tag> .
-```
-
-### Launch container
-
-To run the container, use the following command:
-
-```bash
-docker run -e PROJECT_NAME=<project-name> -e RUN_ID=<run-id> python-runtime-3-<ver>
-```
-
-Required environment variables:
-
-- `PROJECT`: The name of the project
-- `RUN_ID`: The ID of the run to execute
+The gateway replaced a processor built on Nuclio. Functions written for it keep their
+`handler(context, event)` and `init_context`; what changed for a deployment is listed in
+section 8 of the design document.
 
 ## Security Policy
 

@@ -92,8 +92,8 @@
   },
   "return-list": {
     "status": 200,
-    "content_type": "text/plain",
-    "body": "1"
+    "content_type": "application/json",
+    "body": "[1, \"two\", {\"three\": 3}]"
   },
   "return-none": {
     "status": 200,

@@ -11,31 +11,32 @@ This test demonstrates the integration between MJPEG trigger and Webhook sink. I
 
 ## Prerequisites
 
-- Python 3.x with nuclio-sdk
+- Python 3.x; the function needs nothing installed
 
 ## Configuration
 
-The configuration is defined in `mjpeg-webhook-processor.yaml`:
+The configuration is defined in `dh-gateway.yaml`:
 
 ```yaml
-triggers:
-  mjpeg:
-    kind: mjpeg
-    attributes:
-      url: "http://77.222.181.11:8080/mjpg/video.mjpg"  # Source MJPEG stream
-      processing_factor: 5  # Process every 5th frame
-      sink:
-        kind: webhook
-        attributes:
-          url: "http://localhost:8888/webhook"  # Webhook endpoint
-          method: "POST"                        # HTTP method
-          headers:                              # Custom headers
-            Content-Type: "application/json"
-            X-API-Key: "test-api-key-12345"
-          timeout: 10         # Request timeout (seconds)
-          maxRetries: 3       # Retry attempts on failure
-          retryDelay: 1       # Delay between retries (seconds)
-    maxWorkers: 4
+# The mjpeg-webhook scenario: one frame in five of an MJPEG
+# stream to the function, what it returns posted to a webhook.
+version: 1
+name: mjpeg-to-webhook
+workload: {kind: python, handler: "test_handler:handler_serve", workers: 4}
+interfaces:
+  - kind: mjpeg
+    url: "http://77.222.181.11:8080/mjpg/video.mjpg"
+    processing_factor: 5
+    sink:
+      kind: webhook
+      url: "http://localhost:8888/webhook"
+      method: POST
+      headers:
+        Content-Type: application/json
+        X-API-Key: test-api-key-12345
+      timeout: 10
+      maxRetries: 3
+      retryDelay: 1
 ```
 
 ## Running the Test
@@ -56,7 +57,7 @@ Waiting for requests...
 Press Ctrl+C to stop
 ```
 
-### Step 2: Start the Processor
+### Step 2: Start the Gateway
 
 From the project root, run:
 
@@ -64,7 +65,7 @@ From the project root, run:
 sh ./test/mjpeg-webhook/run.sh
 ```
 
-The processor will:
+The gateway will:
 - Connect to the MJPEG stream at the configured URL
 - Process every 5th frame through the Python handler
 - Send frame metadata and analysis results to the webhook endpoint
@@ -86,7 +87,7 @@ Analysis: {
 Thumbnail: 68 chars (base64)
 ```
 
-Press Ctrl+C to stop either the server or processor.
+Press Ctrl+C to stop either the server or the gateway.
 
 ## Handler Function
 
@@ -151,8 +152,8 @@ You can modify it to:
 
 ## Files
 
-- `run.sh` - Script to start the processor
-- `mjpeg-webhook-processor.yaml` - Function configuration
+- `run.sh` - Script to start the gateway
+- `dh-gateway.yaml` - Configuration of the gateway
 - `test_handler.py` - Python handler implementing frame processing and JSON creation
 - `webhook_test_server.py` - HTTP webhook server for testing (receive POST requests)
 
@@ -205,11 +206,10 @@ Add custom authentication headers:
 ```yaml
 sink:
   kind: webhook
-  attributes:
-    url: "https://api.example.com/events"
-    headers:
-      Authorization: "Bearer YOUR_JWT_TOKEN"
-      X-Custom-Header: "custom-value"
+  url: "https://api.example.com/events"
+  headers:
+    Authorization: "Bearer YOUR_JWT_TOKEN"
+    X-Custom-Header: "custom-value"
 ```
 
 ### Error Handling

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
 # SPDX-License-Identifier: Apache-2.0
 
-# The mjpeg-websocket scenario under the gateway: one frame in two of an MJPEG
+# The mjpeg-websocket scenario: one frame in two of an MJPEG
 # stream to the function, what it returns sent on a WebSocket.
 version: 1
 name: mjpeg-to-websocket

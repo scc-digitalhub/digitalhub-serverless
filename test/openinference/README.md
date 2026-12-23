@@ -1,10 +1,10 @@
-# OpenInference Trigger Test
+# OpenInference Interface Test
 
-This directory contains example services and integration tests for the OpenInference trigger.
+This directory contains example services and integration tests for the `openinference` interface.
 
 ## Example Services
 
-Three Python services in [examples/](examples/), each with its handler and `processor.yaml`:
+Three Python services in [examples/](examples/), each with its handler and `dh-gateway.yaml`:
 
 | Service | Model | REST (run.sh) | gRPC (run.sh) | Shows |
 |---|---|---|---|---|
@@ -12,10 +12,9 @@ Three Python services in [examples/](examples/), each with its handler and `proc
 | [linear_classifier](examples/linear_classifier/classifier.py) | `classifier` | 18081 | 19081 | A numpy model: nested `tolist()` outputs, FP16 (raw over gRPC), INT64, BYTES, requested outputs, a `temperature` parameter |
 | [text_service](examples/text_service/text.py) | `text` | 18082 | 19082 | BYTES: UTF-8 text as strings, binary data as base64 with `"content_type": "base64"` |
 
-[examples/platform.yaml](examples/platform.yaml) disables the web admin (:8081) and health check
-(:8082) servers each processor starts by default, so the services can run side by side.
+Each example sets its own health address, so the services can run side by side.
 
-Run one in the foreground (the processor is built without cgo, which leaves out the TVM runtime):
+Run one in the foreground:
 
 ```bash
 PYTHON=/path/to/venv/bin/python test/openinference/examples/run.sh linear_classifier
@@ -24,11 +23,11 @@ curl -s localhost:18081/v2/models/classifier/infer -d '{"inputs":[{"name":"featu
   "datatype":"FP32","shape":[1,4],"data":[5.1,3.5,1.4,0.2]}]}'
 ```
 
-`PYTHON` runs the handler; it needs `nuclio-sdk==0.5.15` (the version of the 1.14.2 handler image the runtime images are built from), `msgpack` and `numpy`.
+`PYTHON` runs the handler; it needs `numpy`. The gateway and its Python worker need nothing installed.
 
 ## Integration Tests
 
-[integration/](integration/) is a pytest suite that builds the processor, starts the three example
+[integration/](integration/) is a pytest suite that builds the gateway, starts the three example
 services and tests them over REST, over gRPC (typed and raw contents) and with Triton's clients
 (`tritonclient` HTTP and gRPC):
 
@@ -46,13 +45,13 @@ python -m venv .venv-oi && .venv-oi/bin/pip install -r test/openinference/integr
 
 Environment variables:
 
-- `OI_PROCESSOR_BIN` - use this processor binary instead of building one
+- `OI_GATEWAY_BIN` - use this gateway binary instead of building one
 - `OI_PYTHON` - interpreter running the handlers (default: the one running pytest)
 - `OI_EXTERNAL=1` - test services that are already running (e.g. via `examples/run.sh`), on the
-  ports of the examples' `processor.yaml`
+  ports of the examples' `dh-gateway.yaml`
 
-Otherwise each service gets free REST and gRPC ports, written into a copy of its `processor.yaml`,
-so no fixed port needs to be available.
+Otherwise each service gets free REST, gRPC and health ports, written into a copy of its
+`dh-gateway.yaml`, so no fixed port needs to be available.
 
 The services' logs are attached to failing tests. The `tritonclient.grpc` checks run in a
 subprocess ([integration/triton_grpc_client.py](integration/triton_grpc_client.py)): its protobuf
@@ -64,11 +63,10 @@ The rest of this document describes the earlier manual test scripts.
 ## Test Structure
 
 - `test_handler.py` - Python handler that processes inference requests
-- `openinference-processor.yaml` - Configuration for the test function
-- `run.sh` - Script to start the processor with the test configuration
+- `dh-gateway.yaml` - Configuration for the test function
+- `run.sh` - Script to start the gateway with the test configuration
 - `test_rest_client.py` - Comprehensive REST API test client
 - `test_grpc_client.py` - gRPC API test client (placeholder - requires proto code generation)
-- `../nuclio-wrapper/` - the nuclio Python wrapper shared by the tests
 
 ## Running the Tests
 
@@ -203,33 +201,34 @@ The test handler multiplies all numeric input values by 2:
 
 ## Configuration
 
-The test uses the following configuration in `openinference-processor.yaml`:
+The test uses the following configuration in `dh-gateway.yaml`:
 
 ```yaml
-triggers:
-  openinference:
-    kind: openinference
-    attributes:
-      model_name: "test-model"
-      model_version: "1.0"
-      enable_rest: true
-      enable_grpc: true
-      rest_port: 8080
-      grpc_port: 9000
-      input_tensors:
-        - name: "input"
-          datatype: "FP32"
-          shape: [1, 224, 224, 3]
-        - name: "text_input"
-          datatype: "BYTES"
-          shape: [1]
-      output_tensors:
-        - name: "output_input"
-          datatype: "FP32"
-          shape: [1, 224, 224, 3]
-        - name: "output_text_input"
-          datatype: "BYTES"
-          shape: [1]
+version: 1
+name: openinference-test
+workload: {kind: python, handler: "test_handler:handler", workers: 4}
+interfaces:
+  - kind: openinference
+    model_name: "test-model"
+    model_version: "1.0"
+    enable_rest: true
+    enable_grpc: true
+    rest_port: 8080
+    grpc_port: 9000
+    input_tensors:
+      - name: "input"
+        datatype: "FP32"
+        shape: [1, 224, 224, 3]
+      - name: "text_input"
+        datatype: "BYTES"
+        shape: [1]
+    output_tensors:
+      - name: "output_input"
+        datatype: "FP32"
+        shape: [1, 224, 224, 3]
+      - name: "output_text_input"
+        datatype: "BYTES"
+        shape: [1]
 ```
 
 Attribute keys are snake_case (`model_name`, `input_tensors`, `datatype`); keys spelled
@@ -239,7 +238,7 @@ differently are ignored without an error.
 
 1. **Port already in use**: Change the `restPort` or `grpcPort` in the YAML config
 2. **Handler errors**: Check the logs in the terminal running `run.sh`
-3. **Import errors**: Ensure `PYTHONPATH` and `NUCLIO_PYTHON_WRAPPER_PATH` are set correctly (run.sh handles this)
+3. **Import errors**: Ensure `PYTHONPATH` holds the handler's directory and `py/` of this repository (run.sh handles this)
 4. **gRPC tests**: Remember to generate the Python gRPC code first
 
 ## References

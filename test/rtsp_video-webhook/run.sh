@@ -1,14 +1,18 @@
-#/bin/bash
+#!/bin/bash
+# Runs this scenario under the gateway (cmd/dhgateway). From the repository
+# root:
+#
+#     sh ./test/rtsp_video-webhook/run.sh
+#
+# The function runs with the python3 of PATH, or with the interpreter that
+# DH_PYTHON names; it needs the packages test_handler.py imports and nothing
+# else.
 
 # get current dir. Should be project root
 CURRENT_DIR=$(pwd)
 
-# set PYTHONPATH
-export PYTHONPATH=$CURRENT_DIR/venv3.10/lib/python3.10/site-packages
+# the function, and the worker package of this repository
+export PYTHONPATH=$CURRENT_DIR/test/rtsp_video-webhook:$CURRENT_DIR/py${PYTHONPATH:+:$PYTHONPATH}
 echo "PYTHONPATH: $PYTHONPATH"
 
-# set NUCLIO_PYTHON_WRAPPER_PATH
-export NUCLIO_PYTHON_WRAPPER_PATH=$CURRENT_DIR/test/nuclio-wrapper/_nuclio_wrapper.py
-echo "NUCLIO_PYTHON_WRAPPER_PATH: $NUCLIO_PYTHON_WRAPPER_PATH"
-
-go run -tags openh264 ./cmd/processor --config=${CURRENT_DIR}/test/rtsp_video-webhook/rtsp-processor.yaml
+go run -tags openh264 ./cmd/dhgateway run --config ${CURRENT_DIR}/test/rtsp_video-webhook/dh-gateway.yaml

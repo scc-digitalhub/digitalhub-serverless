@@ -2,15 +2,34 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# ARGUMENTS
+# Full image of the serverless gateway: Python, the DigitalHub SDK and
+# runtimes installed, and the same /opt/dh tree as the layer image, so that
+# one configuration works with both.
+# See docs/design/serverless-gateway.md, section 6.11.
+#
+# H.264 video over RTSP (rtsp interface, media_type: video) is left out unless
+# the image is built for it:
+#
+#   docker build -f Dockerfile.handler --build-arg WITH_OPENH264=true .
+#
+# The gateway is then built with cgo and the openh264 tag, and the OpenH264
+# library of the Debian release is installed in the image. It is off by
+# default because of the patents on H.264, not because of the code: who
+# distributes such an image distributes an H.264 decoder that Cisco's licence
+# for its own binaries does not cover. Read docs/openh264.md before publishing
+# an image built with it. Without it the gateway is the static binary of the
+# layer, and refuses media_type: video at startup.
 ARG PYTHON_VERSION=3.12
-ARG GIT_TAG=latest
-ARG TARGETARCH
-ARG NUCLIO_LABEL=1.14.2
-ARG NUCLIO_ARCH=${TARGETARCH}
-ARG NUCLIO_DOCKER_IMAGE_TAG=${NUCLIO_LABEL}-${NUCLIO_ARCH}
-ARG NUCLIO_DOCKER_REPO=quay.io/nuclio
+ARG WITH_OPENH264=false
+# With OpenH264 the gateway is linked against the C library and the OpenH264
+# of this Debian release: the stage that builds it and the image that runs it
+# share it.
+ARG DEBIAN_RELEASE=trixie
+# the package of the OpenH264 library in that release
+ARG OPENH264_PACKAGE=libopenh264-8
+
 ARG UV_IMAGE_TAG=latest
+ARG GIT_TAG=dev
 ARG DH_SDK_VERSION=0.16.2b3
 ARG DH_PYTHON_VERSION=0.16.2b1
 ARG DH_CONTAINER_VERSION=0.16.2b1
@@ -26,28 +45,26 @@ ARG HOME=/home/nonroot
 ARG USER=nonroot
 ARG UID=8877
 
-# GO-BUILDER (processor)
-FROM golang:1.27 AS go-builder
+# --- gateway binary: static, or with the H.264 decoder ---
+FROM golang:1.27-${DEBIAN_RELEASE} AS go-builder
+ARG GIT_TAG
+ARG WITH_OPENH264
+RUN case "${WITH_OPENH264}" in \
+      true) apt-get update && apt-get install -y --no-install-recommends libopenh264-dev && rm -rf /var/lib/apt/lists/* ;; \
+      false) ;; \
+      *) echo "WITH_OPENH264 must be true or false, got '${WITH_OPENH264}'" >&2; exit 1 ;; \
+    esac
 WORKDIR /src/digitalhub-serverless
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . ./
-RUN set -euo pipefail; \
-  CGO_ENABLED=0 \
-  go build \
-  -ldflags="-s -w \
-  -X github.com/v3io/version-go.gitCommit=unknown \
-  -X github.com/v3io/version-go.label=latest" \
-  -o /out/processor \
-  cmd/processor/main.go
+RUN if [ "${WITH_OPENH264}" = "true" ]; then \
+      CGO_ENABLED=1 go build -tags openh264 -ldflags="-s -w -X main.version=${GIT_TAG}" -o /out/dhgateway ./cmd/dhgateway; \
+    else \
+      CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${GIT_TAG}" -o /out/dhgateway ./cmd/dhgateway; \
+    fi
 
-# ONBUILD
-FROM ${NUCLIO_DOCKER_REPO}/handler-builder-python-onbuild:${NUCLIO_DOCKER_IMAGE_TAG} AS onbuild
-
-# UHTTPC
-FROM nuclio/uhttpc:0.0.1-amd64 AS uhttpc
-
-# PYTHON-WHEELS
+# --- wheels ---
 FROM python:${PYTHON_VERSION}-slim AS python-wheels
 ARG DH_SDK_VERSION
 ARG DH_PYTHON_VERSION
@@ -61,12 +78,7 @@ ARG DH_TVM_VERSION
 ARG DH_HYDRA_VERSION
 ARG DH_RAY_VERSION
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
-COPY --from=onbuild /home/nuclio/bin/py/requirements/common.txt /requirements/nuclio.txt
-# cleanup nuclio dependencies to avoid conflicts, these will be added when needed at install time
-RUN sed -i -e '/^mock==/d' -e '/^pip==/d' -e '/^setuptools==/d' -e '/^wheel==/d' /requirements/nuclio.txt
-RUN python -m pip download --dest /whl --exists-action i --only-binary=:all: --requirement /requirements/nuclio.txt pip
-COPY pkg/processor/runtime/python/py/requirements/common.txt /requirements/common.txt
-RUN printf '%s\n' \
+RUN mkdir /requirements && printf '%s\n' \
   "digitalhub[full]==${DH_SDK_VERSION}" \
   "digitalhub-runtime-python==${DH_PYTHON_VERSION}" \
   "digitalhub-runtime-container==${DH_CONTAINER_VERSION}" \
@@ -78,28 +90,30 @@ RUN printf '%s\n' \
   "digitalhub-runtime-tvm==${DH_TVM_VERSION}" \
   "digitalhub-runtime-hydra==${DH_HYDRA_VERSION}" \
   "digitalhub-runtime-ray==${DH_RAY_VERSION}" \
-  >> /requirements/common.txt
+  > /requirements/common.txt
 RUN python -m pip install wheel && python -m pip wheel -w /whl --requirement /requirements/common.txt
 
-# UV
+# --- uv ---
 FROM ghcr.io/astral-sh/uv:${UV_IMAGE_TAG} AS uv
 
-# PYTHON-HANDLER (final image)
-FROM python:${PYTHON_VERSION}-slim
+# --- the image ---
+FROM python:${PYTHON_VERSION}-slim-${DEBIAN_RELEASE}
 ARG PYTHON_VERSION
-ARG HOME=/home/nonroot
-ARG USER=nonroot
-ARG UID=8877
+ARG WITH_OPENH264
+ARG OPENH264_PACKAGE
+ARG HOME
+ARG USER
+ARG UID
 LABEL org.opencontainers.image.source=https://github.com/scc-digitalhub/digitalhub-serverless
-COPY --from=uhttpc /home/nuclio/bin/uhttpc /usr/local/bin/uhttpc
-COPY --from=onbuild /home/nuclio/bin/py /opt/nuclio/
-COPY --from=go-builder /out/processor /opt/nuclio/processor
-COPY pkg/processor/runtime/python/py /opt/nuclio
-COPY --from=python-wheels /whl /opt/nuclio/whl/
-COPY --from=python-wheels /requirements/nuclio.txt /opt/nuclio/requirements/nuclio.txt
-COPY --from=python-wheels /requirements/common.txt /opt/nuclio/requirements/common.txt
-COPY --from=uv /uv /uvx /opt/nuclio/uv/
-# install build essentials to be able to install some dependencies from source, if needed
+# says whether the image holds an H.264 decoder
+LABEL org.digitalhub.openh264="${WITH_OPENH264}"
+COPY --from=go-builder /out/dhgateway /opt/dh/bin/dhgateway
+COPY --from=uv /uv /uvx /opt/dh/bin/
+COPY py/dhserverless /opt/dh/python/dhserverless
+COPY --from=python-wheels /whl /opt/dh/whl/
+COPY --from=python-wheels /requirements/common.txt /opt/dh/requirements/common.txt
+
+# build tools, to install dependencies from source when a function needs it
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
@@ -110,23 +124,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq5 \
     libgl1 \
     libpq-dev \
+    $([ "${WITH_OPENH264}" = "true" ] && echo "${OPENH264_PACKAGE}") \
     && rm -rf /var/lib/apt/lists/*
-#install both nuclio and our dependencies leveraging the pre-downloaded wheels
-RUN python /opt/nuclio/whl/$(basename /opt/nuclio/whl/pip-*.whl)/pip install pip --no-index --find-links /opt/nuclio/whl \
-  && python -m pip install --no-index --find-links /opt/nuclio/whl -r /opt/nuclio/requirements/nuclio.txt
-RUN cat /opt/nuclio/requirements/common.txt
-# RUN python -m pip install --no-index \
-#   --cache-dir /opt/nuclio/whl --find-links /opt/nuclio/whl -r /opt/nuclio/requirements/common.txt
-RUN /opt/nuclio/uv/uv  pip install --system --no-index \
-  --cache-dir /opt/nuclio/whl --find-links /opt/nuclio/whl -r /opt/nuclio/requirements/common.txt
-# cleanup to shave off couple hundreds MBs
-RUN apt-get clean && rm -rf /opt/nuclio/whl
-# add user
+
+# The image is what the argument asked for. With OpenH264 the gateway must
+# find every library it was linked against: a base image of another release
+# fails here, not in a pod. Without it neither the gateway nor the system
+# packages of the image hold the decoder.
+RUN if [ "${WITH_OPENH264}" = "true" ]; then \
+      LD_TRACE_LOADED_OBJECTS=1 /opt/dh/bin/dhgateway > /tmp/libraries \
+      && grep -F 'libopenh264' /tmp/libraries \
+      && ! grep -F 'not found' /tmp/libraries \
+      && rm /tmp/libraries \
+      && /opt/dh/bin/dhgateway version | grep -F 'openh264'; \
+    else \
+      ! /opt/dh/bin/dhgateway version | grep -F 'openh264' \
+      && ! find / -xdev -name 'libopenh264*' -print 2>/dev/null | grep . ; \
+    fi
+
+# the SDK and runtimes, from the wheels; the worker itself needs nothing installed
+RUN /opt/dh/bin/uv pip install --system --no-index \
+  --cache-dir /opt/dh/whl --find-links /opt/dh/whl -r /opt/dh/requirements/common.txt \
+  && apt-get clean && rm -rf /opt/dh/whl
+
 RUN useradd -r -d ${HOME} -m -u ${UID} ${USER}
 USER ${USER}
 WORKDIR ${HOME}
 ENV PATH="${HOME}/.local/bin:$PATH"
 ENV PYTHONPATH="${HOME}/.local/lib/python${PYTHON_VERSION}/site-packages"
-HEALTHCHECK --interval=5s --timeout=10s CMD /usr/local/bin/uhttpc --url http://127.0.0.1:8082/ready || exit 1
-# COPY . /opt/nuclio
-CMD [ "/opt/nuclio/processor" ]
+HEALTHCHECK --interval=5s --timeout=10s CMD ["/opt/dh/bin/dhgateway", "healthcheck"]
+ENTRYPOINT ["/opt/dh/bin/dhgateway"]
+CMD ["run"]

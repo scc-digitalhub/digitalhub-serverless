@@ -1,14 +1,20 @@
 # SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
 #
 # SPDX-License-Identifier: Apache-2.0
+
+# Layer image of the serverless gateway: the content of /opt/dh, to be
+# mounted as an image volume into any image that has Python.
+# See docs/design/serverless-gateway.md, section 4.1.
+#
+#   bin/dhgateway            the gateway, a static binary
+#   bin/uv, bin/uvx          as in the current layer
+#   python/dhserverless/     the Python worker: standard library only, nothing to install
+#   whl/                     wheels of the DigitalHub SDK and runtimes
+#   requirements/common.txt  what those wheels are for
 ARG PYTHON_VERSION=3.12
 
-ARG TARGETARCH
-ARG NUCLIO_LABEL=1.14.2
-ARG NUCLIO_ARCH=${TARGETARCH}
-ARG NUCLIO_DOCKER_IMAGE_TAG=${NUCLIO_LABEL}-${NUCLIO_ARCH}
-ARG NUCLIO_DOCKER_REPO=quay.io/nuclio
 ARG UV_IMAGE_TAG=latest
+ARG GIT_TAG=dev
 ARG DH_SDK_VERSION=0.16.2b3
 ARG DH_PYTHON_VERSION=0.16.2b1
 ARG DH_CONTAINER_VERSION=0.16.2b1
@@ -21,31 +27,19 @@ ARG DH_TVM_VERSION=0.16.3b1
 ARG DH_HYDRA_VERSION=0.16.2b1
 ARG DH_RAY_VERSION=0.16.2b1
 
-# --- Build processor binary ---
-FROM  golang:1.27 AS go-builder
+# --- gateway binary ---
+FROM golang:1.27 AS go-builder
+ARG GIT_TAG
 WORKDIR /src/digitalhub-serverless
-# Cache go modules
 COPY go.mod go.sum ./
 RUN go mod download
-# Copy sources
 COPY . ./
-# Compile processor
-RUN set -euo pipefail; \
-  CGO_ENABLED=0 \
-  go build \
-  -ldflags="-s -w \
-  -X github.com/v3io/version-go.gitCommit=unknown \
-  -X github.com/v3io/version-go.label=latest" \
-  -o /out/processor \
-  cmd/processor/main.go
+RUN CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${GIT_TAG}" -o /out/dhgateway ./cmd/dhgateway
 
-# ONBUILD
-FROM ${NUCLIO_DOCKER_REPO}/handler-builder-python-onbuild:${NUCLIO_DOCKER_IMAGE_TAG} AS onbuild
-
-# UV
+# --- uv ---
 FROM ghcr.io/astral-sh/uv:${UV_IMAGE_TAG} AS uv
 
-# PYTHON-WHEELS
+# --- wheels ---
 FROM python:${PYTHON_VERSION}-slim AS python-wheels
 ARG DH_SDK_VERSION
 ARG DH_PYTHON_VERSION
@@ -59,12 +53,7 @@ ARG DH_TVM_VERSION
 ARG DH_HYDRA_VERSION
 ARG DH_RAY_VERSION
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
-COPY --from=onbuild /home/nuclio/bin/py/requirements/common.txt /requirements/nuclio.txt
-# cleanup nuclio dependencies to avoid conflicts, these will be added when needed at install time
-RUN sed -i -e '/^mock==/d' -e '/^pip==/d' -e '/^setuptools==/d' -e '/^wheel==/d' /requirements/nuclio.txt
-RUN pip download --dest /whl --exists-action i --only-binary=:all: --requirement /requirements/nuclio.txt
-COPY pkg/processor/runtime/python/py/requirements/common.txt /requirements/common.txt
-RUN printf '%s\n' \
+RUN mkdir /requirements && printf '%s\n' \
   "digitalhub[full]==${DH_SDK_VERSION}" \
   "digitalhub-runtime-python==${DH_PYTHON_VERSION}" \
   "digitalhub-runtime-container==${DH_CONTAINER_VERSION}" \
@@ -76,17 +65,14 @@ RUN printf '%s\n' \
   "digitalhub-runtime-tvm==${DH_TVM_VERSION}" \
   "digitalhub-runtime-hydra==${DH_HYDRA_VERSION}" \
   "digitalhub-runtime-ray==${DH_RAY_VERSION}" \
-  >> /requirements/common.txt
+  > /requirements/common.txt
 RUN python -m pip install wheel && python -m pip wheel -w /whl --requirement /requirements/common.txt
 
-# --- final aggregated layer image ---
+# --- the layer ---
 FROM scratch
 LABEL org.opencontainers.image.source=https://github.com/scc-digitalhub/digitalhub-serverless
-COPY --from=onbuild /home/nuclio/bin/py /opt/nuclio/
-COPY --from=go-builder /out/processor /opt/nuclio/processor
-COPY pkg/processor/runtime/python/py /opt/nuclio
-COPY --from=python-wheels /whl /opt/nuclio/whl/
-COPY --from=python-wheels /requirements/nuclio.txt /opt/nuclio/requirements/nuclio.txt
-COPY --from=python-wheels /requirements/common.txt /opt/nuclio/requirements/common.txt
-COPY --from=uv /uv /uvx /opt/nuclio/uv/
-
+COPY --from=go-builder /out/dhgateway /opt/dh/bin/dhgateway
+COPY --from=uv /uv /uvx /opt/dh/bin/
+COPY py/dhserverless /opt/dh/python/dhserverless
+COPY --from=python-wheels /whl /opt/dh/whl/
+COPY --from=python-wheels /requirements/common.txt /opt/dh/requirements/common.txt

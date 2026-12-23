@@ -11,7 +11,7 @@ This test demonstrates the integration between MJPEG trigger and WebSocket sink.
 
 ## Prerequisites
 
-- Python 3.x with nuclio-sdk
+- Python 3.x; the function needs nothing installed
 - websockets library for the test server:
   ```bash
   pip install websockets
@@ -19,22 +19,19 @@ This test demonstrates the integration between MJPEG trigger and WebSocket sink.
 
 ## Configuration
 
-The configuration is defined in `mjpeg-websocket-processor.yaml`:
+The configuration is defined in `dh-gateway.yaml`:
 
 ```yaml
-triggers:
-  mjpeg:
-    kind: mjpeg
-    attributes:
-      url: "http://77.222.181.11:8080/mjpg/video.mjpg"  # Source MJPEG stream
-      processing_factor: 2  # Process every 2nd frame
-      sink:
-        kind: websocket
-        attributes:
-          url: "ws://localhost:9090/frames"  # WebSocket server endpoint
-          messageType: "binary"              # Send as binary messages
-          timeout: 10                         # Connection timeout (seconds)
-    maxWorkers: 4
+# The mjpeg-websocket scenario: one frame in two of an MJPEG
+# stream to the function, what it returns sent on a WebSocket.
+version: 1
+name: mjpeg-to-websocket
+workload: {kind: python, handler: "test_handler:handler_serve", workers: 4}
+interfaces:
+  - kind: mjpeg
+    url: "http://77.222.181.11:8080/mjpg/video.mjpg"
+    processing_factor: 2
+    sink: {kind: websocket, url: "ws://localhost:9090/frames", messageType: binary, timeout: 10}
 ```
 
 ## Running the Test
@@ -53,7 +50,7 @@ Starting WebSocket server on ws://localhost:9090/frames
 Waiting for connections...
 ```
 
-### Step 2: Start the Processor
+### Step 2: Start the Gateway
 
 From the project root, run:
 
@@ -61,7 +58,7 @@ From the project root, run:
 sh ./test/mjpeg-websocket/run.sh
 ```
 
-The processor will:
+The gateway will:
 - Connect to the MJPEG stream at the configured URL
 - Process frames through the Python handler
 - Send frame data to the WebSocket server
@@ -77,7 +74,7 @@ Received frame 3: 45998 bytes
 ...
 ```
 
-Press Ctrl+C to stop either the server or processor.
+Press Ctrl+C to stop either the server or the gateway.
 
 ## Handler Function
 
@@ -129,8 +126,8 @@ You can modify it to:
 
 ## Files
 
-- `run.sh` - Script to start the processor
-- `mjpeg-websocket-processor.yaml` - Function configuration
+- `run.sh` - Script to start the gateway
+- `dh-gateway.yaml` - Configuration of the gateway
 - `test_handler.py` - Python handler implementing frame processing
 - `websocket_test_server.py` - WebSocket server for testing (receive frames)
 
@@ -163,7 +160,6 @@ And update the sink configuration:
 ```yaml
 sink:
   kind: websocket
-  attributes:
-    url: "ws://localhost:9090/frames"
-    messageType: "text"  # Changed to text
+  url: "ws://localhost:9090/frames"
+  messageType: "text"  # Changed to text
 ```

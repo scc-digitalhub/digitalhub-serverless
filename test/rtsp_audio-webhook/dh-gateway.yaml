@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
 # SPDX-License-Identifier: Apache-2.0
 
-# The rtsp_audio-webhook scenario under the gateway: every 5 s the latest
+# The rtsp_audio-webhook scenario: every 5 s the latest
 # window of the audio of an RTSP stream to the function, what it returns
 # posted to a webhook.
 version: 1

@@ -17,7 +17,7 @@ selects other behaviours used by the integration tests:
   op=log            float tensors are replaced by numpy.log of their values
                     (non-finite results travel as "NaN"/"Infinity" strings)
   op=numpy_scalars  float tensors are returned as numpy scalars, a common
-                    mistake: nuclio encodes them as their repr string
+                    mistake: they are not JSON, and the request fails
   op=bad_request    answers 400 with a protocol error body
   op=raise          raises an exception
 """
@@ -89,7 +89,7 @@ def handler(context, event):
     }
     if parameters:
         response["parameters"] = parameters
-    # Returning a dict lets nuclio encode it: NaN/Infinity become "NaN"/"Infinity"
-    # strings, which the trigger understands. json.dumps would write bare NaN tokens,
-    # which are not valid JSON.
+    # A dict is written as JSON for the function. Values that are not finite
+    # come out as the bare words NaN and Infinity, as Python writes them; the
+    # interface reads them as the "NaN" and "Infinity" strings of the protocol.
     return response

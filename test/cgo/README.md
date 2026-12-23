@@ -21,7 +21,7 @@ exit code 125 and a message that names the tag.
 
 ## The image
 
-[Dockerfile.gateway-cgo](../../Dockerfile.gateway-cgo) builds an image with the Go
+[Dockerfile.cgo](../../Dockerfile.cgo) builds an image with the Go
 toolchain and both libraries, so that these builds are tested the same way on a laptop
 and in CI:
 
@@ -39,7 +39,7 @@ built where it is used and not pushed to a registry.
 
 or, step by step:
 
-    docker build -f Dockerfile.gateway-cgo -t dhgateway-cgo .
+    docker build -f Dockerfile.cgo -t dhgateway-cgo .
     go mod download
     docker run --rm -e GOPROXY=off -v "$PWD":/src:ro -v "$(go env GOMODCACHE)":/go/pkg/mod:ro dhgateway-cgo
 
@@ -79,8 +79,8 @@ Anything else runs the same way, for example a shell with the libraries in place
 
 | Image | Gateway |
 |---|---|
-| layer (`Dockerfile.gateway-layer`) | static, no tag: it is mounted into images of any base |
-| full (`Dockerfile.gateway-handler`) | static, no tag; `openh264` only when built with `--build-arg WITH_OPENH264=true` |
+| layer (`Dockerfile.layer`) | static, no tag: it is mounted into images of any base |
+| full (`Dockerfile.handler`) | static, no tag; `openh264` only when built with `--build-arg WITH_OPENH264=true` |
 | TVM (`images/tvm`) | `tvm`, and `tvm cuda` for the CUDA image |
 
 No published image has the H.264 decoder: the patents on H.264 make distributing one a

@@ -3,9 +3,9 @@
 
 // Package behaviour checks the Python handler API as user functions see it:
 // what an event looks like, how return values become responses, how failures
-// are reported. The expected results are golden files recorded from today's
-// processor (-target=processor -update); the gateway must reproduce
-// them, apart from the differences listed in README.md.
+// are reported. The expected results are golden files. They were recorded from
+// the Nuclio-based processor the gateway replaced, so that functions written
+// for it keep working, and changed by hand in the two cases README.md lists.
 package behaviour
 
 import (
@@ -28,10 +28,9 @@ import (
 	"github.com/scc-digitalhub/digitalhub-serverless/test/harness"
 )
 
-var (
-	targetFlag = flag.String("target", string(harness.TargetProcessor), "implementation under test: processor or gateway")
-	updateFlag = flag.Bool("update", false, "record the golden files from the target (processor only)")
-)
+// -update records what the gateway does now as the golden files. It is for a
+// new case, or a change of behaviour that was decided: read the diff it makes.
+var updateFlag = flag.Bool("update", false, "record the golden files from the gateway")
 
 var (
 	binary string
@@ -42,17 +41,13 @@ var (
 
 func TestMain(m *testing.M) {
 	flag.Parse()
-	if *updateFlag && harness.Target(*targetFlag) != harness.TargetProcessor {
-		fmt.Fprintln(os.Stderr, "-update records the reference behaviour: it needs -target=processor")
-		os.Exit(2)
-	}
 	buildDir, err := os.MkdirTemp("", "behaviour-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 	code := 1
-	if binary, err = harness.BuildBinary(harness.Target(*targetFlag), buildDir, false); err != nil {
+	if binary, err = harness.BuildBinary(harness.TargetGateway, buildDir, false); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	} else if python, err = harness.ResolvePython(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -71,7 +66,7 @@ func start(t *testing.T, fn harness.Function) *harness.Instance {
 		t.Fatal(err)
 	}
 	instance, err := harness.Start(harness.Options{
-		Target:       harness.Target(*targetFlag),
+		Target:       harness.TargetGateway,
 		Binary:       binary,
 		Python:       python,
 		FunctionsDir: functionsDir,
@@ -246,22 +241,6 @@ func send(t *testing.T, baseURL string, tc httpCase) httpRecord {
 	return record
 }
 
-// gatewayHTTPDifferences are the responses the gateway deliberately does not
-// take from today's processor. Each one is explained in README.md.
-var gatewayHTTPDifferences = map[string]httpRecord{
-	"return-list": {Status: 200, ContentType: "application/json", Body: `[1, "two", {"three": 3}]`},
-}
-
-// gatewayJobSucceeds are the jobs that fail under today's processor and
-// succeed under the gateway. Each one is explained in README.md.
-var gatewayJobSucceeds = map[string]bool{
-	"status-201": true,
-}
-
-func isGateway() bool {
-	return harness.Target(*targetFlag) == harness.TargetGateway
-}
-
 func checkHTTP(t *testing.T, golden map[string]httpRecord, name string, actual httpRecord, statusOnly bool) {
 	t.Helper()
 	if *updateFlag {
@@ -275,9 +254,6 @@ func checkHTTP(t *testing.T, golden map[string]httpRecord, name string, actual h
 	expected, ok := golden[name]
 	if !ok {
 		t.Fatalf("No golden record for %q: record it with -update", name)
-	}
-	if difference, differs := gatewayHTTPDifferences[name]; differs && isGateway() {
-		expected = difference
 	}
 	if statusOnly {
 		if actual.Status != expected.Status {
@@ -356,9 +332,6 @@ func TestJob(t *testing.T) {
 			expected, ok := golden[tc.Name]
 			if !ok {
 				t.Fatalf("No golden record for %q: record it with -update", tc.Name)
-			}
-			if gatewayJobSucceeds[tc.Name] && isGateway() {
-				expected.ExitCode = 0
 			}
 			if (expected.ExitCode == 0) != (actual.ExitCode == 0) {
 				t.Errorf("Exit code: expected %d, got %d", expected.ExitCode, actual.ExitCode)

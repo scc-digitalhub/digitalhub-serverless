@@ -8,9 +8,16 @@ SPDX-License-Identifier: Apache-2.0
 
 | | |
 |---|---|
-| Status | Draft, for review |
+| Status | Phases 0 to 4 of the plan (section 9) are implemented: the gateway has replaced the Nuclio-based processor in this repository. Phases 5 to 7 are open. |
 | Scope | `digitalhub-serverless`: gateway, Python worker, images |
 | Changes elsewhere | DigitalHub Core runners, launcher script and handler templates are aligned to the new contract (sections 4 and 8) |
+
+**Reading this document after phase 4.** It was written before the work and is kept as
+the record of the design. "Today", "today's processor" and "as today" mean the
+Nuclio-based processor that the gateway replaced; section 3 describes it. Its code is no
+longer in this repository: the last commit that has it is `c5132a0`, and the files of it
+named below are to be read there. The user-facing reference is the
+[README](../../README.md).
 
 ## 1. Summary
 
@@ -101,7 +108,7 @@ Imports from Nuclio across `pkg/` (excluding tests):
 | `nuclio/pkg/processor/controlcommunication` | 2 | job "complete" message |
 | `nuclio/pkg/processor/trigger/cron` | 2 | `cron.Event` reused as job event |
 
-[cmd/processor/app/processor.go](../../cmd/processor/app/processor.go) also registers every
+`cmd/processor/app/processor.go` also registers every
 Nuclio runtime and trigger, the webadmin server, the health server and the metric sinks.
 
 ### 3.2 Inefficiencies
@@ -121,7 +128,7 @@ Each item below was checked in the code.
 3. **A job is an event.** The job trigger builds an event, waits for a worker from a pool,
    submits the event over the socket, reads the response and reports completion through a
    control-message broker
-   ([trigger.go](../../pkg/processor/trigger/job/trigger.go)). The processor then sleeps
+   (`pkg/processor/trigger/job/trigger.go`). The processor then sleeps
    5 s before exiting. Measured on a laptop, a job whose handler does nothing takes 16 s
    from start to exit: 1 s, then 10 s waiting for the wrapper process to end until a
    timeout expires, then the 5 s sleep. Whether the 10 s wait also happens in the
@@ -137,14 +144,14 @@ Each item below was checked in the code.
 7. **Port clash.** Webadmin listens on `:8081`, the MJPEG sink's default port.
 8. **Telemetry in Python.** The processor produces no HTTP spans or metrics. The layer
    ships a Python helper for it,
-   [observable_executor.py](../../pkg/processor/runtime/python/py/observable_executor.py),
+   `pkg/processor/runtime/python/py/observable_executor.py`,
    which a handler has to call itself; what it measures costs handler time and misses the
    time spent waiting for a worker.
 9. **TVM tensors take a JSON round trip.** For gRPC, the OpenInference trigger converts
    the request to the REST JSON form
-   ([grpc.go](../../pkg/processor/trigger/openinference/grpc.go), `ModelInfer`), the TVM
+   (`pkg/processor/trigger/openinference/grpc.go`, `ModelInfer`), the TVM
    runtime parses that JSON back into numbers
-   ([runtime.go](../../pkg/processor/runtime/tvm/runtime.go), `ProcessEvent`), and the
+   (`pkg/processor/runtime/tvm/runtime.go`, `ProcessEvent`), and the
    same happens in reverse for the response, all inside one process.
 10. **Everything must be an event.** A workload that already serves HTTP, an OpenAI API or
     OpenInference cannot sit behind the processor; it runs without the common functions.
@@ -1370,7 +1377,7 @@ startup, with exit 125, the configuration that needs it:
 
 | Build tag | What it adds | Which image has it |
 |---|---|---|
-| none | – | the layer (`Dockerfile.gateway-layer`), whose gateway is mounted into images of any base and so stays a static binary; the full image (`Dockerfile.gateway-handler`) as it is published |
+| none | – | the layer (`Dockerfile.layer`), whose gateway is mounted into images of any base and so stays a static binary; the full image (`Dockerfile.handler`) as it is published |
 | `openh264` | H.264 video for `rtsp` (`media_type: video`), with libopenh264 | no published image. The full image built with `--build-arg WITH_OPENH264=true`: it owns its base, and build stage and image share one Debian release |
 | `tvm`, and `cuda` with it | the `tvm` workload, with the TVM runtime | the TVM images (`images/tvm`), which hold nothing else |
 
@@ -1380,7 +1387,7 @@ decoder that Cisco's licence for its own binaries does not cover
 ([docs/openh264.md](../openh264.md)). So one configuration works for the layer and the
 full image, and both refuse RTSP video unless the full image was built for it.
 
-`Dockerfile.gateway-cgo` is the image these builds are tested in: the Go toolchain, the
+`Dockerfile.cgo` is the image these builds are tested in: the Go toolchain, the
 TVM runtime compiled from the pinned release, compiled test models and OpenH264
 ([test/cgo](../../test/cgo/README.md)). It is a development tool and is not published.
 
@@ -1546,10 +1553,10 @@ its `http` and `openai` parts can be done before phases 2 and 3.
 - [x] `pkg/iface/job` with `python` and `command` workloads; `pkg/iface/http` (event
       path).
 - [x] `cmd/dhgateway`, with end-to-end tests of the executable.
-- [x] `Dockerfile.gateway-layer`: built for linux/arm64 (252 MB, 222 MB compressed;
+- [x] `Dockerfile.layer`: built for linux/arm64 (252 MB, 222 MB compressed;
       today's layer is 303 MB and 237 MB). Its `/opt/dh` tree was run inside a plain
       `python:3.12-slim` image as user 8877, with the configuration at the default path.
-- [x] `Dockerfile.gateway-handler` (the full image): built for linux/arm64 (1 567 MB,
+- [x] `Dockerfile.handler` (the full image): built for linux/arm64 (1 567 MB,
       658 MB compressed; today's is 2 264 MB and 883 MB). A function was run in it as a
       service and as a job, as user 8877, and the container reports healthy. Most of the
       difference is the package cache of the installer, which today's image keeps in a
@@ -1609,7 +1616,7 @@ Measured on the reference laptop, same scenarios as the baseline of phase 0
       container reports healthy. The release workflows test the new packages with the
       tag. Not run here: the workflows themselves, the CUDA Dockerfile, `build.sh` with
       its provenance checks, the amd64 and arm/v7 builds.
-- [x] `Dockerfile.gateway-cgo` and `make test-gateway-cgo`: the gateway with the `tvm`
+- [x] `Dockerfile.cgo` and `make test-gateway-cgo`: the gateway with the `tvm`
       and `openh264` tags is built and tested in one image, against the TVM runtime of
       the pinned release and models compiled for it, and the whole end-to-end suite runs
       against that executable. A workflow runs it on pull requests, for amd64 and arm64;
@@ -1644,7 +1651,8 @@ The HTTP scenarios are where phase 1 left them. TVM has no scenario (section 10)
       the scenarios showed what section 6.7.4 lists as fixed (the time of RTSP packets,
       the byte order of RTSP audio, pings of a WebSocket destination).
 - [x] `test/mjpeg*`, `test/rtsp_*`, `test/websocket_*`: each has its converted
-      `dh-gateway.yaml` and a `run-gateway.sh`. Run on the reference laptop: the four
+      `dh-gateway.yaml` and a script that runs it (`run.sh` since phase 4). Run on the
+      reference laptop: the four
       `mjpeg` scenarios against the camera of their configuration (frames read back from
       the MJPEG sink, from the RTSP sink with ffmpeg, by the webhook and WebSocket test
       servers of the scenarios, the latter for 50 s without losing its connection);
@@ -1685,15 +1693,32 @@ and 2 left them.
 
 ### Phase 4: switch over and remove Nuclio (about 1 week here, plus the Core release)
 
-- [ ] Delete `cmd/processor`, `pkg/processor` and the Nuclio glue.
-- [ ] Remove `nuclio/nuclio`, `nuclio-sdk-go`, `nuclio/errors`, `nuclio/logger`,
-      `nuclio/zap` from `go.mod`.
-- [ ] Replace the Dockerfiles; drop `onbuild`, `uhttpc`, `nuclio.txt`; remove
-      `test/nuclio-wrapper/`.
-- [ ] Update `README.md`, the Makefile and the test configs.
+- [x] Delete `cmd/processor`, `pkg/processor` and the Nuclio glue: 135 files, with the
+      processor's integration tests (`integration_tests/`), its Python wrapper
+      (`test/nuclio-wrapper/`) and the tests of the helper that was not carried over
+      (`test/python/`). The last commit that has them is `c5132a0`.
+- [x] Remove `nuclio/nuclio`, `nuclio-sdk-go`, `nuclio/errors`, `nuclio/logger`,
+      `nuclio/zap` from `go.mod`: `go mod tidy` leaves 67 lines of 206. `go vet ./...` and
+      `go test ./...` now cover the whole module.
+- [x] Replace the Dockerfiles: `Dockerfile.layer` and `Dockerfile.handler` are the
+      gateway's, under the names the release workflows and the version bump script use;
+      `Dockerfile.cgo` is the build-and-test image. No `onbuild`, `uhttpc` or `nuclio.txt`;
+      the requirements file of the SDK is written by the build. Both were built from the
+      repository root for linux/arm64 (270 MB and 1.65 GB) and the full one run: a
+      service and a job, as user 8877.
+- [x] Update `README.md`, the Makefile, the workflows and the test configs. The README
+      is the reference of the gateway. Every scenario of `test/` has its
+      `dh-gateway.yaml` and `run.sh` only. The behaviour tests, the harness and the
+      benchmark tool run the gateway only; the golden files of the behaviour tests keep
+      what was recorded from the processor, with the two deliberate differences written
+      into them. `test/openinference` is converted too: its pytest suite (141 tests over
+      REST, gRPC and Triton's HTTP and gRPC clients) passes against the gateway, after
+      one assertion on the wording of an error was updated.
 - [ ] Release together with the Core version that emits the new contract (section 8),
       including the serve template guard `if int(context.worker_id) == 0` around
-      `start_execution()`.
+      `start_execution()`. Until then the images built from this tree do not run with a
+      Core that writes the Nuclio configuration. The workflows are edited and have not
+      run on GitHub.
 
 ### Phase 5: pass-through for `http`, `openai`, `openinference` (about 4 weeks)
 

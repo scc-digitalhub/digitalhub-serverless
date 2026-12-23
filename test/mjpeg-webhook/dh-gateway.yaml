@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
 # SPDX-License-Identifier: Apache-2.0
 
-# The mjpeg-webhook scenario under the gateway: one frame in five of an MJPEG
+# The mjpeg-webhook scenario: one frame in five of an MJPEG
 # stream to the function, what it returns posted to a webhook.
 version: 1
 name: mjpeg-to-webhook

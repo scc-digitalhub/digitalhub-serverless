@@ -161,8 +161,9 @@ class TestParameters:
 
 
 class TestNonFiniteOutputs:
-    """numpy.log yields -inf and nan; nuclio encodes them as strings, which the
-    trigger turns back into IEEE values for gRPC."""
+    """numpy.log yields -inf and nan. The function writes them as Python does,
+    as the bare words NaN and -Infinity; the interface reads them, gives gRPC
+    clients the IEEE values and REST clients the strings of the protocol."""
 
     SENT = [0.0, -1.0, 1.0, math.e]
 
@@ -215,11 +216,12 @@ class TestFunctionErrors:
     def test_numpy_scalars_are_rejected_not_zeroed(self, echo):
         with pytest.raises(grpc.RpcError) as error:
             echo.grpc_infer(grpc_request("echo", self.REQUEST_TENSORS, parameters={"op": "numpy_scalars"}))
+        # a numpy scalar is not JSON: the answer of the function cannot be written
         assert error.value.code() == grpc.StatusCode.INTERNAL
-        assert "np.float32(1.0)" in error.value.details()
+        assert "float32 is not JSON serializable" in error.value.details()
         response = echo.infer({"parameters": {"op": "numpy_scalars"}, "inputs": [rest_tensor("x", "FP32", np.float32([1]))]})
         assert response.status_code == 500
-        assert "expected a number" in response.json()["error"]
+        assert "float32 is not JSON serializable" in response.json()["error"]
 
     def test_service_recovers_after_errors(self, echo):
         response = echo.grpc_infer(grpc_request("echo", self.REQUEST_TENSORS))

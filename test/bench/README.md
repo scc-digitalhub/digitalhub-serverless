@@ -6,32 +6,32 @@ SPDX-License-Identifier: Apache-2.0
 
 # Benchmarks
 
-`bench` measures one serverless implementation on one machine with the scenarios of the
-[design](../../docs/design/serverless-gateway.md), section 10. The same command
-measures today's processor now and the gateway later, so the two can be compared on the
-same machine.
+`bench` measures the serverless gateway on one machine with the scenarios of the
+[design](../../docs/design/serverless-gateway.md), section 10. The same command measured
+the Nuclio-based processor the gateway replaced, on the same machine; those results are
+kept in `results/` as the baseline, and the tables below compare the two. The processor
+is no longer in this repository (its last commit is `c5132a0`), so its figures cannot be
+taken again from this tree. Where a table says "today's processor", it is that one.
 
 There are two families of scenarios:
 
-- **Function scenarios** run a Python function under the target (`processor` today,
-  `gateway` from phase 1).
+- **Function scenarios** run a Python function under the gateway.
 - **Pass-through scenarios** put the target in front of a mock server that is part of
   this command and has a fixed, known timing. With `-target direct` there is nothing in
-  between, which is the reference; with `-target gateway` (from phase 5) the difference
-  is the overhead of the gateway. Today's processor cannot do this.
+  between, which is the reference; the gateway joins them when it has a pass-through
+  (phase 5), and the difference will be its overhead.
 
 ## Run
 
 From the repository root:
 
-    go run ./test/bench                       # function scenarios, today's processor
+    go run ./test/bench                       # function scenarios, the gateway
     go run ./test/bench -target direct        # pass-through scenarios, no gateway
     go run ./test/bench -scenario http-echo-1k,job-noop
-    go run ./test/bench -target gateway       # from phase 1
 
-It builds the target without cgo, with symbols stripped. The function scenarios need the
-Python environment described in [test/behaviour](../behaviour/README.md), plus Pillow for
-the MJPEG scenario:
+It builds the gateway without cgo, with symbols stripped. The functions run with the
+interpreter the harness finds (`DH_TEST_PYTHON`, else `venv/bin/python` of the
+repository, else `python3`); the media scenarios need Pillow in it:
 
     venv/bin/pip install pillow
 
@@ -40,7 +40,7 @@ is `<target>-<os>-<arch>`.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-target` | `processor` | `processor`, `gateway` or `direct` |
+| `-target` | `gateway` | `gateway` or `direct` |
 | `-scenario` | all | comma-separated names; scenarios that do not apply to the target are skipped |
 | `-duration` | `10s` | measured time of each load scenario |
 | `-warmup` | `2s` | load applied before measuring |
@@ -58,7 +58,7 @@ is `<target>-<os>-<arch>`.
 | `http-echo-1m` | the same with 1 MB | the same |
 | `http-json-1k` | POST 1 KB of JSON, decoded for the handler and returned in a JSON object | the same |
 | `http-async-io` | `async def` handler awaiting 100 ms; 2 workers, 64 connections | the same |
-| `http-async-io-c32` | the same, each worker handling 32 calls at the same time; gateway only, today's processor has no such setting | the same |
+| `http-async-io-c32` | the same, each worker handling 32 calls at the same time | the same |
 | `openinference-rest` | an FP32 1×3×224×224 tensor as JSON to a handler that answers 1000 scores; 2 workers, 8 connections | the same |
 | `openinference-grpc` | the same tensor as raw bytes over gRPC | the same |
 | `mjpeg-720p30` | a 1280×720 MJPEG stream at 30 frames/s; the handler decodes and re-encodes each frame; results to a webhook sink | frames processed per second, frames the source had to skip, CPU per frame |
@@ -94,9 +94,8 @@ With `-images` each picture is shown for one second, scaled to cover the frame, 
 same moving shapes and bar code. `-video` selects the file the scenario plays.
 
 Decoding H.264 needs a target built with cgo, the `openh264` build tag and libopenh264
-installed. The command builds that variant itself for this scenario, leaving the TVM
-runtime out so that TVM's headers are not needed. No released image decodes H.264,
-today's or the gateway's: the decoder is opt-in at build time
+installed. The command builds that variant itself for this scenario. No released image
+decodes H.264: the decoder is opt-in at build time
 ([docs/openh264.md](../../docs/openh264.md)). This scenario measures a capability of the
 code, which the full image of the gateway gets with `--build-arg WITH_OPENH264=true`.
 
@@ -199,8 +198,8 @@ on the same laptop as the baselines.
 | `job-noop` | 16.2 s | 0.10 s |
 | `idle-rss` | 1 096 MB in 3 processes | 1 064 MB in 3 processes |
 | `binary-size` | 70.8 MB | 18.3 MB |
-| layer image (`Dockerfile.gateway-layer`, linux/arm64) | 303 MB, 237 MB compressed | 252 MB, 222 MB compressed |
-| full image (`Dockerfile.gateway-handler`, linux/arm64) | 2 264 MB, 883 MB compressed | 1 567 MB, 658 MB compressed |
+| layer image (`Dockerfile.layer`, linux/arm64) | 303 MB, 237 MB compressed | 252 MB, 222 MB compressed |
+| full image (`Dockerfile.handler`, linux/arm64) | 2 264 MB, 883 MB compressed | 1 567 MB, 658 MB compressed |
 
 `http-async-io` does not change because both run one request at a time per process.
 `http-async-io-c32` sets the gateway's `concurrency` to 32, which lets an async handler

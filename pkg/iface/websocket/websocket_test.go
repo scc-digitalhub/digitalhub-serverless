@@ -331,7 +331,10 @@ func TestNoMoreClientsThanAllowed(t *testing.T) {
 			if !strings.Contains(string(body), "too many websocket connections") {
 				t.Errorf("Body = %q", body)
 			}
-			// a client leaves: its place is free again
+			// A client leaves: its place is free again. A client is counted a
+			// moment after its handshake is answered, so all of them are waited
+			// for first: "one fewer" would otherwise be true too early.
+			eventually(t, "the clients to be counted", func() bool { return server.Clients() == test.allowed })
 			conns[0].Close()
 			eventually(t, "the place to be free", func() bool { return server.Clients() == test.allowed-1 })
 			connect(t, url)
@@ -512,6 +515,7 @@ func TestAClientThatVanishesGivesUpItsPlace(t *testing.T) {
 	// A client whose connection stays open and that is not there any more:
 	// it reads nothing, so it answers no ping. It holds the only place.
 	vanished := connect(t, url)
+	eventually(t, "the client to be counted", func() bool { return server.Clients() == 1 })
 	if _, response, err := websocket.DefaultDialer.Dial(url, nil); err == nil || response == nil || response.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("A second client while the place is taken: %v %v, want 503", response, err)
 	}

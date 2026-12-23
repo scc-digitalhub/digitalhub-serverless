@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
 # SPDX-License-Identifier: Apache-2.0
 
-# The websocket_stream scenario under the gateway: what each client sends is a
+# The websocket_stream scenario: what each client sends is a
 # stream of bytes; every 20 ms its latest window, if it grew by a chunk, to
 # the function, and what it returns back to that client.
 version: 1

@@ -12,7 +12,7 @@ on:
       - "**/testdata/**"
       - "test/cgo/**"
       - "test/bench/media/**"
-      - "Dockerfile.gateway-cgo"
+      - "Dockerfile.cgo"
       - "images/tvm/release-images.json"
       - ".github/workflows/gateway-cgo-tests.yml"
   push:
@@ -25,7 +25,7 @@ on:
       - "**/testdata/**"
       - "test/cgo/**"
       - "test/bench/media/**"
-      - "Dockerfile.gateway-cgo"
+      - "Dockerfile.cgo"
       - "images/tvm/release-images.json"
       - ".github/workflows/gateway-cgo-tests.yml"
   workflow_dispatch:
@@ -80,7 +80,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.gateway-cgo
+          file: Dockerfile.cgo
           load: true
           tags: dhgateway-cgo
           build-args: |

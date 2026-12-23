@@ -226,8 +226,8 @@ A worker exits with status 0 after `stop` or end of stream, and non-zero after `
 
 ## 8. What a Python function sees
 
-`dhserverless` maps frames to the handler API as today's functions expect it; the rules
-are recorded from the current processor in
+`dhserverless` maps frames to the handler API as existing functions expect it; the rules
+were recorded from the processor the gateway replaced and are kept in
 [test/behaviour](../../test/behaviour/README.md).
 
 - `event.body` is `bytes`; `None` when `has_body` is false. When `content_type` is exactly

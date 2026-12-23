@@ -296,7 +296,7 @@ func (r *runner) videoBinary() (string, error) {
 		return r.h264Binary, r.h264BuildErr
 	}
 	r.h264Binary, r.h264BuildErr = harness.BuildBinaryWith(r.target, r.workRoot, harness.BuildOptions{
-		Name: "target-h264", Strip: true, CGO: true, Tags: []string{"openh264"}, WithoutTVM: true,
+		Name: "target-h264", Strip: true, CGO: true, Tags: []string{"openh264"},
 	})
 	if r.h264BuildErr == nil && r.h264Binary == "" {
 		r.h264BuildErr = errors.New("nothing to build for this target")

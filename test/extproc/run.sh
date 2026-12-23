@@ -1,14 +1,21 @@
-#/bin/bash
+#!/bin/bash
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Runs the external processor of this scenario under the gateway. From the
+# repository root:
+#
+#     sh ./test/extproc/run.sh
+#
+# Envoy and the upstream service are in envoy-compose/. The function runs with
+# the python3 of PATH, or with the interpreter that DH_PYTHON names.
 
 # get current dir. Should be project root
 CURRENT_DIR=$(pwd)
 
-# set PYTHONPATH
-export PYTHONPATH=$CURRENT_DIR/test/extproc
+# the function, and the worker package of this repository
+export PYTHONPATH=$CURRENT_DIR/test/extproc:$CURRENT_DIR/py${PYTHONPATH:+:$PYTHONPATH}
 echo "PYTHONPATH: $PYTHONPATH"
 
-# set NUCLIO_PYTHON_WRAPPER_PATH
-export NUCLIO_PYTHON_WRAPPER_PATH=$CURRENT_DIR/test/nuclio-wrapper/_nuclio_wrapper.py
-echo "NUCLIO_PYTHON_WRAPPER_PATH: $NUCLIO_PYTHON_WRAPPER_PATH"
-
-go run ./cmd/processor --config=${CURRENT_DIR}/test/extproc/extproc-processor.yaml
+go run ./cmd/dhgateway run --config ${CURRENT_DIR}/test/extproc/dh-gateway.yaml

@@ -1,14 +1,12 @@
 // SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
 // SPDX-License-Identifier: Apache-2.0
 
-// Package harness starts a Python function under one of the serverless
-// implementations, so the same behaviour tests and benchmarks can run against
-// each of them. It does not depend on the testing package: the benchmark
-// command uses it too.
+// Package harness starts a Python function under the serverless gateway, for
+// the behaviour tests and the benchmarks. It does not depend on the testing
+// package: the benchmark command uses it too.
 package harness
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -28,10 +26,7 @@ import (
 type Target string
 
 const (
-	// TargetProcessor is today's processor (cmd/processor).
-	TargetProcessor Target = "processor"
-	// TargetGateway is the serverless gateway (cmd/dhgateway), from phase 1 of
-	// docs/design/serverless-gateway.md.
+	// TargetGateway is the serverless gateway (cmd/dhgateway).
 	TargetGateway Target = "gateway"
 	// TargetDirect is no implementation at all: the client talks straight to
 	// the workload. It is the reference for the overhead of pass-through.
@@ -57,7 +52,7 @@ type Function struct {
 	// Workers is the number of Python processes. Default 1.
 	Workers int
 	// Concurrency is the number of calls a process handles at the same time.
-	// Default 1. Today's processor has no such setting and ignores it.
+	// Default 1.
 	Concurrency int
 	// QueueTimeout is how long a request waits for a free worker before it is
 	// rejected. Zero keeps the target's default (10 s).
@@ -66,7 +61,8 @@ type Function struct {
 	JobInput string
 	// Attributes are the attributes of the interface, for the kinds that have
 	// some (openinference, mjpeg, rtsp), with the names of README.md. A sink
-	// is written as {"kind": ..., "attributes": {...}}.
+	// is written as {"kind": ..., "attributes": {...}}, or with its attributes
+	// next to its kind as the configuration has them.
 	Attributes map[string]any
 	// Env is added to the environment of the function, as "NAME=value".
 	Env []string
@@ -107,21 +103,16 @@ func RepoRoot() string {
 }
 
 // ResolvePython returns the interpreter to run functions with: DH_TEST_PYTHON,
-// else INTEGRATION_PYTHON, else a virtual environment of the repository, else
-// python3 from PATH. For TargetProcessor it must have the packages of the processor's Python
-// wrapper (nuclio-sdk and msgpack);
-// TargetGateway needs nothing installed.
+// else a virtual environment of the repository, else python3 from PATH. The
+// gateway needs nothing installed in it; a function needs what it imports.
 func ResolvePython() (string, error) {
-	for _, name := range []string{"DH_TEST_PYTHON", "INTEGRATION_PYTHON"} {
-		if value := os.Getenv(name); value != "" {
-			return value, nil
-		}
+	if value := os.Getenv("DH_TEST_PYTHON"); value != "" {
+		return value, nil
 	}
 	root := RepoRoot()
 	for _, candidate := range []string{
 		filepath.Join(root, "venv", "bin", "python"),
 		filepath.Join(root, ".venv", "bin", "python"),
-		filepath.Join(root, "venv3.10", "bin", "python3.10"),
 	} {
 		if _, err := os.Stat(candidate); err == nil {
 			return candidate, nil
@@ -140,9 +131,6 @@ type BuildOptions struct {
 	// RTSP interface needs cgo and the openh264 tag.
 	CGO  bool
 	Tags []string
-	// WithoutTVM leaves the TVM runtime out of a cgo build, so that it does
-	// not need TVM's headers and libraries.
-	WithoutTVM bool
 }
 
 // BuildBinary builds the target's executable into dir, without cgo, and
@@ -160,8 +148,6 @@ func BuildBinaryWith(target Target, dir string, opts BuildOptions) (string, erro
 	}
 	var pkg, name string
 	switch target {
-	case TargetProcessor:
-		pkg, name = "./cmd/processor", "processor"
 	case TargetGateway:
 		pkg, name = "./cmd/dhgateway", "dhgateway"
 	case TargetDirect:
@@ -179,25 +165,6 @@ func BuildBinaryWith(target Target, dir string, opts BuildOptions) (string, erro
 	}
 	if len(opts.Tags) > 0 {
 		args = append(args, "-tags", strings.Join(opts.Tags, ","))
-	}
-	if opts.WithoutTVM && target == TargetProcessor {
-		// the TVM runtime is linked in by one file of cmd/processor that is
-		// compiled only with cgo: build with an empty file in its place
-		stub := filepath.Join(dir, name+"-runtime_tvm.go")
-		if err := os.WriteFile(stub, []byte("package app\n"), 0o644); err != nil {
-			return "", err
-		}
-		overlay, err := json.Marshal(map[string]any{"Replace": map[string]string{
-			filepath.Join(RepoRoot(), "cmd", "processor", "app", "runtime_tvm.go"): stub,
-		}})
-		if err != nil {
-			return "", err
-		}
-		overlayPath := filepath.Join(dir, name+"-overlay.json")
-		if err := os.WriteFile(overlayPath, overlay, 0o644); err != nil {
-			return "", err
-		}
-		args = append(args, "-overlay", overlayPath)
 	}
 	args = append(args, pkg)
 	build := exec.Command("go", args...)
@@ -225,8 +192,6 @@ func Start(opts Options, fn Function) (*Instance, error) {
 		opts.LogLevel = "info"
 	}
 	switch opts.Target {
-	case TargetProcessor:
-		return startProcessor(opts, fn)
 	case TargetGateway:
 		return startGateway(opts, fn)
 	default:
@@ -314,88 +279,6 @@ func startGateway(opts Options, fn Function) (*Instance, error) {
 	)
 	env = append(env, fn.Env...)
 	cmd := exec.Command(opts.Binary, "run", "--config", configPath)
-	return instance, instance.run(cmd, env)
-}
-
-// processorPlatformConfig disables the web admin (:8081) and health check (:8082)
-// servers every processor starts by default, so no fixed port is bound.
-const processorPlatformConfig = `webAdmin:
-  enabled: false
-healthCheck:
-  enabled: false
-logger:
-  sinks:
-    stdout:
-      kind: stdout
-  system:
-    - level: %[1]s
-      sink: stdout
-  functions:
-    - level: %[1]s
-      sink: stdout
-`
-
-func startProcessor(opts Options, fn Function) (*Instance, error) {
-	// numWorkers, not maxWorkers: the standalone processor ignores maxWorkers
-	// and would start one worker.
-	trigger := map[string]any{
-		"kind":       string(fn.Kind),
-		"numWorkers": fn.Workers,
-	}
-	if fn.QueueTimeout > 0 {
-		trigger["workerAvailabilityTimeoutMilliseconds"] = fn.QueueTimeout.Milliseconds()
-	}
-	instance := &Instance{LogPath: filepath.Join(opts.WorkDir, "target.log")}
-	switch fn.Kind {
-	case KindHTTP:
-		port, err := freePort()
-		if err != nil {
-			return nil, err
-		}
-		trigger["url"] = fmt.Sprintf(":%d", port)
-		instance.URL = fmt.Sprintf("http://127.0.0.1:%d", port)
-	case KindJob:
-		trigger["attributes"] = map[string]any{"event": map[string]any{"body": fn.JobInput}}
-	case KindOpenInference, KindMJPEG, KindRTSP:
-		trigger["attributes"] = fn.Attributes
-	default:
-		return nil, fmt.Errorf("unsupported kind %q", fn.Kind)
-	}
-	// the configuration format and the environment variables the processor reads
-	config := map[string]any{
-		"apiVersion": "nuclio.io/v1",
-		"kind":       "NuclioFunction",
-		"metadata":   map[string]any{"name": "harness", "namespace": "default"},
-		"spec": map[string]any{
-			"runtime":  "python:3.10",
-			"handler":  fn.Handler,
-			"triggers": map[string]any{"main": trigger},
-		},
-	}
-	configData, err := yaml.Marshal(config)
-	if err != nil {
-		return nil, err
-	}
-	configPath := filepath.Join(opts.WorkDir, "function.yaml")
-	if err := os.WriteFile(configPath, configData, 0o644); err != nil {
-		return nil, err
-	}
-	platformPath := filepath.Join(opts.WorkDir, "platform.yaml")
-	platform := fmt.Sprintf(processorPlatformConfig, opts.LogLevel)
-	if err := os.WriteFile(platformPath, []byte(platform), 0o644); err != nil {
-		return nil, err
-	}
-
-	env := os.Environ()
-	env = append(env,
-		"PYTHONPATH="+opts.FunctionsDir,
-		"NUCLIO_PYTHON_WRAPPER_PATH="+filepath.Join(RepoRoot(), "test", "nuclio-wrapper", "_nuclio_wrapper.py"),
-		"NUCLIO_PYTHON_EXE_PATH="+opts.Python,
-		"PATH="+filepath.Dir(opts.Python)+string(os.PathListSeparator)+os.Getenv("PATH"),
-	)
-	env = append(env, fn.Env...)
-
-	cmd := exec.Command(opts.Binary, "--config="+configPath, "--platform-config="+platformPath)
 	return instance, instance.run(cmd, env)
 }
 
@@ -508,8 +391,6 @@ func StartPassthrough(opts Options, p Passthrough) (*Front, error) {
 		return &Front{HTTP: p.UpstreamHTTP, GRPC: p.UpstreamGRPC}, nil
 	case TargetGateway:
 		return nil, errors.New("target gateway has no pass-through yet: it arrives with phase 5")
-	case TargetProcessor:
-		return nil, errors.New("today's processor cannot be put in front of a server")
 	default:
 		return nil, fmt.Errorf("unknown target %q", opts.Target)
 	}

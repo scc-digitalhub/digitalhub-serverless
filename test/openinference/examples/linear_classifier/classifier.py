@@ -18,7 +18,7 @@ Parameters:
   temperature    softmax temperature (default 1.0), echoed in the response
 
 Numpy results are converted with .tolist() before returning: numpy scalars and
-arrays are not JSON, and nuclio would encode them as their repr string.
+arrays are not JSON, and returning them fails the request.
 """
 
 import json

@@ -5,18 +5,18 @@
 #
 """
 Starts the example services (test/openinference/examples), each in its own
-processor, for the duration of the test session.
+gateway, for the duration of the test session.
 
 Environment:
-  OI_PROCESSOR_BIN    processor binary to use; built from cmd/processor when unset
-  OI_PYTHON           Python running the handlers (needs nuclio-sdk, msgpack, numpy);
-                      defaults to the interpreter running the tests
+  OI_GATEWAY_BIN      gateway binary to use; built from cmd/dhgateway when unset
+  OI_PYTHON           Python running the handlers (needs numpy); defaults to the
+                      interpreter running the tests
   OI_EXTERNAL         set to 1 when the services are already running: nothing is
                       built or started, and the ports are the ones in the examples'
-                      processor.yaml
+                      dh-gateway.yaml
 
 Each started service listens on free ports, written into a copy of its
-processor.yaml, so no fixed port needs to be available.
+dh-gateway.yaml, so no fixed port needs to be available.
 """
 
 import os
@@ -51,6 +51,7 @@ class Service:
     version: str
     rest_port: int = None
     grpc_port: int = None
+    health_port: int = None
     process: subprocess.Popen = None
     log: Path = None
     _http: requests.Session = field(default_factory=requests.Session)
@@ -105,12 +106,13 @@ SERVICES = {
 }
 
 PORT_ATTRIBUTE = re.compile(r"^(\s*(rest_port|grpc_port):\s*)(\d+)\s*$", re.MULTILINE)
+HEALTH_ADDRESS = re.compile(r'^(health:\s*\{address:\s*"127\.0\.0\.1:)(\d+)("\})\s*$', re.MULTILINE)
 
 
 def free_ports(count):
     """count distinct free ports: the sockets stay bound until all are chosen, so
     the OS cannot hand out the same port twice. A port can still be taken by
-    another process before the processor binds it."""
+    another process before the gateway binds it."""
     sockets = []
     try:
         for _ in range(count):
@@ -124,30 +126,32 @@ def free_ports(count):
 
 
 def configured_ports(service):
-    """The ports in the example's processor.yaml (for services started by hand)."""
+    """The ports in the example's dh-gateway.yaml (for services started by hand)."""
     ports = {name: int(port) for _, name, port in
-             PORT_ATTRIBUTE.findall((EXAMPLES / service.directory / "processor.yaml").read_text())}
+             PORT_ATTRIBUTE.findall((EXAMPLES / service.directory / "dh-gateway.yaml").read_text())}
     return ports["rest_port"], ports["grpc_port"]
 
 
 def write_config(service, directory):
-    """A copy of the example's processor.yaml listening on the service's ports."""
+    """A copy of the example's dh-gateway.yaml listening on the service's ports."""
     ports = {"rest_port": service.rest_port, "grpc_port": service.grpc_port}
-    source = (EXAMPLES / service.directory / "processor.yaml").read_text()
+    source = (EXAMPLES / service.directory / "dh-gateway.yaml").read_text()
     config, replaced = PORT_ATTRIBUTE.subn(lambda m: f"{m.group(1)}{ports[m.group(2)]}", source)
-    assert replaced == 2, f"{service.directory}/processor.yaml must set rest_port and grpc_port"
-    path = directory / f"{service.directory}-processor.yaml"
+    assert replaced == 2, f"{service.directory}/dh-gateway.yaml must set rest_port and grpc_port"
+    config, replaced = HEALTH_ADDRESS.subn(lambda m: f"{m.group(1)}{service.health_port}{m.group(3)}", config)
+    assert replaced == 1, f"{service.directory}/dh-gateway.yaml must set the health address"
+    path = directory / f"{service.directory}-dh-gateway.yaml"
     path.write_text(config)
     return path
 
 
-def build_processor(directory):
-    binary = directory / "processor"
-    env = dict(os.environ, CGO_ENABLED="0")  # without cgo the TVM runtime is left out
-    result = subprocess.run(["go", "build", "-o", str(binary), "./cmd/processor"],
+def build_gateway(directory):
+    binary = directory / "dhgateway"
+    env = dict(os.environ, CGO_ENABLED="0")
+    result = subprocess.run(["go", "build", "-o", str(binary), "./cmd/dhgateway"],
                             cwd=REPOSITORY, env=env, capture_output=True, text=True)
     if result.returncode != 0:
-        pytest.exit(f"cannot build the processor:\n{result.stderr}", returncode=1)
+        pytest.exit(f"cannot build the gateway:\n{result.stderr}", returncode=1)
     return binary
 
 
@@ -166,14 +170,13 @@ def start(service, binary, python, logs):
     service.log = logs / f"{service.directory}.log"
     env = dict(
         os.environ,
-        PYTHONPATH=str(directory),
-        NUCLIO_PYTHON_WRAPPER_PATH=str(OPENINFERENCE_DIR.parent / "nuclio-wrapper" / "_nuclio_wrapper.py"),
-        NUCLIO_PYTHON_EXE_PATH=python,
+        # the function, and the worker package of this repository
+        PYTHONPATH=os.pathsep.join([str(directory), str(REPOSITORY / "py")]),
+        DH_PYTHON=python,
     )
     with open(service.log, "wb") as log:
         service.process = subprocess.Popen(
-            [str(binary), "--config", str(config),
-             "--platform-config", str(EXAMPLES / "platform.yaml")],
+            [str(binary), "run", "--config", str(config)],
             cwd=REPOSITORY, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
 
@@ -196,11 +199,11 @@ def services(tmp_path_factory):
             service.rest_port, service.grpc_port = configured_ports(service)
     else:
         workdir = tmp_path_factory.mktemp("openinference")
-        binary = os.environ.get("OI_PROCESSOR_BIN") or build_processor(workdir)
+        binary = os.environ.get("OI_GATEWAY_BIN") or build_gateway(workdir)
         python = os.environ.get("OI_PYTHON", sys.executable)
-        ports = iter(free_ports(2 * len(SERVICES)))
+        ports = iter(free_ports(3 * len(SERVICES)))
         for service in SERVICES.values():
-            service.rest_port, service.grpc_port = next(ports), next(ports)
+            service.rest_port, service.grpc_port, service.health_port = next(ports), next(ports), next(ports)
             start(service, binary, python, workdir)
 
     try:

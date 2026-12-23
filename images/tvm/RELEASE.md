@@ -58,6 +58,6 @@ The Go source is checked out separately from the workflow's TVM build recipes.
 Native tests and the Docker build use that source checkout. The native tests are those
 of `pkg/workload/tvm` and `pkg/iface/openinference` with the `tvm` tag; the tests that
 serve compiled models through the gateway run on pull requests, in the image of
-`Dockerfile.gateway-cgo` ([test/cgo](../../test/cgo/README.md)). The historical
+`Dockerfile.cgo` ([test/cgo](../../test/cgo/README.md)). The historical
 `0.16.1` source tag predates CUDA support and cannot produce CUDA images. Keep
 that tag unchanged and use a new project release containing the CUDA code.

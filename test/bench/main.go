@@ -134,7 +134,7 @@ type loadScenario struct {
 }
 
 func main() {
-	target := flag.String("target", string(harness.TargetProcessor), "implementation to measure: processor, gateway or direct")
+	target := flag.String("target", string(harness.TargetGateway), "what to measure: gateway, or direct for the pass-through references")
 	only := flag.String("scenario", "", "comma-separated scenario names; all when empty")
 	duration := flag.Duration("duration", 10*time.Second, "measured time of each load scenario")
 	warmup := flag.Duration("warmup", 2*time.Second, "load applied before measuring")
@@ -190,8 +190,9 @@ func main() {
 	jsonBody, _ := json.Marshal(map[string]any{"id": 1, "text": strings.Repeat("x", 980)})
 	// function scenarios run a Python function under the target; pass-through
 	// scenarios put the target in front of a mock server of this command
-	function := []harness.Target{harness.TargetProcessor, harness.TargetGateway}
-	passthrough := []harness.Target{harness.TargetDirect, harness.TargetGateway}
+	function := []harness.Target{harness.TargetGateway}
+	// the gateway joins these when it has a pass-through (phase 5 of the design)
+	passthrough := []harness.Target{harness.TargetDirect}
 	scenarios := []struct {
 		name    string
 		targets []harness.Target
@@ -224,7 +225,7 @@ func main() {
 				handler: "bench_async:handler", workers: 2, concurrency: 64,
 			})
 		}},
-		{"http-async-io-c32", []harness.Target{harness.TargetGateway}, func() ScenarioResult {
+		{"http-async-io-c32", function, func() ScenarioResult {
 			return r.load(loadScenario{
 				name: "http-async-io-c32", description: "async handler awaiting 100 ms of simulated I/O, each worker handling 32 calls at the same time",
 				handler: "bench_async:handler", workers: 2, concurrency: 64, perWorker: 32,
