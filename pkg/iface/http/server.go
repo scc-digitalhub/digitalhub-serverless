@@ -117,9 +117,15 @@ func (s *Server) Addr() string {
 }
 
 // Shutdown stops accepting requests and waits for those in flight until ctx
-// is done.
+// is done; then it closes the connections left, which cancels their calls.
 func (s *Server) Shutdown(ctx context.Context) error {
-	return s.server.Shutdown(ctx)
+	err := s.server.Shutdown(ctx)
+	if err != nil {
+		s.opts.Logger.Warn("http interface did not shut down in time, closing its connections",
+			"name", s.opts.Name, "error", err.Error())
+		s.server.Close() // nolint: errcheck
+	}
+	return err
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {

@@ -170,30 +170,42 @@ func (oi *openInference) Shutdown(ctx context.Context) error {
 		defer cancel()
 	}
 
+	// REST and gRPC stop together, so that one slow to stop does not use up
+	// the time of the other
+	var stopping sync.WaitGroup
 	if oi.restServer != nil {
-		if err := oi.restServer.Shutdown(ctx); err != nil {
-			oi.logger.Warn("REST server did not shut down in time, closing its connections",
-				"error", err)
-			oi.restServer.Close() // nolint: errcheck
-		}
+		stopping.Add(1)
+		go func() {
+			defer stopping.Done()
+			if err := oi.restServer.Shutdown(ctx); err != nil {
+				oi.logger.Warn("REST server did not shut down in time, closing its connections",
+					"error", err)
+				oi.restServer.Close() // nolint: errcheck
+			}
+		}()
 	}
 
 	if oi.grpcServer != nil {
-		stopped := make(chan struct{})
+		stopping.Add(1)
 		go func() {
-			oi.grpcServer.GracefulStop()
-			close(stopped)
+			defer stopping.Done()
+			stopped := make(chan struct{})
+			go func() {
+				oi.grpcServer.GracefulStop()
+				close(stopped)
+			}()
+			select {
+			case <-stopped:
+			case <-ctx.Done():
+				oi.logger.Warn("gRPC server did not shut down in time, closing its connections")
+				// Stop closes listeners and connections at once, but returns only when
+				// every handler has: one blocked in a function call would block it, so
+				// it is not waited for
+				go oi.grpcServer.Stop()
+			}
 		}()
-		select {
-		case <-stopped:
-		case <-ctx.Done():
-			oi.logger.Warn("gRPC server did not shut down in time, closing its connections")
-			// Stop closes listeners and connections at once, but returns only when
-			// every handler has: one blocked in a function call would block it, so
-			// it is not waited for
-			go oi.grpcServer.Stop()
-		}
 	}
+	stopping.Wait()
 
 	// Wait for the serving goroutines. grpc's Serve, like Stop, returns only once
 	// its handlers have, so after a forced close this wait is bounded too.

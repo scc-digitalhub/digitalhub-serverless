@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -352,20 +353,37 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 
 	// stop accepting, let the calls in flight finish, then stop the workload
 	gates.Drain()
-	// one deadline bounds both steps, so the whole drain fits in drainTimeout
+	// The interfaces stop together, each with the whole drain timeout: when it
+	// is over, those not done close their connections and so cancel their
+	// calls. Those calls get a short grace to unwind before the workload stops.
 	drainCtx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout.Or(20*time.Second))
 	defer cancel()
 	stopServices(drainCtx, services)
-	gateway.Drain(drainCtx)
+	deadline, _ := drainCtx.Deadline()
+	unwindCtx, unwindCancel := context.WithDeadline(context.Background(), deadline.Add(unwindGrace))
+	defer unwindCancel()
+	gateway.Drain(unwindCtx)
 	closeWorkload()
 	logger.Info("gateway stopped")
 	return exitCode
 }
 
+// unwindGrace is how long the calls cancelled at the end of the drain have to
+// return before the workload is stopped under them.
+const unwindGrace = 2 * time.Second
+
+// stopServices shuts the services down concurrently, so that one slow to stop
+// does not use up the time of the others.
 func stopServices(ctx context.Context, services []service) {
+	var wg sync.WaitGroup
 	for _, running := range services {
-		running.Shutdown(ctx) // nolint: errcheck
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			running.Shutdown(ctx) // nolint: errcheck
+		}()
 	}
+	wg.Wait()
 }
 
 // errInvalidInterface marks a failure to start an interface that is a mistake

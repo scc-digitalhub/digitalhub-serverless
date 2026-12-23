@@ -1336,7 +1336,7 @@ its `http` and `openai` parts can be done before phases 2 and 3.
 
 ### Phase 0: groundwork (about 1 week)
 
-- [ ] Agree the contract of section 4 with Core.
+- [x] Agree the contract of section 4 with Core.
 - [x] Freeze the config schema (6.9): `pkg/config/dh-gateway.schema.json`, with valid and
       invalid examples checked by `go test ./pkg/config/`.
 - [x] Freeze the capability interfaces (6.4) and the pipeline (6.5): `pkg/core`,

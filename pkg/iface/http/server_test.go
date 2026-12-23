@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
@@ -178,5 +179,56 @@ func TestStreamedResponse(t *testing.T) {
 	}
 	if err == nil {
 		t.Error("Expected the client to see a broken response for a stream that ended early")
+	}
+}
+
+// blockingPipeline holds every call until its context is done.
+type blockingPipeline struct {
+	entered   chan struct{}
+	cancelled chan struct{}
+}
+
+func (b *blockingPipeline) Invoke(ctx context.Context, _ pipeline.Call, _ *core.Event) (*core.Response, error) {
+	close(b.entered)
+	<-ctx.Done()
+	close(b.cancelled)
+	return nil, ctx.Err()
+}
+
+func (b *blockingPipeline) TryInvoke(ctx context.Context, call pipeline.Call, ev *core.Event) (*core.Response, error) {
+	return b.Invoke(ctx, call, ev)
+}
+
+func (b *blockingPipeline) Stream(context.Context, pipeline.Call, func(context.Context) (int, error)) error {
+	return errors.New("not used")
+}
+
+// A call still in flight when the shutdown deadline passes is cancelled: the
+// workload must not be stopped under it while it goes on.
+func TestShutdownPastDeadlineCancelsCallsInFlight(t *testing.T) {
+	blocking := &blockingPipeline{entered: make(chan struct{}), cancelled: make(chan struct{})}
+	server, err := New(Options{Name: "api", Address: "127.0.0.1:0", MaxBodySize: 1024, Pipeline: blocking})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go http.Get("http://" + server.Addr()) // nolint: errcheck
+	select {
+	case <-blocking.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call did not reach the pipeline")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := server.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Shutdown returned %v, want a deadline error", err)
+	}
+	select {
+	case <-blocking.cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call in flight was not cancelled after the deadline")
 	}
 }
