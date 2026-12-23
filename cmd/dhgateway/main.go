@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -28,12 +30,15 @@ import (
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/job"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/media"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/mjpeg"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/openai"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/openinference"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/relay"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/rtsp"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/websocket"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/obs"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/supervisor"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/workload/server"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/workload/tvm"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/workload/worker"
 )
@@ -141,26 +146,52 @@ func supported(cfg *config.Config) error {
 			return errors.New("workload kind tvm needs a gateway built with the tvm tag: this one was built without it")
 		}
 	case config.KindServer:
-		return errors.New("workload kind server is not implemented yet (phase 5 of the plan)")
+		if err := server.CheckAddresses(workload.HTTP, workload.GRPC, workload.AllowRemote); err != nil {
+			return fmt.Errorf("invalid configuration:\n  at /workload: %v", err)
+		}
+		// the readiness checks must fit what the server serves
+		checked, err := server.New(serverOptions(cfg, nil))
+		if err != nil {
+			return fmt.Errorf("invalid configuration:\n  at /workload: %v", err)
+		}
+		checked.Close(context.Background()) // nolint: errcheck
 	case config.KindWorker:
 		return errors.New("workload kind worker is not implemented yet (phase 6 of the plan)")
 	}
-	phases := map[string]int{
-		config.InterfaceOpenAI: 5,
-	}
+	relayed := workload.Kind == config.KindServer
 	for index, iface := range cfg.Interfaces {
-		if phase, later := phases[iface.Kind]; later {
-			return fmt.Errorf("interface kind %s is not implemented yet (phase %d of the plan)", iface.Kind, phase)
-		}
 		// what the schema cannot say about the attributes of an interface
 		var err error
 		switch iface.Kind {
+		case config.InterfaceHTTP, config.InterfaceOpenAI:
+			if relayed && workload.HTTP == "" {
+				err = fmt.Errorf("the %s interface relays HTTP to the workload, which has no workload.http", iface.Kind)
+			}
 		case config.InterfaceOpenInference:
-			_, err = openinference.NewConfiguration(iface.Decode)
-		case config.InterfaceExtProc:
+			var configuration *openinference.Configuration
+			configuration, err = openinference.NewConfiguration(iface.Decode)
+			switch {
+			case err != nil:
+			case !relayed && (configuration.Translate || configuration.Validate):
+				err = errors.New("translate and validate apply to a server workload, which is relayed to: with this workload the gateway converts and validates every request itself")
+			case !relayed:
+			case configuration.EnableREST && workload.HTTP == "":
+				err = errors.New("the REST port is relayed to the workload, which has no workload.http: set it, or set enable_rest to false")
+			case configuration.EnableGRPC && configuration.Translate && workload.HTTP == "":
+				err = errors.New("translate turns gRPC calls into REST requests to the workload, which has no workload.http")
+			case configuration.EnableGRPC && !configuration.Translate && workload.GRPC == "":
+				err = errors.New("the gRPC port is relayed to the workload, which has no workload.grpc: set it, set enable_grpc to false, or set translate to true to serve gRPC in front of the REST API of the workload")
+			}
+		case config.InterfaceExtProc, config.InterfaceWebSocket:
+			if relayed {
+				err = fmt.Errorf("the %s interface in front of a server workload is not implemented yet (phase 6 of the plan)", iface.Kind)
+				break
+			}
+			if iface.Kind == config.InterfaceWebSocket {
+				_, err = websocket.NewConfiguration(iface.Decode)
+				break
+			}
 			_, err = extproc.NewConfiguration(iface.Decode)
-		case config.InterfaceWebSocket:
-			_, err = websocket.NewConfiguration(iface.Decode)
 		case config.InterfaceMJPEG:
 			var configuration *mjpeg.Configuration
 			if configuration, err = mjpeg.NewConfiguration(iface.Decode); err == nil {
@@ -294,6 +325,13 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 		workload, exitCode = startTVM(cfg, gates, logger)
 		// each copy of the model runs one inference at a time: the others queue
 		maxInFlight = cfg.Workload.Workers
+	case config.KindServer:
+		// No bound by default: a server queues and batches on its own, and a
+		// limit in front of it would work against that.
+		var started *server.Server
+		if started, exitCode = startServer(ctx, cfg, env, gates, logger, fatal); started != nil {
+			workload = started
+		}
 	default:
 		var pool *worker.Pool
 		pool, exitCode = startPython(ctx, cfg, env, gates, logger, fatal)
@@ -427,6 +465,25 @@ func startInterface(cfg *config.Config, iface config.Interface, workload core.Wo
 		if attributes.Port == 0 {
 			attributes.Port = config.DefaultHTTPPort
 		}
+		if upstream, relayed := workload.(core.HTTPUpstream); relayed {
+			// a server workload: requests are relayed, and a body is bounded
+			// only when the configuration says so
+			var limit int64
+			if attributes.MaxBodySize != nil {
+				limit = int64(*attributes.MaxBodySize)
+			}
+			server, err := relay.NewHTTP(relay.HTTPOptions{
+				Kind: httpiface.Kind, Name: iface.Name, Address: fmt.Sprintf(":%d", attributes.Port),
+				Upstream: upstream, Pipeline: gateway, MaxBodySize: limit, Logger: logger,
+			})
+			if err != nil {
+				return nil, "", err
+			}
+			if err := server.Start(); err != nil {
+				return nil, "", err
+			}
+			return server, server.Addr(), nil
+		}
 		maxBodySize := int64(config.DefaultMaxBodySize)
 		if attributes.MaxBodySize != nil {
 			maxBodySize = int64(*attributes.MaxBodySize)
@@ -443,16 +500,53 @@ func startInterface(cfg *config.Config, iface config.Interface, workload core.Wo
 		}
 		return server, server.Addr(), nil
 
+	case config.InterfaceOpenAI:
+		var attributes config.OpenAIInterface
+		if err := iface.Decode(&attributes); err != nil {
+			return nil, "", fmt.Errorf("%w: %v", errInvalidInterface, err)
+		}
+		if attributes.Port == 0 {
+			attributes.Port = config.DefaultHTTPPort
+		}
+		upstream, _ := workload.(core.HTTPUpstream)
+		var limit int64
+		if attributes.MaxBodySize != nil {
+			limit = int64(*attributes.MaxBodySize)
+		}
+		server, err := openai.New(openai.Options{
+			Name: iface.Name, Address: fmt.Sprintf(":%d", attributes.Port), Upstream: upstream, Pipeline: gateway,
+			Observe: attributes.Observe, MaxBodySize: limit, Logger: logger,
+		})
+		if err != nil {
+			return nil, "", err
+		}
+		if err := server.Start(); err != nil {
+			return nil, "", err
+		}
+		return server, server.Addr(), nil
+
 	case config.InterfaceOpenInference:
 		configuration, err := openinference.NewConfiguration(iface.Decode)
 		if err != nil {
 			return nil, "", fmt.Errorf("%w: %v", errInvalidInterface, err)
 		}
 		configuration.Name = iface.Name
-		server, err := openinference.New(openinference.Options{
+		options := openinference.Options{
 			Configuration: configuration, Workload: workload, Pipeline: gateway,
 			Platform: cfg.Workload.Kind, Logger: logger,
-		})
+		}
+		// in front of a server the protocol is relayed, not served
+		var server interface {
+			service
+			Start() error
+			RESTAddr() string
+			GRPCAddr() string
+		}
+		if cfg.Workload.Kind == config.KindServer {
+			server, err = openinference.NewPassThrough(options)
+		} else {
+			server, err = openinference.New(options)
+		}
 		if err != nil {
 			return nil, "", err
 		}
@@ -548,6 +642,109 @@ func startTVM(cfg *config.Config, gates *obs.Gates, logger *slog.Logger) (core.W
 	}
 	gates.Set(obs.GateInitialized, obs.GatePassed, "")
 	return model, 0
+}
+
+// serverOptions are the options of a server workload, as the configuration
+// gives them.
+func serverOptions(cfg *config.Config, env []string) server.Options {
+	workload := cfg.Workload
+	options := server.Options{
+		HTTP: workload.HTTP, GRPC: workload.GRPC,
+		Command: workload.Command, Env: env,
+		// a server is the whole workload: when it exits the gateway does
+		// too, unless the configuration asks to start it again in place
+		Restart:     workload.Restart == "always",
+		InitTimeout: workload.InitTimeout.Or(0),
+		Protocol:    server.ProtocolHTTP,
+	}
+	// what "ready" means when the configuration does not say: the protocol
+	// of the interface the server is behind
+	kinds := make([]string, len(cfg.Interfaces))
+	for index, iface := range cfg.Interfaces {
+		kinds[index] = iface.Kind
+	}
+	switch {
+	case slices.Contains(kinds, config.InterfaceOpenInference):
+		options.Protocol = server.ProtocolOpenInference
+	case slices.Contains(kinds, config.InterfaceOpenAI):
+		options.Protocol = server.ProtocolOpenAI
+	}
+	if readiness := workload.Readiness; readiness != nil {
+		options.Readiness = server.Readiness{
+			HTTPGet: readiness.HTTPGet, GRPC: readiness.GRPC, TCP: readiness.TCP, Models: readiness.Models,
+			Period: readiness.Period.Or(0), Timeout: readiness.Timeout.Or(0), FailureThreshold: readiness.FailureThreshold,
+		}
+		if warmup := readiness.Warmup; warmup != nil {
+			options.Readiness.Warmup = &server.Warmup{
+				Path: warmup.Path, Method: warmup.Method, ContentType: warmup.ContentType, Timeout: warmup.Timeout.Or(0),
+			}
+			// a string is the body as it is; any other value is its JSON form
+			switch body := warmup.Body.(type) {
+			case nil:
+			case string:
+				options.Readiness.Warmup.Body = []byte(body)
+			default:
+				options.Readiness.Warmup.Body, _ = json.Marshal(body)
+			}
+		}
+	}
+	return options
+}
+
+// startServer starts a managed server, or connects to an external one, and
+// waits until it is ready. It returns the workload, or nil and the exit code
+// of the gateway.
+func startServer(ctx context.Context, cfg *config.Config, env []string, gates *obs.Gates, logger *slog.Logger, fatal chan<- int) (*server.Server, int) {
+	names := map[server.Gate]string{
+		server.GateStarted: obs.GateStarted, server.GateInitialized: obs.GateInitialized, server.GateWarm: obs.GateWarm,
+	}
+	options := serverOptions(cfg, env)
+	options.Logger = logger
+	options.OnGate = func(gate server.Gate, state server.State, detail string) {
+		if ctx.Err() != nil {
+			// the gateway is stopping: a server that leaves is not a failure
+			return
+		}
+		gates.Set(names[gate], obs.GateState(state), detail)
+	}
+	options.OnExit = func(exitCode int) {
+		select {
+		case fatal <- exitCode:
+		default:
+		}
+	}
+	options.OnRestartsExhausted = func() { gates.Kill("the server does not come back") }
+	workload, err := server.New(options)
+	if err != nil {
+		logger.Error("the workload could not be started", "error", err.Error())
+		return nil, core.ExitConfig
+	}
+	if err := workload.Start(ctx); err != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		workload.Close(closeCtx) // nolint: errcheck
+		var exited *server.ExitError
+		var notReady *server.NotReadyError
+		switch {
+		case errors.As(err, &exited):
+			// the exit of the server is the exit of the gateway, so that
+			// the pod shows why
+			logger.Error("the server exited before it was ready", "exit_code", exited.Code)
+			if exited.Code == 0 {
+				return nil, 1
+			}
+			return nil, exited.Code
+		case errors.As(err, &notReady):
+			logger.Error("the server was not ready in time", "after", notReady.After.String(), "detail", notReady.Detail)
+			return nil, core.ExitStart
+		case ctx.Err() != nil:
+			return nil, 0 // asked to stop while starting
+		default:
+			logger.Error("the workload could not be started", "error", err.Error())
+			return nil, core.ExitStart
+		}
+	}
+	return workload, 0
 }
 
 // startPython starts the pool of Python workers and waits until they are

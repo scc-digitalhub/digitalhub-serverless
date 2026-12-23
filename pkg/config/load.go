@@ -47,9 +47,9 @@ var compiled = sync.OnceValues(func() (*jsonschema.Schema, error) {
 })
 
 // Load reads the configuration for a run: the file at path when it exists,
-// else a configuration made from the environment (DH_HANDLER), then the
-// overrides of the environment. An empty path means DH_CONFIG, else
-// DefaultPath.
+// else a configuration made from the environment (DH_HANDLER for a Python
+// function, DH_UPSTREAM for a server to relay to), then the overrides of the
+// environment. An empty path means DH_CONFIG, else DefaultPath.
 func Load(path string) (*Config, error) {
 	explicit := path != ""
 	if path == "" {
@@ -65,6 +65,9 @@ func Load(path string) (*Config, error) {
 	case os.IsNotExist(err) && !explicit && os.Getenv("DH_HANDLER") != "":
 		// standalone use: a Python function on an http interface, no file
 		data = []byte(`{"version": 1, "workload": {"kind": "python", "handler": "handler:handler"}, "interfaces": [{"kind": "http"}]}`)
+	case os.IsNotExist(err) && !explicit && os.Getenv("DH_UPSTREAM") != "":
+		// standalone use: an http interface in front of a server, no file
+		data = []byte(`{"version": 1, "workload": {"kind": "server", "http": "http://127.0.0.1:1"}, "interfaces": [{"kind": "http"}]}`)
 	default:
 		return nil, fmt.Errorf("reading the configuration: %w", err)
 	}
@@ -165,6 +168,11 @@ func override(asJSON []byte, getenv func(string) string) ([]byte, error) {
 		}
 		if set {
 			workload["workers"], changed = workers, true
+		}
+	}
+	if workload, ok := raw["workload"].(map[string]any); ok && workload["kind"] == KindServer {
+		if upstream := getenv("DH_UPSTREAM"); upstream != "" {
+			workload["http"], changed = upstream, true
 		}
 	}
 	port, set, err := integer("DH_HTTP_PORT")

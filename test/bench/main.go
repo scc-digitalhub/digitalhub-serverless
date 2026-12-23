@@ -191,8 +191,9 @@ func main() {
 	// function scenarios run a Python function under the target; pass-through
 	// scenarios put the target in front of a mock server of this command
 	function := []harness.Target{harness.TargetGateway}
-	// the gateway joins these when it has a pass-through (phase 5 of the design)
-	passthrough := []harness.Target{harness.TargetDirect}
+	passthrough := []harness.Target{harness.TargetDirect, harness.TargetGateway}
+	// the gateway joins this one when it relays ext_proc (phase 6 of the design)
+	reference := []harness.Target{harness.TargetDirect}
 	scenarios := []struct {
 		name    string
 		targets []harness.Target
@@ -247,8 +248,12 @@ func main() {
 		{"pt-http-stream", passthrough, r.passthroughHTTPStream},
 		{"openai-chat-stream-1", passthrough, func() ScenarioResult { return r.openAIStream(1) }},
 		{"openai-chat-stream-200", passthrough, func() ScenarioResult { return r.openAIStream(200) }},
-		{"openai-chat-image-5m", passthrough, r.openAIImage},
-		{"extproc-phases", passthrough, r.extProc},
+		{"openai-chat-image-5m", passthrough, func() ScenarioResult { return r.openAIImage(true) }},
+		// only the gateway reads bodies: without it this is the scenario above
+		{"openai-chat-image-5m-route", function, func() ScenarioResult { return r.openAIImage(false) }},
+		{"pt-openinference-rest", passthrough, func() ScenarioResult { return r.passthroughInference(false) }},
+		{"pt-openinference-grpc", passthrough, func() ScenarioResult { return r.passthroughInference(true) }},
+		{"extproc-phases", reference, r.extProc},
 	}
 
 	selected := map[string]bool{}

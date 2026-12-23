@@ -12,6 +12,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,7 +50,11 @@ func mockUpstream() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /echo", func(w http.ResponseWriter, request *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
-		io.Copy(w, request.Body) // nolint: errcheck
+		// The answer begins while the request is still read. Without this an
+		// HTTP/1.1 server drops what is left of the request at the first
+		// write, and the echo is whole only when the body came in one piece.
+		http.NewResponseController(w).EnableFullDuplex() // nolint: errcheck
+		io.Copy(w, request.Body)                         // nolint: errcheck
 	})
 	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, request *http.Request) {
 		serveEvents(w, request, httpStreamFirst, httpStreamInterval, httpStreamChunks, func(index int) string {
@@ -107,18 +113,30 @@ func serveEvents(w http.ResponseWriter, request *http.Request, first, interval t
 	io.WriteString(w, trailer) // nolint: errcheck
 }
 
-// front starts the mock server and puts the target in front of it.
-func (r *runner) front(iface string) (*harness.Front, func(), error) {
+// front starts the mock server and puts the target in front of it. name is
+// the scenario, for the directory of the configuration and the log;
+// attributes are added to the interface.
+func (r *runner) front(name, iface string, attributes map[string]any) (*harness.Front, func(), error) {
 	server, url, err := localServer(mockUpstream())
 	if err != nil {
 		return nil, nil, err
 	}
-	front, err := harness.StartPassthrough(harness.Options{Target: r.target}, harness.Passthrough{Interface: iface, UpstreamHTTP: url})
+	front, err := r.passthrough(name, harness.Passthrough{Interface: iface, UpstreamHTTP: url, Attributes: attributes})
 	if err != nil {
 		server.Close()
 		return nil, nil, err
 	}
 	return front, func() { front.Stop(); server.Close() }, nil
+}
+
+// passthrough puts the target in front of a workload that is already
+// running.
+func (r *runner) passthrough(name string, workload harness.Passthrough) (*harness.Front, error) {
+	workDir := filepath.Join(r.workRoot, name)
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return nil, err
+	}
+	return harness.StartPassthrough(harness.Options{Target: r.target, Binary: r.binary, WorkDir: workDir, LogLevel: r.logLevel}, workload)
 }
 
 func (r *runner) passthroughEcho(name string, size int) ScenarioResult {
@@ -127,7 +145,7 @@ func (r *runner) passthroughEcho(name string, size int) ScenarioResult {
 		Description: fmt.Sprintf("http pass-through: POST %d bytes to a server that returns them", size),
 		Concurrency: 8, BodyBytes: size,
 	}
-	front, stop, err := r.front("http")
+	front, stop, err := r.front(result.Name, "http", nil)
 	if err != nil {
 		result.Error = err.Error()
 		return result
@@ -149,7 +167,7 @@ func (r *runner) passthroughHTTPStream() ScenarioResult {
 			httpStreamChunks, httpStreamFirst, httpStreamInterval),
 		Concurrency: 8,
 	}
-	front, stop, err := r.front("http")
+	front, stop, err := r.front(result.Name, "http", nil)
 	if err != nil {
 		result.Error = err.Error()
 		return result
@@ -169,7 +187,7 @@ func (r *runner) openAIStream(streams int) ScenarioResult {
 			streams, openAITokens, openAIFirstToken, openAITokenInterval),
 		Concurrency: streams,
 	}
-	front, stop, err := r.front("openai")
+	front, stop, err := r.front(result.Name, "openai", nil)
 	if err != nil {
 		result.Error = err.Error()
 		return result
@@ -183,14 +201,23 @@ func (r *runner) openAIStream(streams int) ScenarioResult {
 	return result
 }
 
-func (r *runner) openAIImage() ScenarioResult {
+// openAIImage measures a large prompt. observe says whether the gateway reads
+// the bodies: with false the interface has observe: route, and the difference
+// between the two is what reading costs.
+func (r *runner) openAIImage(observe bool) ScenarioResult {
 	const imageBytes = 5 * 1024 * 1024
 	result := ScenarioResult{
 		Name:        "openai-chat-image-5m",
 		Description: "openai pass-through: chat completion whose prompt carries a 5 MB inline image, not streamed",
 		Concurrency: 4,
 	}
-	front, stop, err := r.front("openai")
+	var attributes map[string]any
+	if !observe {
+		result.Name += "-route"
+		result.Description += "; the gateway does not read the bodies (observe: route)"
+		attributes = map[string]any{"observe": "route"}
+	}
+	front, stop, err := r.front(result.Name, "openai", attributes)
 	if err != nil {
 		result.Error = err.Error()
 		return result

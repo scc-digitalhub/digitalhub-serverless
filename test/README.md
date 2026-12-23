@@ -8,10 +8,13 @@ the suites and tools the gateway is checked and measured with.
 |---|---|
 | `mjpeg*`, `rtsp_*`, `websocket_*`, `extproc`, `openinference` | scenarios: a function, its `dh-gateway.yaml` and a `run.sh` |
 | [behaviour](behaviour/README.md) | the Python handler API as functions see it, against recorded results |
+| [conformance](conformance/README.md) | the gateway in front of a server: the same client directly and through it, compared |
+| [openai](openai/README.md) | the `openai` interface with the official Python client, against a scripted server; and a real engine, llama.cpp, behind the gateway |
+| [sidecar](sidecar/README.md) | the gateway and its workload in two containers of one pod |
 | [openinference/integration](openinference/README.md) | a pytest suite over REST, gRPC and Triton's clients |
 | [bench](bench/README.md) | benchmarks |
 | [cgo](cgo/README.md) | the image that builds and tests the gateway with TVM and H.264 |
-| `harness` | starts a function under the gateway, for the suites above |
+| `harness` | starts a function under the gateway, or the gateway in front of a server, for the suites above |
 
 ## Available Tests
 

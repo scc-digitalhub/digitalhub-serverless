@@ -150,6 +150,13 @@ type HTTPInterface struct {
 	MaxBodySize *Size `json:"maxBodySize"`
 }
 
+// OpenAIInterface holds the attributes of an openai interface.
+type OpenAIInterface struct {
+	Port        int    `json:"port"`
+	Observe     string `json:"observe"`
+	MaxBodySize *Size  `json:"maxBodySize"`
+}
+
 // JobInterface holds the attributes of a job interface.
 type JobInterface struct {
 	Timeout   *Duration       `json:"timeout"`

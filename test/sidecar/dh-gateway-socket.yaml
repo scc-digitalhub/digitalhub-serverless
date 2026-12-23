@@ -1,0 +1,10 @@
+# The same over a Unix socket on a volume that both containers mount, for a
+# workload that should not listen on the network at all.
+version: 1
+name: sidecar
+workload:
+  kind: server
+  http: unix:///shared/engine.sock
+  readiness: {httpGet: /health, period: 500ms, failureThreshold: 2}
+interfaces:
+  - {kind: openai, port: 8080}

@@ -171,6 +171,47 @@ func TestEnvironmentOverrides(t *testing.T) {
 	}
 }
 
+func TestTheUpstreamOfTheEnvironment(t *testing.T) {
+	// in a file with a server workload, it replaces where the server is
+	env := map[string]string{"DH_UPSTREAM": "http://127.0.0.1:9100"}
+	config, err := Parse([]byte("version: 1\nworkload: {kind: server, http: 'http://127.0.0.1:1', grpc: '127.0.0.1:2'}\ninterfaces: [{kind: openai}]\n"),
+		func(name string) string { return env[name] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Workload.HTTP != "http://127.0.0.1:9100" || config.Workload.GRPC != "127.0.0.1:2" {
+		t.Errorf("Workload: %+v", config.Workload)
+	}
+	// it is validated as the value of the file is
+	env["DH_UPSTREAM"] = "ftp://somewhere"
+	if _, err := Parse([]byte("version: 1\nworkload: {kind: server, http: 'http://127.0.0.1:1'}\ninterfaces: [{kind: http}]\n"),
+		func(name string) string { return env[name] }); err == nil {
+		t.Error("Expected an error for an upstream that is not HTTP")
+	}
+	// it means nothing to a function
+	env["DH_UPSTREAM"] = "http://127.0.0.1:9100"
+	config, err = Parse([]byte("version: 1\nworkload: {kind: python, handler: 'h:h'}\ninterfaces: [{kind: http}]\n"),
+		func(name string) string { return env[name] })
+	if err != nil || config.Workload.HTTP != "" {
+		t.Errorf("A function was given an upstream: %+v, %v", config.Workload, err)
+	}
+
+	// without a file, it is an http interface in front of that server
+	t.Setenv("DH_CONFIG", "")
+	t.Setenv("DH_HANDLER", "")
+	t.Setenv("DH_UPSTREAM", "unix:///run/app.sock")
+	if _, statErr := os.Stat(DefaultPath); statErr == nil {
+		t.Skip("this machine has a configuration file at the default path")
+	}
+	config, err = Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Workload.Kind != KindServer || config.Workload.HTTP != "unix:///run/app.sock" || len(config.Interfaces) != 1 || config.Interfaces[0].Kind != InterfaceHTTP {
+		t.Errorf("Configuration: %+v", config)
+	}
+}
+
 func TestLoadWithoutAFileUsesTheHandlerOfTheEnvironment(t *testing.T) {
 	t.Setenv("DH_CONFIG", "")
 	t.Setenv("DH_HANDLER", "main:serve")

@@ -28,6 +28,11 @@ import (
 var gatewayBinary string
 
 func TestMain(m *testing.M) {
+	// the test executable is also the server the gateway is put in front of
+	if os.Getenv("DH_TEST_UPSTREAM") != "" {
+		serveUpstream()
+		return
+	}
 	dir, err := os.MkdirTemp("", "dhgateway-e2e-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -99,23 +104,37 @@ func start(t *testing.T, config string, env ...string) *gateway {
 			t.Skip("no python3 on PATH")
 		}
 	}
+	functions, _ := filepath.Abs(filepath.Join("testdata", "functions"))
+	packages, _ := filepath.Abs(filepath.Join("..", "..", "py"))
+	return launch(t, config, append([]string{"DH_PYTHON=" + python, "PYTHONPATH=" + functions + string(os.PathListSeparator) + packages}, env...)...)
+}
+
+// launch is start for a gateway that needs no Python: one in front of a
+// server. An empty configuration runs the gateway without a file, on its
+// environment.
+func launch(t *testing.T, config string, env ...string) *gateway {
+	t.Helper()
 	httpPort, healthPort := freePort(t), freePort(t)
 	config = strings.NewReplacer("HTTP_PORT", fmt.Sprint(httpPort), "HEALTH_PORT", fmt.Sprint(healthPort)).Replace(config)
 	path := filepath.Join(t.TempDir(), "dh-gateway.yaml")
 	if err := os.WriteFile(path, []byte(config), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	functions, _ := filepath.Abs(filepath.Join("testdata", "functions"))
-	packages, _ := filepath.Abs(filepath.Join("..", "..", "py"))
-
 	g := &gateway{
 		t: t, done: make(chan struct{}), log: &syncBuffer{},
 		URL: fmt.Sprintf("http://127.0.0.1:%d", httpPort), Health: fmt.Sprintf("http://127.0.0.1:%d", healthPort),
 	}
 	g.cmd = exec.Command(gatewayBinary, "run", "--config", path)
-	g.cmd.Env = append(os.Environ(), "DH_PYTHON="+python, "PYTHONPATH="+functions+string(os.PathListSeparator)+packages)
+	g.cmd.Env = os.Environ()
+	if config == "" {
+		g.cmd = exec.Command(gatewayBinary, "run")
+		g.cmd.Env = append(g.cmd.Env, fmt.Sprintf("DH_HTTP_PORT=%d", httpPort), fmt.Sprintf("DH_HEALTH_ADDR=127.0.0.1:%d", healthPort))
+	}
 	g.cmd.Env = append(g.cmd.Env, env...)
 	g.cmd.Stdout, g.cmd.Stderr = g.log, g.log
+	// a process the gateway left behind may hold its output open: the test
+	// does not wait for it
+	g.cmd.WaitDelay = 3 * time.Second
 	if err := g.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -127,8 +146,15 @@ func start(t *testing.T, config string, env ...string) *gateway {
 		select {
 		case <-g.done:
 		default:
-			g.cmd.Process.Kill() // nolint: errcheck
-			<-g.done
+			// asked to stop first, so that it stops what it started: a
+			// gateway that is killed leaves its workload behind
+			g.cmd.Process.Signal(syscall.SIGTERM) // nolint: errcheck
+			select {
+			case <-g.done:
+			case <-time.After(10 * time.Second):
+				g.cmd.Process.Kill() // nolint: errcheck
+				<-g.done
+			}
 		}
 		if t.Failed() {
 			t.Logf("Gateway output:\n%s", g.log.String())
@@ -440,7 +466,9 @@ func TestValidateCommand(t *testing.T) {
 		t.Errorf("Expected 125 naming the unknown key, got %d: %s", code, out)
 	}
 	// valid by the schema, but not in this version yet
-	if code, out := runCommand(t, "validate", "--config", filepath.Join(valid, "openai-vllm.yaml")); code != 125 || !strings.Contains(out, "not implemented yet") {
+	later := filepath.Join(t.TempDir(), "worker.yaml")
+	os.WriteFile(later, []byte("version: 1\nworkload: {kind: worker, command: [/app/worker]}\ninterfaces: [{kind: http}]\n"), 0o644) // nolint: errcheck
+	if code, out := runCommand(t, "validate", "--config", later); code != 125 || !strings.Contains(out, "not implemented yet") {
 		t.Errorf("Expected 125 for a workload kind of a later phase, got %d: %s", code, out)
 	}
 	if code, _ := runCommand(t, "validate", "--config", "/no/such/file.yaml"); code != 125 {

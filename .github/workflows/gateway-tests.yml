@@ -10,6 +10,7 @@ on:
       - "**/testdata/**"
       - "py/**"
       - "test/behaviour/**"
+      - "test/openai/**"
       - "go.mod"
       - "go.sum"
       - ".github/workflows/gateway-tests.yml"
@@ -21,6 +22,7 @@ on:
       - "**/testdata/**"
       - "py/**"
       - "test/behaviour/**"
+      - "test/openai/**"
       - "go.mod"
       - "go.sum"
       - ".github/workflows/gateway-tests.yml"
@@ -61,3 +63,10 @@ jobs:
         run: python -m pytest -q tests
       - name: Test the behaviour of the handler API
         run: DH_TEST_PYTHON="$(command -v python)" go test ./test/behaviour/
+      # the same client against a reference server, directly and through the gateway
+      - name: Test the transparency of the gateway in front of a server
+        run: go test ./test/conformance/
+      - name: Install the official client of the OpenAI APIs
+        run: python -m pip install -r test/openai/requirements.txt
+      - name: Test the openai interface with the official client
+        run: python -m pytest -q test/openai

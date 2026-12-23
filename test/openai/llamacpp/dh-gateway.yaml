@@ -1,0 +1,23 @@
+# A real engine behind the gateway, in its own image (topology T1): the
+# gateway is the command of the container and starts llama.cpp's server, which
+# listens on the loopback interface only. The openai interface takes the port
+# the container exposes.
+version: 1
+name: llamacpp
+workload:
+  kind: server
+  command: ["/app/llama-server", "-hf", "MODEL", "--alias", "smol",
+            "--host", "127.0.0.1", "--port", "8001"]
+  http: http://127.0.0.1:8001
+  readiness:
+    # the engine answers 503 on /health while it loads the model
+    httpGet: /health
+    models: [smol]
+    warmup:
+      path: /v1/chat/completions
+      body: {model: smol, messages: [{role: user, content: ping}], max_tokens: 1}
+      timeout: 5m
+interfaces:
+  - {kind: openai, port: 8080}
+metrics: {prometheus: true}
+log: {accessLog: true}

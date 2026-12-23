@@ -44,12 +44,26 @@ build: dhgateway
 #
 
 # Unit and end-to-end tests of the gateway, the tests of the Python worker,
-# and the behaviour of the handler API.
+# the behaviour of the handler API, and the transparency of the gateway in
+# front of a server.
 .PHONY: test
 test:
 	DH_TEST_PYTHON=$(PYTHON) go test ./cmd/dhgateway/ ./pkg/...
 	cd py && $(PYTHON) -m pytest -q tests
-	DH_TEST_PYTHON=$(PYTHON) go test ./test/behaviour/
+	DH_TEST_PYTHON=$(PYTHON) go test ./test/behaviour/ ./test/conformance/
+
+# The openai interface with the official Python client, against a scripted
+# server directly and through the gateway. PYTHON needs the packages of
+# test/openai/requirements.txt.
+.PHONY: test-openai
+test-openai:
+	$(PYTHON) -m pytest -q test/openai
+
+# The gateway as a sidecar: two containers that share a network namespace, as
+# those of a pod do. Needs a container engine.
+.PHONY: test-sidecar
+test-sidecar:
+	DOCKER=$(CONTAINER_TOOL) sh test/sidecar/run.sh
 
 .PHONY: test-gateway
 test-gateway: test

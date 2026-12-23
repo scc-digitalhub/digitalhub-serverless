@@ -1,0 +1,14 @@
+# A real model server behind the gateway: MLServer, started by the gateway,
+# with the openinference interface relaying REST and gRPC to it.
+version: 1
+name: mlserver
+workload:
+  kind: server
+  command: ["MLSERVER", "start", "MODEL_DIR"]
+  http: http://127.0.0.1:18185
+  grpc: 127.0.0.1:18186
+  # ready when the server says so and the model is loaded
+  readiness: {models: [echo]}
+interfaces:
+  - {kind: openinference, rest_port: 18180, grpc_port: 18190}
+health: {address: "127.0.0.1:18182"}

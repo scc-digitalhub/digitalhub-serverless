@@ -64,6 +64,12 @@ type Configuration struct {
 	// Tensor definitions
 	InputTensors  []TensorDef `json:"input_tensors"`
 	OutputTensors []TensorDef `json:"output_tensors"`
+
+	// In front of a server workload, which is relayed to: Translate serves
+	// gRPC in front of a workload that has the REST API only, and Validate
+	// checks the tensors of a request before it is relayed.
+	Translate bool `json:"translate"`
+	Validate  bool `json:"validate"`
 }
 
 // NewConfiguration returns the configuration of an interface: the defaults,

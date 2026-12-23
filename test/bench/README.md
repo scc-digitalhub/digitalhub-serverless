@@ -18,14 +18,14 @@ There are two families of scenarios:
 - **Function scenarios** run a Python function under the gateway.
 - **Pass-through scenarios** put the target in front of a mock server that is part of
   this command and has a fixed, known timing. With `-target direct` there is nothing in
-  between, which is the reference; the gateway joins them when it has a pass-through
-  (phase 5), and the difference will be its overhead.
+  between, which is the reference; with `-target gateway` the gateway is, in front of
+  the mock as an external `server` workload, and the difference is its overhead.
 
 ## Run
 
 From the repository root:
 
-    go run ./test/bench                       # function scenarios, the gateway
+    go run ./test/bench                       # every scenario, the gateway
     go run ./test/bench -target direct        # pass-through scenarios, no gateway
     go run ./test/bench -scenario http-echo-1k,job-noop
 
@@ -107,6 +107,8 @@ code, which the full image of the gateway gets with `--build-arg WITH_OPENH264=t
 | `pt-http-stream` | 50 server-sent events, the first after 20 ms, then one every 10 ms; 8 streams | time to first event, time between events |
 | `openai-chat-stream-1`, `openai-chat-stream-200` | streamed chat completions of 100 tokens, the first after 50 ms, then one every 20 ms; 1 and 200 concurrent streams | time to first token, time between tokens |
 | `openai-chat-image-5m` | a chat completion whose prompt carries a 5 MB inline image; 4 connections | requests/s, latency percentiles |
+| `openai-chat-image-5m-route` | the same with `observe: route`: the gateway does not read the bodies. Gateway only; the difference from the scenario above is what reading costs | requests/s, latency percentiles, CPU |
+| `pt-openinference-rest`, `pt-openinference-grpc` | FP32 1×3×224×224 to a model server that answers 1000 scores without inference, as JSON over REST (0.9 MB) and as raw bytes over gRPC (0.6 MB); 8 connections | requests/s, latency percentiles |
 | `extproc-phases` | one ext_proc stream per exchange with four phases, each answered before the next; 8 connections | exchanges/s, latency of the four phases together |
 
 With a gateway in front, CPU per request is also reported: it is the CPU time of the
@@ -255,10 +257,69 @@ a function that is slower than its source is now given the latest frame, where t
 processor makes the camera wait and falls behind. That is covered by a test,
 `TestASlowFunctionIsGivenTheLatestFrame` in `cmd/dhgateway`, not by a benchmark.
 
+## The gateway after phase 5: pass-through
+
+[results/phase5-direct-darwin-arm64.json](results/phase5-direct-darwin-arm64.json) and
+[results/phase5-gateway-darwin-arm64.json](results/phase5-gateway-darwin-arm64.json),
+taken one after the other on the reference laptop: the mock server reached directly, and
+through the gateway with the mock as an external `server` workload. Client, gateway and
+server share the machine.
+
+| Scenario | Direct | Through the gateway | Added |
+|---|---|---|---|
+| `pt-http-echo-1k` | 70 912 req/s, p50 0.10 ms, p99 0.33 ms | 34 537 req/s, p50 0.21 ms, p99 0.53 ms, 0.13 CPU ms/req | p50 +0.11 ms |
+| `pt-http-echo-1m` | 3 465 req/s, p50 2.26 ms, p99 3.41 ms | 1 830 req/s, p50 4.27 ms, p99 6.01 ms, 1.19 CPU ms/req | p50 +2.0 ms |
+| `pt-http-stream` | first event p50 21.20 ms, p99 22.70 ms; gap p50 9.99 ms, p99 11.20 ms | first event p50 21.78 ms, p99 23.09 ms; gap p50 9.98 ms, p99 11.31 ms | first event +0.58 ms; gap none |
+| `openai-chat-stream-1` | first token p50 51.30 ms, p99 51.48 ms; gap p50 19.99 ms, p99 21.06 ms | first token p50 51.86 ms, p99 57.99 ms; gap p50 19.98 ms, p99 21.08 ms | first token +0.56 ms; gap none |
+| `openai-chat-stream-200` | first token p50 50.78 ms, p99 87.67 ms; gap p50 20.00 ms, p99 21.14 ms | first token p50 50.59 ms, p99 66.57 ms; gap p50 20.00 ms, p99 20.28 ms, 3.4 CPU ms per stream | none that shows |
+| `openai-chat-image-5m` | 602 req/s, p50 6.62 ms, p99 7.67 ms | 576 req/s, p50 6.89 ms, p99 8.26 ms, 1.88 CPU ms/req | p50 +0.27 ms |
+| `openai-chat-image-5m-route` | – | 581 req/s, p50 6.85 ms, p99 8.00 ms, 1.73 CPU ms/req | reading the bodies: 0.14 CPU ms/req |
+| `pt-openinference-rest` | 7 251 req/s, p50 1.08 ms, p99 1.72 ms | 3 986 req/s, p50 2.02 ms, p99 2.72 ms, 0.88 CPU ms/req | p50 +0.94 ms |
+| `pt-openinference-grpc` | 7 430 req/s, p50 1.08 ms, p99 1.53 ms | 4 498 req/s, p50 1.72 ms, p99 2.89 ms, 0.61 CPU ms/req | p50 +0.64 ms |
+
+Against the budget of the design (section 10):
+
+- **Added latency of a small request: within it.** 0.11 ms at the median for 1 KB, where
+  the budget is 0.3 ms.
+- **Streams: the tokens are not delayed, the first one is by more than the budget.** The
+  time between events is the same to a hundredth of a millisecond, at one stream and at
+  200. The first event of a stream comes 0.56 ms later at the median when streams are
+  opened one at a time, against a budget of 0.3 ms; under 200 concurrent streams no
+  delay shows. The request of a stream that is alone finds every hop idle, and pays for
+  waking each one.
+- **Throughput: not within it, as the budget was written.** "At most 5% below direct"
+  holds where the server does some work: 4% with the 5 MB prompt. It cannot hold against
+  a server that does none. In a closed loop the throughput is the number of connections
+  over the latency, so a hop that takes as long as the server halves it: 71 000 to
+  35 000 requests/s at 1 KB. What the gateway costs there is 0.13 ms of CPU for each
+  request, which bounds what one gateway relays at about 7 500 requests/s for each core
+  it is given.
+- **Large bodies are carried, not held.** Relaying 1 MB costs the gateway 1.2 ms of CPU,
+  which is the copy in and out of two more sockets. Its memory does not follow: its
+  resident size stayed between 22 and 28 MiB while it relayed three uploads of 512 MiB
+  and a 64 MiB prompt that it scanned (measured by hand with `ps`, not by this command).
+- **Reading the bodies costs 8% of the CPU of the gateway** on a 5 MB prompt (1.88
+  against 1.73 ms), and nothing that shows in the latency. The scanner skips a string
+  without reading it byte by byte, and an image is one string.
+- **Tensors.** 0.9 MB of JSON costs 0.9 ms more over REST, and 0.6 MB of raw bytes
+  0.6 ms more over gRPC, where the frames are relayed without being decoded. For
+  comparison, the same tensor to a Python function through the event path takes 50 ms
+  over REST and 37 ms over gRPC (phase 2), most of it Python decoding the numbers.
+
+The first runs of these scenarios through the gateway failed a few requests in the echo
+scenarios (3 in 350 000 at 1 KB, 32 in 15 000 at 1 MB), and none directly. The mock
+answered while it still read the request, which an HTTP/1.1 server of Go does only when
+told to; and the relay had the same limit on its own side. Both were corrected, the
+relay with a test of its own, and the figures above are from after.
+
+`extproc-phases` is still measured directly only: the relay of `ext_proc` is phase 6.
+
 ## Not covered
 
 - TVM: the runtime needs its native libraries and a cgo build. This covers
-  `openinference` with TVM in-process and with the Rust runtime behind pass-through.
+  `openinference` with TVM in-process and with the Rust runtime behind pass-through,
+  which is the comparison that decision D8 of the design waits for. The pass-through
+  scenarios measure the relay in front of a mock model server instead.
 - Pull time of the images: it depends on the network and the registry, and measuring it
   means removing the image from the local store. The compressed size, which is what a
   pull transfers, is measured instead.

@@ -1,0 +1,11 @@
+# The gateway as a sidecar (topology T2): the engine is another container of
+# the pod. There is no command, so the gateway starts nothing: it connects to
+# the engine over the loopback interface that the containers of a pod share.
+version: 1
+name: sidecar
+workload:
+  kind: server
+  http: http://127.0.0.1:8001
+  readiness: {httpGet: /health, models: [my-model], period: 500ms, failureThreshold: 2}
+interfaces:
+  - {kind: openai, port: 8080}

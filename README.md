@@ -3,19 +3,24 @@
 [![license](https://img.shields.io/badge/license-Apache%202.0-blue)](https://github.com/scc-digitalhub/digitalhub-core/LICENSE) ![GitHub Release](https://img.shields.io/github/v/release/scc-digitalhub/digitalhub-serverless)
 ![Status](https://img.shields.io/badge/status-stable-gold)
 
-A gateway that puts a function, or a compiled model, behind the protocols DigitalHub Core
-exposes it with. The product is a set of images used to run
+A gateway that puts a function, a compiled model, or a server that already speaks a
+protocol, behind the protocols DigitalHub Core exposes it with. The product is a set of
+images used to run
 
 - serverless jobs in a Kubernetes cluster (`job` interface),
 - functions as APIs (`http` interface),
 - model servers over the Open Inference Protocol v2 (`openinference` interface),
 - traffic processing tasks as extensions (`ext_proc`) to an Envoy proxy (`extproc` interface),
-- functions over live media and message streams (`websocket`, `rtsp`, `mjpeg` interfaces, with sinks).
+- functions over live media and message streams (`websocket`, `rtsp`, `mjpeg` interfaces, with sinks),
+- servers that exist already, with the gateway in front: an HTTP service, an engine of
+  the OpenAI APIs such as vLLM (`openai` interface), a model server of the Open Inference
+  protocol. See [Servers behind the gateway](#servers-behind-the-gateway).
 
 The gateway is one Go binary, `dhgateway`. It starts the Python function in worker
-processes, turns what arrives on an interface into events for it, and adds what every
-service needs: health and readiness, limits and timeouts, OpenTelemetry traces and
-metrics, structured logs, a clean stop. The [design document](docs/design/serverless-gateway.md)
+processes and turns what arrives on an interface into events for it, or relays to a
+server without changing anything. To both it adds what every service needs: health and
+readiness, limits and timeouts, OpenTelemetry traces and metrics, structured logs, a
+clean stop. The [design document](docs/design/serverless-gateway.md)
 describes it in full; this page is the reference for using it.
 
 ## Quick start
@@ -69,7 +74,7 @@ version: 1
 name: my-function                 # optional; the default OpenTelemetry service name
 
 workload:
-  kind: python                    # python, command (jobs) or tvm
+  kind: python                    # python, server, command (jobs) or tvm
   handler: handler:handler        # module:function
   workers: 1                      # Python processes
   concurrency: 1                  # calls in flight in each process (async handlers)
@@ -79,7 +84,7 @@ workload:
   prepare: {command: ["/bin/bash", "prepare.sh"]}   # run once before the workers start
 
 interfaces:
-  - kind: http                    # job, http, openinference, extproc, websocket, rtsp, mjpeg
+  - kind: http                    # job, http, openai, openinference, extproc, websocket, rtsp, mjpeg
     name: api                     # optional; the default is the kind
     port: 8080                    # the attributes of the kind sit next to it
 
@@ -91,12 +96,15 @@ drainTimeout: 20s
 
 The attributes of an interface, and of its sink, are written next to `kind`: there is no
 `attributes:` level. A workload of kind `tvm` serves a compiled model without Python; see
-the [TVM runtime guide](pkg/workload/tvm/README.md).
+the [TVM runtime guide](pkg/workload/tvm/README.md). A workload of kind `server` is a
+process that already serves the protocol; see
+[Servers behind the gateway](#servers-behind-the-gateway).
 
-Environment overrides: `DH_CONFIG`, `DH_HANDLER`, `DH_HTTP_PORT`, `DH_WORKERS`,
-`DH_HEALTH_ADDR`, `DH_LOG_LEVEL`, `DH_METRICS_PROMETHEUS`, `DH_PYTHON` (the interpreter of
-the workers). With no configuration file and `DH_HANDLER` set, the gateway serves that
-handler on an `http` interface.
+Environment overrides: `DH_CONFIG`, `DH_HANDLER`, `DH_UPSTREAM`, `DH_HTTP_PORT`,
+`DH_WORKERS`, `DH_HEALTH_ADDR`, `DH_LOG_LEVEL`, `DH_METRICS_PROMETHEUS`, `DH_PYTHON` (the
+interpreter of the workers). With no configuration file, `DH_HANDLER` makes the gateway
+serve that handler on an `http` interface, and `DH_UPSTREAM=http://127.0.0.1:9000` makes
+it an `http` interface in front of the server at that address.
 
 ## Python handler API
 
@@ -118,6 +126,7 @@ These rules are pinned by [test/behaviour](test/behaviour/README.md).
 
 - `job` - run the function once and exit
 - `http` - arbitrary HTTP requests
+- `openai` - the OpenAI APIs, in front of a server that speaks them
 - `openinference` - Open Inference Protocol v2, REST and gRPC
 - `extproc` - Envoy external processor
 - `websocket` - WebSocket server
@@ -126,6 +135,12 @@ These rules are pinned by [test/behaviour](test/behaviour/README.md).
 
 `job` stands alone; the others can be combined in one gateway, in front of the same
 function.
+
+What an interface does depends on the workload. In front of a Python function, or a
+compiled model, the gateway speaks the protocol itself and calls the workload with
+events: the sections below describe that. In front of a `server` workload it relays the
+protocol; `http` and `openinference` do either, `openai` only relays, and the rest of the
+interfaces need a function.
 
 ### Job
 
@@ -566,11 +581,183 @@ curl -X POST http://localhost:8080/v2/models/test-model/versions/1.0/infer \
   -d '{"inputs": [{"name": "input", "datatype": "FP32", "shape": [1, 3], "data": [1.0, 2.0, 3.0]}]}'
 ```
 
+## Servers behind the gateway
+
+A workload of kind `server` is a process that already serves the protocol of the
+interface: an HTTP service, an engine of the OpenAI APIs, a model server. The gateway
+relays to it and adds what it adds to a function: the readiness gates and the health
+endpoint, limits and deadlines, traces, metrics and the access log, a clean stop. It
+never sends such a workload an event, so `job`, `rtsp` and `mjpeg` cannot be put in
+front of one, and `extproc` and `websocket` cannot yet.
+
+```yaml
+version: 1
+workload:
+  kind: server
+  # the process to start; without it the server is run by something else
+  command: ["python3", "-m", "vllm.entrypoints.openai.api_server", "--model", "/shared/model",
+            "--host", "127.0.0.1", "--port", "8001", "--served-model-name", "my-model"]
+  http: http://127.0.0.1:8001     # where it serves HTTP; or unix:///run/server.sock
+  grpc: 127.0.0.1:9001            # where it serves gRPC, if it does; or unix:///path
+  readiness:
+    httpGet: /health              # a path that must answer 2xx
+    models: [my-model]            # names the server must list
+    warmup:                       # one real request per start of the server
+      path: /v1/chat/completions
+      body: {model: my-model, messages: [{role: user, content: ping}], max_tokens: 1}
+      timeout: 5m
+    period: 1s                    # defaults: 1s, 1s, 3
+    timeout: 1s
+    failureThreshold: 3
+  initTimeout: 0s                 # how long the server has to become ready; 0 for no limit
+  restart: never                  # never (default) or always
+  maxInFlight: 0                  # calls in flight; 0, the default, for no limit
+  timeout: 0s                     # per call; 0 for none
+interfaces:
+  - {kind: openai, port: 8000}
+```
+
+**Managed or external.** With `command` the gateway starts the server as its child, in
+the same container, with the environment of the gateway and of the `prepare` step: it
+forwards the stop signal, and by default exits with the exit code of the server when the
+server exits, so that the pod shows why (`restart: always` restarts it in place
+instead). Without `command` the server is external, typically another container of the
+pod: the gateway waits for it, and when it goes away reports not ready, fails the calls
+itself with 502 until it is back, and stays up. [test/sidecar](test/sidecar) has that
+pod and a test of it.
+
+**Addresses.** The server is in the pod of the gateway: a loopback address or a Unix
+socket. Any other address is refused unless `allowRemote: true`.
+
+**Readiness.** The interfaces open their ports when the server has passed its checks,
+so a client is refused a connection, and is never left waiting on a model that is still
+loading. Without `readiness`, the check is the one of the protocol: a connection for
+`http`, `GET /v2/health/ready` (or the gRPC `ServerReady`) for `openinference`. With
+`models`, `openai` asks `GET /v1/models` and wants every name listed, and
+`openinference` asks the readiness of each model. `grpc: true` asks over gRPC what is
+asked over HTTP by default, and `tcp: true` asks for a connection only. The warm-up
+request is the one check that says the model answers, for an engine that lists a model
+before it has loaded it; it carries the header `X-DH-Warmup` and is sent again only
+after the server restarted. `GET /ready` on port 8082 names the check that fails.
+
+**What is relayed.** Everything, as it is: any method and path, the query as written,
+headers, bodies of any size without holding them, chunked and streamed answers as they
+are written (a token of a stream is not kept for the next), trailers, `Expect:
+100-continue`, upgrades such as WebSocket, compressed bodies still compressed. The
+gateway answers no path of the interface itself, health and metrics routes of the server
+included. A request reaches the server with two differences: the peer the gateway saw is
+added to `X-Forwarded-For`, and `traceparent` is that of the gateway's span when
+telemetry is on. Clients speak HTTP/1.1 or HTTP/2 without TLS to the gateway, which
+speaks HTTP/1.1 to the server, and HTTP/2 for gRPC requests. A client that goes away
+cancels the request at the server. [test/conformance](test/conformance) runs the same
+client against a server directly and through the gateway and compares what it sees.
+
+**Errors.** An answer of the server is relayed whatever its status. An error the
+gateway produces itself carries `X-DH-Gateway-Error` (a trailer of the same name over
+gRPC): `upstream` with 502 when the server cannot be reached or ended the connection,
+`timeout` with 504, `busy` and `shutdown` with 503, `too_large` with 413.
+
+### HTTP
+
+```yaml
+workload: {kind: server, command: ["/app/server", "--port", "9090"], http: "http://127.0.0.1:9090"}
+interfaces:
+  - kind: http
+    port: 8080
+    maxBodySize: 100Mi            # optional; no limit by default. A larger body is answered 413
+```
+
+Any HTTP service. The operation of a call, in spans and logs, is its method; the path is
+an attribute of the span, without the query.
+
+### OpenAI
+
+For a server of the OpenAI APIs: vLLM, SGLang, TEI, llama.cpp's server, Ollama, a
+container of your own. Every request is relayed, whatever its path, so an endpoint that
+the gateway does not know, new or specific to an engine, works as plain HTTP. For the
+endpoints it knows, it reads what its telemetry needs from the bodies as they pass,
+without holding or changing them.
+
+```yaml
+interfaces:
+  - kind: openai
+    port: 8000                    # default 8080
+    observe: usage                # usage (default) or route
+    maxBodySize: 0                # no limit by default: prompts with images are large
+```
+
+| Endpoint (by the end of the path) | What is read |
+|---|---|
+| `/chat/completions`, `/completions`, `/responses` | the model, whether it streams, the token usage, why it ended, the id of the answer, the time to the first event of a stream |
+| `/embeddings`, `/moderations`, `/rerank`, `/score`, `/pooling`, `/classify` | the model, the usage when there is one |
+| `/audio/transcriptions`, `/audio/translations`, `/images/generations`, `/images/edits` | the model, also from a form |
+| `/audio/speech` | the model, the time to the first byte |
+| `/realtime` (WebSocket) | the duration of the session |
+| anything else | the method and the status, as on `http` |
+
+- **Telemetry** follows the OpenTelemetry conventions for generative AI, version 1.41.0:
+  span attributes `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.response.model`,
+  `gen_ai.response.id`, `gen_ai.response.finish_reasons`, `gen_ai.usage.input_tokens`,
+  `gen_ai.usage.output_tokens`; metrics `gen_ai.server.request.duration`,
+  `gen_ai.server.time_to_first_token`, `gen_ai.server.time_per_output_token` and
+  `gen_ai.client.token.usage`. The metrics are labelled with the model the server names
+  in its answer, never the one a client asked for.
+- **Usage in streams.** A stream says how many tokens it used only when the client asks
+  with `stream_options: {include_usage: true}`. The gateway does not add the option, so
+  without it the token counts of a stream are not recorded; durations and the time to
+  the first token always are.
+- **What is not read.** A compressed answer is relayed and not decompressed: its model
+  and usage are left out, and `dh.gateway.observe.skipped` counts it. `observe: route`
+  reads no body at all.
+- **Errors of the gateway** have the error body of the APIs,
+  `{"error": {"message", "type", "code"}}` with a code such as `gateway_upstream`, so
+  that the client libraries report them as they report an error of the server.
+- **Credentials and content.** `Authorization` is relayed and never logged. Prompts and
+  answers are in no log line and in no span.
+
+```bash
+go run ./test/openai/mock -address 127.0.0.1:8001 -models my-model &   # a stand-in engine
+DH_CONFIG=pkg/config/testdata/valid/openai-sidecar.yaml go run ./cmd/dhgateway run &
+curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "my-model", "messages": [{"role": "user", "content": "hello"}]}'
+```
+
+### Open Inference
+
+For a model server that speaks the protocol already. REST requests are relayed to
+`workload.http` and gRPC calls to `workload.grpc`, frame by frame and without decoding:
+tensors are not converted, health, metadata, reflection and the extensions of a server
+reach it like inference does, and the limits on message sizes are the server's. The
+gateway reads the name and the version of the model, from the path or from the first
+fields of the message, for its spans.
+
+```yaml
+workload: {kind: server, command: ["mlserver", "start", "/shared/model"], http: "http://127.0.0.1:8085", grpc: "127.0.0.1:8086"}
+interfaces:
+  - kind: openinference
+    rest_port: 8080
+    grpc_port: 9000
+    enable_rest: true             # needs workload.http
+    enable_grpc: true             # needs workload.grpc, or translate
+    translate: false              # serve gRPC in front of a server that has REST only
+    validate: false               # check the tensors of a request before relaying it
+```
+
+- `translate: true` serves the gRPC port for a workload that has the REST API only: each
+  call becomes the REST request that means the same, with the conversion of tensors the
+  gateway uses for functions.
+- `validate: true` refuses a request whose tensors do not fit their shape and datatype,
+  with 400 or `INVALID_ARGUMENT`, before the server sees it. It reads the whole request,
+  where a relay otherwise holds nothing.
+- `model_name`, `model_version` and the tensor definitions do not apply: they are the
+  server's.
+
 ## Health, telemetry and logs
 
 - **Health**, on port 8082: `GET /ready`, `GET /live` and `GET /startup` answer with the
   readiness gates of the gateway, naming the one that is pending (the prepare step, the
-  start of the workers, `init_context`, the interfaces).
+  start of the workers, `init_context`, the checks and the warm-up request of a server,
+  the interfaces).
 - **Telemetry**: OpenTelemetry, configured only through the standard `OTEL_*` variables,
   and off when no exporter is configured. One server span for each call, with the trace
   context of the client honoured and passed on to the function; metrics for durations,
@@ -618,6 +805,7 @@ See CONTRIBUTING for contribution instructions.
 make dhgateway            # the static binary, in .bin/
 make test                 # Go tests, the tests of the Python worker, the handler API
 make test-gateway-cgo     # the builds that need native libraries: TVM and H.264
+make test-openai          # the openai interface with the official Python client
 make bench                # benchmarks
 ```
 
@@ -625,10 +813,11 @@ make bench                # benchmarks
 |---|---|
 | [cmd/dhgateway](cmd/dhgateway) | the command, and its end-to-end tests |
 | [pkg/iface](pkg/iface), [pkg/sink](pkg/sink) | the interfaces and the sinks |
-| [pkg/workload](pkg/workload), [pkg/pipeline](pkg/pipeline) | the Python worker pool and the TVM workload; what is applied to every call |
+| [pkg/workload](pkg/workload), [pkg/pipeline](pkg/pipeline) | the Python worker pool, the server and TVM workloads; what is applied to every call |
+| [pkg/iface/relay](pkg/iface/relay) | the HTTP and gRPC relays of the interfaces in front of a server |
 | [py/dhserverless](py/dhserverless) | the Python worker |
 | [docs/design/serverless-gateway.md](docs/design/serverless-gateway.md), [docs/spec/worker-protocol.md](docs/spec/worker-protocol.md) | the design, and the protocol between gateway and worker |
-| [test/](test/README.md) | scenarios, the behaviour and openinference suites, benchmarks, the cgo image |
+| [test/](test/README.md) | scenarios, the behaviour, conformance, openai and openinference suites, the sidecar test, benchmarks, the cgo image |
 
 The gateway replaced a processor built on Nuclio. Functions written for it keep their
 `handler(context, event)` and `init_context`; what changed for a deployment is listed in

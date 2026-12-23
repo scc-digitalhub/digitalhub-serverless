@@ -1,0 +1,7 @@
+# The official client of the OpenAI APIs, which the conformance tests of the
+# openai interface are written with. The gateway needs nothing installed.
+openai>=1.100
+pytest
+requests
+# the realtime API of the client runs over a WebSocket
+websockets

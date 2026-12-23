@@ -366,12 +366,16 @@ func (i *Instance) Stop() {
 // Passthrough describes a workload that already serves the protocol of an
 // interface, and the interface to put in front of it.
 type Passthrough struct {
-	// Interface is "http", "openai" or "extproc".
+	// Interface is "http", "openai", "openinference" or "extproc".
 	Interface string
 	// UpstreamHTTP is the base URL of the workload, UpstreamGRPC its gRPC
-	// address (host:port). One of them, depending on the interface.
+	// address (host:port). One of them or both, depending on the interface.
 	UpstreamHTTP string
 	UpstreamGRPC string
+	// Attributes are added to the interface, next to its kind.
+	Attributes map[string]any
+	// Readiness is workload.readiness of the configuration, when not nil.
+	Readiness map[string]any
 }
 
 // Front is what a client connects to in order to reach a pass-through
@@ -379,6 +383,9 @@ type Passthrough struct {
 type Front struct {
 	HTTP string
 	GRPC string
+	// Health is the base URL of the health endpoint of the gateway; empty
+	// with TargetDirect.
+	Health string
 
 	instance *Instance
 }
@@ -390,10 +397,100 @@ func StartPassthrough(opts Options, p Passthrough) (*Front, error) {
 	case TargetDirect:
 		return &Front{HTTP: p.UpstreamHTTP, GRPC: p.UpstreamGRPC}, nil
 	case TargetGateway:
-		return nil, errors.New("target gateway has no pass-through yet: it arrives with phase 5")
+		return startPassthroughGateway(opts, p)
 	default:
 		return nil, fmt.Errorf("unknown target %q", opts.Target)
 	}
+}
+
+// startPassthroughGateway writes a dh-gateway.yaml with the workload as an
+// external server and runs dhgateway in front of it.
+func startPassthroughGateway(opts Options, p Passthrough) (*Front, error) {
+	if opts.Binary == "" || opts.WorkDir == "" {
+		return nil, errors.New("harness: Binary and WorkDir are required")
+	}
+	if opts.LogLevel == "" {
+		opts.LogLevel = "info"
+	}
+	healthPort, err := freePort()
+	if err != nil {
+		return nil, err
+	}
+	workload := map[string]any{"kind": "server"}
+	if p.UpstreamHTTP != "" {
+		workload["http"] = p.UpstreamHTTP
+	}
+	if p.UpstreamGRPC != "" {
+		workload["grpc"] = p.UpstreamGRPC
+	}
+	if p.Readiness != nil {
+		workload["readiness"] = p.Readiness
+	}
+	iface := map[string]any{"kind": p.Interface}
+	for name, value := range p.Attributes {
+		iface[name] = value
+	}
+	front := &Front{instance: &Instance{LogPath: filepath.Join(opts.WorkDir, "target.log")}}
+	httpPort, err := freePort()
+	if err != nil {
+		return nil, err
+	}
+	grpcPort, err := freePort()
+	if err != nil {
+		return nil, err
+	}
+	switch p.Interface {
+	case "http", "openai":
+		iface["port"] = httpPort
+		front.HTTP = fmt.Sprintf("http://127.0.0.1:%d", httpPort)
+	case "openinference":
+		iface["rest_port"], iface["grpc_port"] = httpPort, grpcPort
+		iface["enable_rest"] = p.UpstreamHTTP != ""
+		_, translated := p.Attributes["translate"]
+		iface["enable_grpc"] = p.UpstreamGRPC != "" || translated
+		if p.UpstreamHTTP != "" {
+			front.HTTP = fmt.Sprintf("http://127.0.0.1:%d", httpPort)
+		}
+		if iface["enable_grpc"] == true {
+			front.GRPC = fmt.Sprintf("127.0.0.1:%d", grpcPort)
+		}
+	default:
+		return nil, fmt.Errorf("the gateway has no pass-through for the %s interface yet", p.Interface)
+	}
+	config := map[string]any{
+		"version":    1,
+		"workload":   workload,
+		"interfaces": []any{iface},
+		"health":     map[string]any{"address": fmt.Sprintf("127.0.0.1:%d", healthPort)},
+		"log":        map[string]any{"level": opts.LogLevel},
+	}
+	configData, err := yaml.Marshal(config)
+	if err != nil {
+		return nil, err
+	}
+	configPath := filepath.Join(opts.WorkDir, "dh-gateway.yaml")
+	if err := os.WriteFile(configPath, configData, 0o644); err != nil {
+		return nil, err
+	}
+	front.Health = fmt.Sprintf("http://127.0.0.1:%d", healthPort)
+	if err := front.instance.run(exec.Command(opts.Binary, "run", "--config", configPath), os.Environ()); err != nil {
+		return nil, err
+	}
+	// the interfaces open when the workload has passed its readiness gates
+	if err := front.instance.WaitHTTP(front.Health+"/ready", 30*time.Second); err != nil {
+		front.Stop()
+		return nil, fmt.Errorf("%w\n%s", err, front.instance.LogTail(20))
+	}
+	return front, nil
+}
+
+// Log returns the last lines of the output of the target; empty with
+// TargetDirect.
+func (f *Front) Log(lines int) string {
+	if f.instance == nil {
+		return ""
+	}
+	return f.instance.LogTail(lines)
 }
 
 // ProcessGroup is the process group of the target; ok is false with

@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 
 | | |
 |---|---|
-| Status | Phases 0 to 4 of the plan (section 9) are implemented: the gateway has replaced the Nuclio-based processor in this repository. Phases 5 to 7 are open. |
+| Status | Phases 0 to 5 of the plan (section 9) are implemented: the gateway has replaced the Nuclio-based processor in this repository, and relays to servers that already speak a protocol (`http`, `openai`, `openinference`). Phases 6 and 7 are open. |
 | Scope | `digitalhub-serverless`: gateway, Python worker, images |
 | Changes elsewhere | DigitalHub Core runners, launcher script and handler templates are aligned to the new contract (sections 4 and 8) |
 
@@ -666,6 +666,45 @@ Options, all off by default because they need decoding or buffering:
 The gateway answers no relayed route itself: `/v2/health/*`, `/v1/models`, `/health`,
 gRPC health and reflection all reach the workload. Probes use `:8082` (section 6.10).
 
+As implemented in phase 5 (`pkg/iface/relay`, used by the three interfaces):
+
+- **What a request gains on its way.** The peer the gateway saw is added to
+  `X-Forwarded-For`, and what a proxy before the gateway wrote in the `Forwarded` and
+  `X-Forwarded-*` headers is kept. `traceparent` is that of the gateway's span when
+  telemetry is on, and the client's own otherwise. Nothing else: the `Host` the client
+  named, the query as written, parameters that do not parse included, no
+  `Accept-Encoding` of the gateway's own, no decompression.
+- **Protocols.** Clients speak HTTP/1.1 or HTTP/2 without TLS to the gateway. The
+  gateway speaks HTTP/1.1 to the workload, and HTTP/2 with prior knowledge for requests
+  whose content type is `application/grpc`, so gRPC also passes through the `http`
+  interface. There is no setting for it.
+- **Both directions at once.** A workload may answer while it still reads the request.
+  The relay reads and writes at the same time, also over HTTP/1.1, where a server of Go
+  does not by default. Request trailers are relayed.
+- **A gRPC status without a message** is the head of the answer and its end at once. It
+  is not flushed ahead of the end, as every other head is: a client would see a stream
+  that ends without a status.
+- **gRPC frame relay.** One server with no service registered and a codec that does
+  not decode, so every method of every service is relayed, as the bytes it came in.
+  Metadata passes in both directions, binary values included; the deadline of the
+  client is the deadline of the call to the workload; the status of the workload comes
+  back with its message and details. Two things are not carried over: the `user-agent`
+  of the client, which is that of the gateway, and compression, since a message that
+  the client compressed reaches the workload uncompressed over the loopback interface.
+  The limits on the size of a message are the workload's: the relay has none.
+- **Whose error it is.** An `UNAVAILABLE` without an answer from the workload, while
+  the connection to it is not established, is the gateway's (`upstream`). A deadline
+  that passed is the client's when the client set it, and then not an error of the
+  gateway; it is the gateway's (`timeout`) when it is the `timeout` of the workload.
+  Both are read from the clock, since either side may notice first.
+- **`translate`** answers the whole service from the REST API of the workload:
+  `ModelInfer`, and also liveness, readiness and metadata, which the gateway does not
+  answer from its own configuration. The metadata of the call becomes headers of the
+  request, except binary values.
+- **`validate`** leaves a REST request that carries tensors as binary data after the
+  JSON (the binary data extension) to the workload: the gateway does not read that
+  form.
+
 #### 6.6.4 In-process (`tvm`)
 
 The TVM runtime stays in-process (cgo, build tag, one OS thread owning each copy of the
@@ -839,6 +878,23 @@ inference at start. It is marked as internal and is not counted as user traffic.
 `failureThreshold` consecutive failures make the gateway not ready again; `workload.warm`
 is run again only after the workload restarts.
 
+As implemented in phase 5 (`pkg/workload/server`):
+
+- `readiness.tcp: true` asks for a connection only, in place of the check of the
+  protocol, and `readiness.grpc: true` asks over gRPC what is asked over HTTP by
+  default. A server that has gRPC only is asked over gRPC without it.
+- The warm-up request carries the header `X-DH-Warmup: 1`. An answer that is not 2xx
+  leaves the gate pending, and the request is sent again at the next period: an engine
+  that answers 503 while it loads is waited for.
+- An external server that can no longer be connected to is taken to have restarted:
+  `workload.started` fails, and the warm-up request is sent again when it is back.
+- `initTimeout` bounds the first wait for the server. When it passes the gateway exits
+  with 126, and the log has the check that did not pass.
+- A managed server that exits before it was ever ready ends the gateway with its own
+  exit code (1 when that is 0), as one that exits later does. With `restart: always`
+  the gates fail while it is started again, and the gateway is not live after five
+  restarts in a row that did not bring it back.
+
 **How it is exposed**
 
 | Endpoint | Answer |
@@ -934,6 +990,28 @@ and the body is never rebuilt.
   type (section 6.10). Metric attributes use the model reported by the server, not the
   one sent by the client, to keep cardinality bounded;
 - content capture is opt-in and capped, as on every interface.
+
+As implemented in phase 5, with version 1.41.0 of the conventions, the last one that the
+OpenTelemetry Go module carries for generative AI:
+
+- The names are written out in `pkg/iface/openai/observe.go`, so that the version
+  followed changes on purpose and not with a dependency. The histograms have the
+  bucket boundaries the conventions advise.
+- `gen_ai.provider.name`, which the conventions require, is not set: the gateway does
+  not know which engine it is in front of, and `openai` would be a guess. It is a
+  candidate for an attribute of the interface when a dashboard needs it.
+- The span of a call is named by its operation when it starts, and by operation and
+  model once the server has named the model in its answer.
+- Span attributes also carry `gen_ai.request.stream`, `gen_ai.request.max_tokens`,
+  `gen_ai.request.temperature` and `gen_ai.response.time_to_first_chunk`. Metrics carry
+  `error.type` for a call that failed: the status of the server, the reason of a
+  gateway error, or `client_closed`.
+- The token usage is the metric the conventions define, `gen_ai.client.token.usage`,
+  though it is measured at the server side of the call.
+- `/realtime` is relayed as an upgraded connection, whose frames the gateway does not
+  read: the duration of the session is recorded, the count of messages is not.
+- Content capture (`OTEL_TRACING_CONTENT`, section 6.5) is not implemented on either
+  path.
 
 **Streaming and cancellation.** Responses are flushed as they arrive. When the client
 disconnects, the upstream request is cancelled at once, so the server stops generating.
@@ -1339,7 +1417,9 @@ drainTimeout: 20s
   `DH_HTTP_PORT`, `DH_WORKERS`, `DH_HEALTH_ADDR`, `DH_LOG_LEVEL`, `DH_METRICS_PROMETHEUS`,
   `DH_PYTHON`. The log level also reaches the Python processes.
 - With no config file: `DH_HANDLER` set starts a Python function on an `http` interface;
-  `DH_UPSTREAM` set starts a pass-through `http` interface.
+  `DH_UPSTREAM` set starts a pass-through `http` interface. With a file whose workload
+  is a `server`, `DH_UPSTREAM` replaces `workload.http`. The address is held to the same
+  rule as in a file: loopback or a Unix socket, unless the file has `allowRemote`.
 
 ### 6.10 Health, telemetry, logging
 
@@ -1763,19 +1843,45 @@ and 2 left them.
 
 ### Phase 5: pass-through for `http`, `openai`, `openinference` (about 4 weeks)
 
-- [ ] `pkg/workload/server`: HTTP upstream (TCP and Unix socket), gRPC upstream, managed
-      server processes, readiness checks (`httpGet`, `models`, `warmup`).
-- [ ] `http` interface stream path (reverse proxy, streaming, upgrades).
-- [ ] `openai` interface: operation table, body observers (JSON scanner, SSE, multipart
+- [x] `pkg/workload/server`: HTTP upstream (TCP and Unix socket), gRPC upstream, managed
+      server processes, readiness checks (`httpGet`, `models`, `warmup`, and `tcp` and
+      `grpc`), `restart`, `initTimeout`, `allowRemote`. `DH_UPSTREAM` runs the gateway
+      in front of a server without a configuration file.
+- [x] `http` interface stream path (reverse proxy, streaming, upgrades), in
+      `pkg/iface/relay`, which the three interfaces share.
+- [x] `openai` interface: operation table, body observers (JSON scanner, SSE, multipart
       field), GenAI spans and metrics, OpenAI-shaped gateway errors, cancellation.
-- [ ] `openinference` stream path: REST proxy, gRPC frame relay, partial field scan,
+- [x] `openinference` stream path: REST proxy, gRPC frame relay, partial field scan,
       `translate`, `validate`.
-- [ ] Sidecar topology (T2): external `server` workload over loopback and Unix socket;
-      two-container test pod; behaviour when the workload container restarts.
-- [ ] Conformance suites and overhead benchmarks (section 10).
+- [x] Sidecar topology (T2): external `server` workload over loopback and Unix socket;
+      two-container test pod; behaviour when the workload container restarts
+      ([test/sidecar](../../test/sidecar/README.md): the test runs two containers in one
+      network namespace, and the pod manifest next to it has not been applied to a
+      cluster).
+- [x] Conformance suites and overhead benchmarks (section 10):
+      [test/conformance](../../test/conformance/README.md) for HTTP through the three
+      interfaces and for gRPC, [test/openai](../../test/openai/README.md) with the
+      official Python client, and the pass-through scenarios of
+      [test/bench](../../test/bench/README.md). The suites found three defects of the
+      relay, which are fixed and pinned: request trailers were lost, a gRPC status
+      without a message could arrive as a stream without a status, and an answer that
+      began before its request had ended lost the rest of the request. The benchmarks
+      say which parts of the budget of section 10 hold; see there.
 - [ ] Validate in topology T1 with vLLM, the first Core engine runtime to adopt the
       `openai` interface (decision D7), one Open Inference model server and one custom
       container. SGLang, TEI and Ollama follow once vLLM is stable.
+      Done with what runs on a laptop: llama.cpp's server with a small model, started
+      by the gateway in the engine's own image
+      ([test/openai/llamacpp](../../test/openai/README.md)), and MLServer, started by
+      the gateway, over REST, gRPC and Triton's clients
+      ([test/openinference/mlserver](../../test/openinference/mlserver/run.sh)); the
+      custom container is the scripted engine of the sidecar test. **Open: vLLM**, which
+      needs a GPU host, and the run under Core on a cluster.
+
+What is left of the design of this phase, and not done: the count of messages of
+`/realtime`, `gen_ai.provider.name`, a route template for the `http` interface, and
+content capture. The `extproc` and `websocket` interfaces in front of a server are
+phase 6, and are refused at startup with a message that says so.
 
 ### Phase 6: external workers, remaining pass-through (about 1 week)
 
@@ -1854,6 +1960,26 @@ REST and 16 ms over gRPC, with a handler that does no inference).
   direct; no added delay to the first byte or first token of a stream beyond the same
   0.3 ms; gateway RSS independent of payload size on the stream path.
 - Gateway binary at most half the current stripped size.
+
+**Measured in phase 5** ([test/bench](../../test/bench/README.md), on the reference
+laptop, with client, gateway and server on one machine):
+
+- Added p50 latency for 1 KB HTTP: 0.11 ms. Within the budget.
+- Time between the events of a stream: unchanged, at one stream and at 200. The first
+  event comes 0.56 ms later at the median when streams are opened one at a time, which
+  is over the budget of 0.3 ms, and shows no delay under 200 concurrent streams.
+- Throughput: 4% below direct with a 5 MB prompt, where the server does some work. Half
+  of direct against a server that does none, since a hop that takes as long as the
+  server halves a closed loop. The budget of 5% is therefore kept as a budget for
+  servers whose own time is at least a few milliseconds, which model servers are, and
+  the cost of the gateway is stated for the others: 0.13 ms of CPU for a small request.
+- Memory of the gateway: between 22 and 28 MiB while relaying uploads of 512 MiB.
+  Independent of the size of the payload.
+- Reading the bodies of a 5 MB prompt: 0.14 ms of CPU, 8% of what the gateway spends on
+  the request.
+- Unary gRPC of 1 KB was not measured on its own. With a 0.6 MB tensor the relay adds
+  0.64 ms at the median.
+- The binary is 25.1 MB, against 70.8 MB.
 
 ## 11. Decisions
 
