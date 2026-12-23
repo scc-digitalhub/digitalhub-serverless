@@ -7,13 +7,23 @@
 # one configuration works with both.
 # See docs/design/serverless-gateway.md, section 6.11.
 #
-# One difference from the layer: this image owns its base, so its gateway is
-# built with cgo and the openh264 tag and reads H.264 video over RTSP
-# (rtsp interface, media_type: video). The gateway of the layer is a static
-# binary, which cannot.
+# H.264 video over RTSP (rtsp interface, media_type: video) is left out unless
+# the image is built for it:
+#
+#   docker build -f Dockerfile.gateway-handler --build-arg WITH_OPENH264=true .
+#
+# The gateway is then built with cgo and the openh264 tag, and the OpenH264
+# library of the Debian release is installed in the image. It is off by
+# default because of the patents on H.264, not because of the code: who
+# distributes such an image distributes an H.264 decoder that Cisco's licence
+# for its own binaries does not cover. Read docs/openh264.md before publishing
+# an image built with it. Without it the gateway is the static binary of the
+# layer, and refuses media_type: video at startup.
 ARG PYTHON_VERSION=3.12
-# The gateway is linked against the C library and the OpenH264 of this Debian
-# release: the stage that builds it and the image that runs it share it.
+ARG WITH_OPENH264=false
+# With OpenH264 the gateway is linked against the C library and the OpenH264
+# of this Debian release: the stage that builds it and the image that runs it
+# share it.
 ARG DEBIAN_RELEASE=trixie
 # the package of the OpenH264 library in that release
 ARG OPENH264_PACKAGE=libopenh264-8
@@ -35,15 +45,24 @@ ARG HOME=/home/nonroot
 ARG USER=nonroot
 ARG UID=8877
 
-# --- gateway binary, with the H.264 decoder ---
+# --- gateway binary: static, or with the H.264 decoder ---
 FROM golang:1.27-${DEBIAN_RELEASE} AS go-builder
 ARG GIT_TAG
-RUN apt-get update && apt-get install -y --no-install-recommends libopenh264-dev && rm -rf /var/lib/apt/lists/*
+ARG WITH_OPENH264
+RUN case "${WITH_OPENH264}" in \
+      true) apt-get update && apt-get install -y --no-install-recommends libopenh264-dev && rm -rf /var/lib/apt/lists/* ;; \
+      false) ;; \
+      *) echo "WITH_OPENH264 must be true or false, got '${WITH_OPENH264}'" >&2; exit 1 ;; \
+    esac
 WORKDIR /src/digitalhub-serverless
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . ./
-RUN CGO_ENABLED=1 go build -tags openh264 -ldflags="-s -w -X main.version=${GIT_TAG}" -o /out/dhgateway ./cmd/dhgateway
+RUN if [ "${WITH_OPENH264}" = "true" ]; then \
+      CGO_ENABLED=1 go build -tags openh264 -ldflags="-s -w -X main.version=${GIT_TAG}" -o /out/dhgateway ./cmd/dhgateway; \
+    else \
+      CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${GIT_TAG}" -o /out/dhgateway ./cmd/dhgateway; \
+    fi
 
 # --- wheels ---
 FROM python:${PYTHON_VERSION}-slim AS python-wheels
@@ -81,11 +100,14 @@ FROM ghcr.io/astral-sh/uv:${UV_IMAGE_TAG} AS uv
 # --- the image ---
 FROM python:${PYTHON_VERSION}-slim-${DEBIAN_RELEASE}
 ARG PYTHON_VERSION
+ARG WITH_OPENH264
 ARG OPENH264_PACKAGE
 ARG HOME
 ARG USER
 ARG UID
 LABEL org.opencontainers.image.source=https://github.com/scc-digitalhub/digitalhub-serverless
+# says whether the image holds an H.264 decoder
+LABEL org.digitalhub.openh264="${WITH_OPENH264}"
 COPY --from=go-builder /out/dhgateway /opt/dh/bin/dhgateway
 COPY --from=uv /uv /uvx /opt/dh/bin/
 COPY py/dhserverless /opt/dh/python/dhserverless
@@ -103,16 +125,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq5 \
     libgl1 \
     libpq-dev \
-    ${OPENH264_PACKAGE} \
+    $([ "${WITH_OPENH264}" = "true" ] && echo "${OPENH264_PACKAGE}") \
     && rm -rf /var/lib/apt/lists/*
 
-# The gateway must find every library it was linked against, and be the build
-# with the decoder: a base image of another release fails here, not in a pod.
-RUN LD_TRACE_LOADED_OBJECTS=1 /opt/dh/bin/dhgateway > /tmp/libraries \
-    && grep -F 'libopenh264' /tmp/libraries \
-    && ! grep -F 'not found' /tmp/libraries \
-    && rm /tmp/libraries \
-    && /opt/dh/bin/dhgateway version | grep -F 'openh264'
+# The image is what the argument asked for. With OpenH264 the gateway must
+# find every library it was linked against: a base image of another release
+# fails here, not in a pod. Without it neither the gateway nor the system
+# packages of the image hold the decoder.
+RUN if [ "${WITH_OPENH264}" = "true" ]; then \
+      LD_TRACE_LOADED_OBJECTS=1 /opt/dh/bin/dhgateway > /tmp/libraries \
+      && grep -F 'libopenh264' /tmp/libraries \
+      && ! grep -F 'not found' /tmp/libraries \
+      && rm /tmp/libraries \
+      && /opt/dh/bin/dhgateway version | grep -F 'openh264'; \
+    else \
+      ! /opt/dh/bin/dhgateway version | grep -F 'openh264' \
+      && ! find / -xdev -name 'libopenh264*' -print 2>/dev/null | grep . ; \
+    fi
 
 # the SDK and runtimes, from the wheels; the worker itself needs nothing installed
 RUN /opt/dh/bin/uv pip install --system --no-index \

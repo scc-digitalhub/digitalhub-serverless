@@ -171,6 +171,8 @@ triggers:
 
 Event structure: frames or audio packets depending on stream type. Handler receives binary payloads with metadata fields such as `timestamp` and `frame_num`.
 
+H.264 video needs a build with the `openh264` tag and the OpenH264 library, which the published images do not have: see [H.264 video and OpenH264](docs/openh264.md).
+
 Testing:
 
 ```bash

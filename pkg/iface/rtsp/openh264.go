@@ -7,6 +7,11 @@
 // the compiler finds it without help, or Homebrew's openh264 on macOS, whose
 // prefixes are named below. A library anywhere else is given with CGO_CFLAGS
 // and CGO_LDFLAGS. The binary needs the library where it runs.
+//
+// The tag is off in every image this project publishes: H.264 is patented,
+// and who distributes a binary linked to a library built from this source
+// distributes a decoder that Cisco's licence for its own binaries does not
+// cover. See docs/openh264.md.
 
 package rtsp
 

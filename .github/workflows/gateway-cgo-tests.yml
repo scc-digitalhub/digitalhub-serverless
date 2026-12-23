@@ -54,7 +54,9 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       # The image is built for the TVM release this source pins. Its layers,
-      # the compiled TVM runtime among them, are kept between runs.
+      # the compiled TVM runtime among them, are kept between runs in the cache
+      # of the workflow. It holds the distribution's OpenH264 to test the
+      # decoder and is never pushed to a registry (docs/openh264.md).
       - name: Read the pinned TVM release
         id: tvm
         run: |

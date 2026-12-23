@@ -1337,14 +1337,19 @@ startup, with exit 125, the configuration that needs it:
 
 | Build tag | What it adds | Which image has it |
 |---|---|---|
-| none | – | the layer (`Dockerfile.gateway-layer`): its gateway is mounted into images of any base, so it stays a static binary |
-| `openh264` | H.264 video for `rtsp` (`media_type: video`), with libopenh264 | the full image (`Dockerfile.gateway-handler`), which owns its base: build stage and image share one Debian release |
+| none | – | the layer (`Dockerfile.gateway-layer`), whose gateway is mounted into images of any base and so stays a static binary; the full image (`Dockerfile.gateway-handler`) as it is published |
+| `openh264` | H.264 video for `rtsp` (`media_type: video`), with libopenh264 | no published image. The full image built with `--build-arg WITH_OPENH264=true`: it owns its base, and build stage and image share one Debian release |
 | `tvm`, and `cuda` with it | the `tvm` workload, with the TVM runtime | the TVM images (`images/tvm`), which hold nothing else |
 
-So one configuration works for the layer and the full image except for RTSP video,
-which the layer refuses. `Dockerfile.gateway-cgo` is the image these builds are tested
-in: the Go toolchain, the TVM runtime compiled from the pinned release, compiled test
-models and OpenH264 ([test/cgo](../../test/cgo/README.md)).
+The H.264 decoder is opt-in at build time, as it is today, because of the patents on the
+codec and not because of the code: an image with a distribution's OpenH264 distributes a
+decoder that Cisco's licence for its own binaries does not cover
+([docs/openh264.md](../openh264.md)). So one configuration works for the layer and the
+full image, and both refuse RTSP video unless the full image was built for it.
+
+`Dockerfile.gateway-cgo` is the image these builds are tested in: the Go toolchain, the
+TVM runtime compiled from the pinned release, compiled test models and OpenH264
+([test/cgo](../../test/cgo/README.md)). It is a development tool and is not published.
 
 Topologies:
 
@@ -1615,12 +1620,14 @@ The HTTP scenarios are where phase 1 left them. TVM has no scenario (section 10)
       Not run as they are: `websocket_stream` and the handlers of the two `rtsp`
       scenarios, which need Whisper and YOLO; the `rtsp` runs used a handler that reads
       the audio and decodes the frame.
-- [x] Video in the images: the full image builds its gateway with cgo and the
-      `openh264` tag and installs the library (section 6.11). Built for linux/arm64 and
-      run as user 8877 against the go2rtc server of the scenarios: the frames of its
-      H.264 stream reach a Python function as JPEGs, and the container reports healthy.
-      The layer stays static and refuses `rtsp` with `media_type: video` at startup,
-      where today's processor fails when the trigger starts.
+- [x] Video in the images: no published image has the H.264 decoder, as today, and a
+      gateway without it refuses `rtsp` with `media_type: video` at startup, where
+      today's processor fails when the trigger starts. The full image takes the build
+      argument `WITH_OPENH264=true`, which builds its gateway with cgo and the
+      `openh264` tag and installs the library (section 6.11,
+      [docs/openh264.md](../openh264.md)). Built that way for linux/arm64 and run as
+      user 8877 against the go2rtc server of the scenarios: the frames of its H.264
+      stream reach a Python function as JPEGs, and the container reports healthy.
 - [ ] Core runs of the media runtimes on a dev cluster.
 
 Measured as in phase 1 ([results](../../test/bench/results/phase3-gateway-darwin-arm64.json)),

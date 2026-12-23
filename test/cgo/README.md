@@ -32,7 +32,8 @@ and in CI:
   [compile_model.py](../../cmd/dhgateway/testdata/tvm/compile_model.py);
 - OpenH264, from the distribution.
 
-It holds no source: the repository is mounted when it runs.
+It holds no source: the repository is mounted when it runs. It is a development tool,
+built where it is used and not pushed to a registry.
 
     make test-gateway-cgo
 
@@ -76,5 +77,9 @@ Anything else runs the same way, for example a shell with the libraries in place
 | Image | Gateway |
 |---|---|
 | layer (`Dockerfile.gateway-layer`) | static, no tag: it is mounted into images of any base |
-| full (`Dockerfile.gateway-handler`) | `openh264`: the image owns its base and installs the library |
+| full (`Dockerfile.gateway-handler`) | static, no tag; `openh264` only when built with `--build-arg WITH_OPENH264=true` |
 | TVM (`images/tvm`) | `tvm`, and `tvm cuda` for the CUDA image |
+
+No published image has the H.264 decoder: the patents on H.264 make distributing one a
+decision of whoever distributes it ([docs/openh264.md](../../docs/openh264.md)). The
+image of this directory has it in order to test it, and is not published.
