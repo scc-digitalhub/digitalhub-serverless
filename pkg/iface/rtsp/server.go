@@ -1,0 +1,302 @@
+// SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+// SPDX-License-Identifier: Apache-2.0
+
+// Package rtsp implements the rtsp interface: the gateway reads an RTSP
+// stream, as a client of the camera or of the media server, and gives the
+// workload what arrived at a fixed interval: the latest window of audio, or
+// the latest frame of video as a JPEG. What the workload answers goes to the
+// sink of the interface, if it has one.
+//
+// Video is H.264, decoded with OpenH264: it needs a gateway built with cgo
+// and the openh264 tag.
+package rtsp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/description"
+	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/pion/rtp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/media"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
+)
+
+// Kind is the kind of the interface.
+const Kind = "rtsp"
+
+// DefaultReconnectInterval is how long the interface waits before it connects
+// again to a stream that ended or could not be reached.
+const DefaultReconnectInterval = 5 * time.Second
+
+// Options configure the interface.
+type Options struct {
+	Configuration *Configuration
+	Pipeline      pipeline.Pipeline
+	// Lanes is how many items are with the workload at the same time.
+	// Default 1.
+	Lanes int
+	// ReconnectInterval defaults to DefaultReconnectInterval.
+	ReconnectInterval time.Duration
+	Logger            *slog.Logger
+	// MeterProvider defaults to the global one.
+	MeterProvider metric.MeterProvider
+}
+
+// item is what a source has for the function at one interval.
+type item struct {
+	body        []byte
+	contentType string
+	fields      map[string]any
+}
+
+// source turns the packets of one RTSP session into items.
+type source interface {
+	// packet takes one RTP packet. It is called from the reader of the
+	// session.
+	packet(pkt *rtp.Packet, forma format.Format)
+	// emit returns what there is for the function since the last call, or
+	// nil.
+	emit() *item
+	close()
+}
+
+// Server is a running rtsp interface.
+type Server struct {
+	opts   Options
+	stream string // the URL without its password
+	buffer *media.Buffer
+	output *media.Output
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu      sync.Mutex
+	client  *gortsplib.Client
+	current source // of the session that is open, nil without one
+}
+
+// New returns an interface that is not reading yet.
+func New(opts Options) (*Server, error) {
+	if opts.Configuration == nil || opts.Pipeline == nil {
+		return nil, errors.New("rtsp interface: a configuration and a pipeline are required")
+	}
+	configuration := opts.Configuration
+	if configuration.MediaType == MediaVideo && !H264Available {
+		return nil, fmt.Errorf("rtsp interface %q: %w", configuration.Name, ErrNoH264)
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.DiscardHandler)
+	}
+	if opts.ReconnectInterval <= 0 {
+		opts.ReconnectInterval = DefaultReconnectInterval
+	}
+	opts.Logger = opts.Logger.With("interface", Kind, "name", configuration.Name)
+	s := &Server{opts: opts, stream: media.RedactURL(configuration.RTSPURL)}
+
+	var err error
+	if s.output, err = media.NewOutput(configuration.Sink, opts.Logger); err != nil {
+		return nil, fmt.Errorf("rtsp interface %q: %w", configuration.Name, err)
+	}
+	operation := "window"
+	if configuration.MediaType == MediaVideo {
+		operation = "frame"
+	}
+	if s.buffer, err = media.NewBuffer(media.Options{
+		Interface: Kind, Name: configuration.Name, Operation: operation,
+		Attributes: []attribute.KeyValue{attribute.String("url.full", s.stream), attribute.String("dh.media.type", configuration.MediaType)},
+		Pipeline:   opts.Pipeline, Lanes: opts.Lanes, Deliver: s.output.Deliver,
+		Logger: opts.Logger, MeterProvider: opts.MeterProvider,
+	}); err != nil {
+		return nil, err
+	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	return s, nil
+}
+
+// ErrNoH264 is the error of a video interface in a gateway that cannot decode
+// H.264.
+var ErrNoH264 = errors.New("media_type video needs a gateway built with cgo and the openh264 tag: this one was built without it")
+
+// Start starts the sink and reads the stream in the background. A stream
+// that cannot be reached does not fail the start: it is tried again.
+func (s *Server) Start() error {
+	if err := s.output.Start(); err != nil {
+		return fmt.Errorf("rtsp interface %q: starting the sink: %w", s.opts.Configuration.Name, err)
+	}
+	s.buffer.Start()
+	s.wg.Add(2)
+	go s.read()
+	go s.dispatch()
+	return nil
+}
+
+// Addr describes what the interface is connected to.
+func (s *Server) Addr() string {
+	return s.stream
+}
+
+// Connected tells whether a session with the stream is open now.
+func (s *Server) Connected() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.current != nil
+}
+
+// Shutdown stops reading, lets the items that are with the workload finish
+// and their answers reach the sink until ctx is done, then stops the sink.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.cancel()
+	s.mu.Lock()
+	client := s.client
+	s.mu.Unlock()
+	if client != nil {
+		client.Close()
+	}
+	s.wg.Wait()
+	s.buffer.Stop(ctx)
+	s.output.Stop(ctx)
+	return nil
+}
+
+// read keeps a session with the stream open: it connects again when the
+// session ends.
+func (s *Server) read() {
+	defer s.wg.Done()
+	for {
+		err := s.session()
+		if s.ctx.Err() != nil {
+			return
+		}
+		s.opts.Logger.Warn("RTSP session ended, connecting again",
+			"url", s.stream, "retry_in", s.opts.ReconnectInterval.String(), "error", fmt.Sprint(err))
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(s.opts.ReconnectInterval):
+		}
+	}
+}
+
+// session opens one session with the stream and returns when it is over.
+func (s *Server) session() error {
+	configuration := s.opts.Configuration
+	u, err := base.ParseURL(configuration.RTSPURL)
+	if err != nil {
+		return fmt.Errorf("parse RTSP URL: %w", err)
+	}
+	client := &gortsplib.Client{Scheme: u.Scheme, Host: u.Host}
+	if err := client.Start(); err != nil {
+		return fmt.Errorf("start RTSP client: %w", err)
+	}
+	defer client.Close()
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return s.ctx.Err()
+	}
+	s.client = client
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.client = nil
+		s.mu.Unlock()
+	}()
+
+	session, _, err := client.Describe(u)
+	if err != nil {
+		return fmt.Errorf("describe RTSP URL: %w", err)
+	}
+	// only the media asked for: a stream may carry audio next to its video
+	wanted := description.MediaTypeAudio
+	if configuration.MediaType == MediaVideo {
+		wanted = description.MediaTypeVideo
+	}
+	var medias []*description.Media
+	for _, medi := range session.Medias {
+		if medi.Type == wanted {
+			medias = append(medias, medi)
+		}
+	}
+	if len(medias) == 0 {
+		return fmt.Errorf("the stream has no %s", configuration.MediaType)
+	}
+	var reader source
+	if configuration.MediaType == MediaVideo {
+		reader, err = newVideoSource(medias)
+	} else {
+		reader, err = newAudioSource(configuration, medias)
+	}
+	if err != nil {
+		return err
+	}
+	defer reader.close()
+	for _, medi := range medias {
+		if _, err := client.Setup(session.BaseURL, medi, 0, 0); err != nil {
+			return fmt.Errorf("setup of the %s: %w", configuration.MediaType, err)
+		}
+	}
+	client.OnPacketRTPAny(func(_ *description.Media, forma format.Format, pkt *rtp.Packet) {
+		reader.packet(pkt, forma)
+	})
+	if _, err := client.Play(nil); err != nil {
+		return fmt.Errorf("play RTSP stream: %w", err)
+	}
+
+	s.mu.Lock()
+	s.current = reader
+	s.mu.Unlock()
+	s.opts.Logger.Info("reading the RTSP stream", "url", s.stream, "media_type", configuration.MediaType)
+	defer func() {
+		s.mu.Lock()
+		s.current = nil
+		s.mu.Unlock()
+	}()
+	return client.Wait()
+}
+
+// dispatch gives the workload, at every interval, what the open session has
+// for it.
+func (s *Server) dispatch() {
+	defer s.wg.Done()
+	configuration := s.opts.Configuration
+	ticker := time.NewTicker(time.Duration(configuration.ProcessingInterval) * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		s.mu.Lock()
+		reader := s.current
+		s.mu.Unlock()
+		if reader == nil {
+			continue
+		}
+		ready := reader.emit()
+		if ready == nil {
+			continue
+		}
+		fields := map[string]any{"url": s.stream, "media_type": configuration.MediaType}
+		for name, value := range ready.fields {
+			fields[name] = value
+		}
+		s.buffer.Offer(&core.Event{
+			ID: core.NewEventID(), Interface: Kind, Name: configuration.Name,
+			Method: "rtsp", URL: s.stream, ContentType: ready.contentType,
+			Fields: fields, Body: ready.body, Timestamp: time.Now(),
+		})
+	}
+}

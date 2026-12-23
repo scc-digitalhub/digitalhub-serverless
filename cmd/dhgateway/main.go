@@ -26,7 +26,11 @@ import (
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/extproc"
 	httpiface "github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/http"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/job"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/media"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/mjpeg"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/openinference"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/rtsp"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/websocket"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/obs"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/supervisor"
@@ -142,7 +146,6 @@ func supported(cfg *config.Config) error {
 		return errors.New("workload kind worker is not implemented yet (phase 6 of the plan)")
 	}
 	phases := map[string]int{
-		config.InterfaceWebSocket: 3, config.InterfaceRTSP: 3, config.InterfaceMJPEG: 3,
 		config.InterfaceOpenAI: 5,
 	}
 	for index, iface := range cfg.Interfaces {
@@ -156,6 +159,22 @@ func supported(cfg *config.Config) error {
 			_, err = openinference.NewConfiguration(iface.Decode)
 		case config.InterfaceExtProc:
 			_, err = extproc.NewConfiguration(iface.Decode)
+		case config.InterfaceWebSocket:
+			_, err = websocket.NewConfiguration(iface.Decode)
+		case config.InterfaceMJPEG:
+			var configuration *mjpeg.Configuration
+			if configuration, err = mjpeg.NewConfiguration(iface.Decode); err == nil {
+				_, err = media.NewOutput(configuration.Sink, nil)
+			}
+		case config.InterfaceRTSP:
+			var configuration *rtsp.Configuration
+			if configuration, err = rtsp.NewConfiguration(iface.Decode); err == nil {
+				if configuration.MediaType == rtsp.MediaVideo && !rtsp.H264Available {
+					err = rtsp.ErrNoH264
+				} else {
+					_, err = media.NewOutput(configuration.Sink, nil)
+				}
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("invalid configuration:\n  at /interfaces/%d: %v", index, err)
@@ -321,9 +340,12 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 	}
 
 	gates.Set(obs.GateListening, obs.GatePending, "")
+	// an interface that reads a live source keeps as many items with the
+	// workload as the workload takes calls
+	lanes := max(maxInFlight, 1)
 	var services []service
 	for _, iface := range cfg.Interfaces {
-		started, address, err := startInterface(cfg, iface, workload, gateway, logger)
+		started, address, err := startInterface(cfg, iface, workload, gateway, lanes, logger)
 		if err != nil {
 			logger.Error("the gateway could not start", "interface", iface.Name, "error", err.Error())
 			stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
@@ -336,7 +358,13 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 			return 1
 		}
 		services = append(services, started)
-		logger.Info("interface listening", "kind", iface.Kind, "name", iface.Name, "address", address)
+		switch iface.Kind {
+		case config.InterfaceMJPEG, config.InterfaceRTSP:
+			// the gateway is the client of these: nothing listens
+			logger.Info("interface reading", "kind", iface.Kind, "name", iface.Name, "source", address)
+		default:
+			logger.Info("interface listening", "kind", iface.Kind, "name", iface.Name, "address", address)
+		}
 	}
 	gates.Set(obs.GateListening, obs.GatePassed, "")
 
@@ -391,8 +419,9 @@ func stopServices(ctx context.Context, services []service) {
 var errInvalidInterface = errors.New("invalid interface")
 
 // startInterface starts one interface and returns it with the address, or
-// addresses, it listens on.
-func startInterface(cfg *config.Config, iface config.Interface, workload core.Workload, gateway *pipeline.Gateway, logger *slog.Logger) (service, string, error) {
+// addresses, it listens on; for an interface that reads a source, with the
+// address of the source. lanes is how many calls the workload takes.
+func startInterface(cfg *config.Config, iface config.Interface, workload core.Workload, gateway *pipeline.Gateway, lanes int, logger *slog.Logger) (service, string, error) {
 	switch iface.Kind {
 	case config.InterfaceHTTP:
 		var attributes config.HTTPInterface
@@ -451,6 +480,53 @@ func startInterface(cfg *config.Config, iface config.Interface, workload core.Wo
 		}
 		configuration.Name = iface.Name
 		server, err := extproc.New(extproc.Options{Configuration: configuration, Pipeline: gateway, Logger: logger})
+		if err != nil {
+			return nil, "", err
+		}
+		if err := server.Start(); err != nil {
+			return nil, "", err
+		}
+		return server, server.Addr(), nil
+
+	case config.InterfaceWebSocket:
+		configuration, err := websocket.NewConfiguration(iface.Decode)
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: %v", errInvalidInterface, err)
+		}
+		configuration.Name = iface.Name
+		// as many clients as the workload takes calls, unless the
+		// configuration says otherwise: each client had a worker before
+		server, err := websocket.New(websocket.Options{Configuration: configuration, Pipeline: gateway, MaxClients: lanes, Logger: logger})
+		if err != nil {
+			return nil, "", err
+		}
+		if err := server.Start(); err != nil {
+			return nil, "", err
+		}
+		return server, server.Addr(), nil
+
+	case config.InterfaceMJPEG:
+		configuration, err := mjpeg.NewConfiguration(iface.Decode)
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: %v", errInvalidInterface, err)
+		}
+		configuration.Name = iface.Name
+		server, err := mjpeg.New(mjpeg.Options{Configuration: configuration, Pipeline: gateway, Lanes: lanes, Logger: logger})
+		if err != nil {
+			return nil, "", err
+		}
+		if err := server.Start(); err != nil {
+			return nil, "", err
+		}
+		return server, server.Addr(), nil
+
+	case config.InterfaceRTSP:
+		configuration, err := rtsp.NewConfiguration(iface.Decode)
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: %v", errInvalidInterface, err)
+		}
+		configuration.Name = iface.Name
+		server, err := rtsp.New(rtsp.Options{Configuration: configuration, Pipeline: gateway, Lanes: lanes, Logger: logger})
 		if err != nil {
 			return nil, "", err
 		}

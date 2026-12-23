@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+# SPDX-License-Identifier: Apache-2.0
+
+# The mjpeg-websocket scenario under the gateway: one frame in two of an MJPEG
+# stream to the function, what it returns sent on a WebSocket.
+version: 1
+name: mjpeg-to-websocket
+workload: {kind: python, handler: "test_handler:handler_serve", workers: 4}
+interfaces:
+  - kind: mjpeg
+    url: "http://77.222.181.11:8080/mjpg/video.mjpg"
+    processing_factor: 2
+    sink: {kind: websocket, url: "ws://localhost:9090/frames", messageType: binary, timeout: 10}

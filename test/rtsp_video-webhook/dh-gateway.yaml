@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+# SPDX-License-Identifier: Apache-2.0
+
+# The rtsp_video-webhook scenario under the gateway: every 5 s the latest
+# frame of the video of an RTSP stream to the function, as a JPEG, and what it
+# returns posted to a webhook. Needs a gateway built with the openh264 tag.
+version: 1
+name: local-test
+workload: {kind: python, handler: "test_handler:handler"}
+interfaces:
+  - kind: rtsp
+    name: myRtspTrigger
+    rtsp_url: rtsp://localhost:8554/mystream
+    processing_interval: 5000
+    media_type: video
+    sink:
+      kind: webhook
+      url: "http://localhost:8888/webhook"
+      method: POST
+      headers:
+        Content-Type: application/json
+        X-API-Key: test-api-key-12345
+      timeout: 10
+      maxRetries: 3
+      retryDelay: 1

@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+# SPDX-License-Identifier: Apache-2.0
+
+# The websocket_discrete scenario under the gateway: every 5 s the latest
+# message of each client to the function, what it returns back to that client.
+version: 1
+name: local-test
+workload: {kind: python, handler: "test_handler:handler", workers: 2}
+interfaces:
+  - kind: websocket
+    name: myWebsocketTrigger
+    websocket_addr: ":9001"
+    processing_interval: 5000
+    is_stream: false

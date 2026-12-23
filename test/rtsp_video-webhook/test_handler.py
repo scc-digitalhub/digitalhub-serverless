@@ -1,7 +1,6 @@
 import base64
 import io
 import json
-import nuclio_sdk
 from PIL import Image
 from ultralytics import YOLOWorld
 
@@ -9,7 +8,7 @@ from ultralytics import YOLOWorld
 model = YOLOWorld("test/rtsp_video-webhook/yolov8s-world.pt")
 
 
-def handler(context: nuclio_sdk.Context, event: nuclio_sdk.Event):
+def handler(context, event):
     """Minimal handler: save incoming JPEG bytes to a frames directory.
 
     Returns the saved file path or an empty string on no-op/failure.

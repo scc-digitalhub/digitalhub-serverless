@@ -1,6 +1,5 @@
-import nuclio_sdk
 
-def handler(context: nuclio_sdk.Context, event: nuclio_sdk.Event):
+def handler(context, event):
 
     raw = event.body
     try:

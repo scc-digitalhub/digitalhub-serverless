@@ -115,6 +115,32 @@ test/<test-name>/
   - **WebSocket tests**: `websockets` Python package
   - **Python tests**: Various packages as documented
 
+### Running a test under the gateway
+
+The MJPEG, RTSP and WebSocket tests also run under the serverless gateway
+(`cmd/dhgateway`), which replaces the processor
+([design](../docs/design/serverless-gateway.md)). Each of their directories has the
+converted configuration, `dh-gateway.yaml`, and a script that runs it:
+
+```bash
+sh ./test/<test-name>/run-gateway.sh
+```
+
+What differs from the run under the processor:
+
+- The function runs with the `python3` of `PATH`, or with the interpreter `DH_PYTHON`
+  names. It needs the packages its `test_handler.py` imports and nothing else: neither
+  `nuclio-sdk` nor the wrapper of `test/nuclio-wrapper`.
+- The attributes of a trigger and of its sink sit next to `kind`, without an
+  `attributes` level, and the workers are those of the workload (`workers`), which the
+  media interfaces really use: that many frames are processed at the same time.
+- The health endpoint is on `:8082` (`/ready`), and nothing listens on `:8081` but the
+  MJPEG sink of the tests that have one.
+- `rtsp_video-webhook` needs libopenh264 and builds the gateway with `-tags openh264`,
+  as it does for the processor.
+- A WebSocket client gets the answers to its own messages, each client has its own
+  window, and an RTSP stream that goes away is connected to again.
+
 ## Configuration
 
 Each test includes a YAML configuration file that defines:

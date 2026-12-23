@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+# SPDX-License-Identifier: Apache-2.0
+
+# The mjpeg scenario under the gateway: frames of an MJPEG stream to the
+# function, what it returns served again as MJPEG on :8081/processed.
+version: 1
+name: my-function
+workload: {kind: python, handler: "test_handler:handler_serve", workers: 4}
+interfaces:
+  - kind: mjpeg
+    url: "http://77.222.181.11:8080/mjpg/video.mjpg"
+    processing_factor: 1
+    sink: {kind: mjpeg, port: 8081, path: /processed}

@@ -227,6 +227,32 @@ of the REST request above and 4.5 ms of the gRPC one are validation and conversi
 Run these scenarios on a machine that has been awake for a while: right after a wake
 from sleep the same code measured half the throughput.
 
+## The gateway after phase 3
+
+[results/phase3-gateway-darwin-arm64.json](results/phase3-gateway-darwin-arm64.json): the
+gateway now reads MJPEG and RTSP, so the three media scenarios run against it. Today's
+processor was measured again in the same session
+([results/phase3-processor-darwin-arm64.json](results/phase3-processor-darwin-arm64.json)).
+
+| Scenario | Today's processor | Gateway |
+|---|---|---|
+| `mjpeg-720p30` | 30.1 of 30 frames/s, none skipped, 20.5 CPU ms per frame | 30.1 of 30 frames/s, none skipped, 18.0 CPU ms per frame |
+| `rtsp-audio` | 5.0 of 5 windows/s, 6.4 CPU ms per window | 5.0 of 5 windows/s, 5.8 CPU ms per window |
+| `rtsp-video` | 10.1 of 10 frames/s, 30.2 CPU ms per frame, frame age p50 and p99 33 ms | 10.0 of 10 frames/s, 28.5 CPU ms per frame, frame age p50 and p99 33 ms |
+| `binary-size` | 70.8 MB | 24.7 MB |
+
+Both targets process everything their source offers, so the CPU for each item is what
+there is to compare. `rtsp-audio` has only 50 windows in its ten seconds, which is at the
+resolution of the CPU measurement on macOS: runs of either target have given between 2.6
+and 6.4 ms. The binary grew by 2 MB with the RTSP and WebSocket
+libraries. The file holds the function scenarios; the pass-through ones do not apply to
+the gateway before phase 5.
+
+These scenarios do not overload the function, and so they do not show what changed most:
+a function that is slower than its source is now given the latest frame, where today's
+processor makes the camera wait and falls behind. That is covered by a test,
+`TestASlowFunctionIsGivenTheLatestFrame` in `cmd/dhgateway`, not by a benchmark.
+
 ## Not covered
 
 - TVM: the runtime needs its native libraries and a cgo build. This covers

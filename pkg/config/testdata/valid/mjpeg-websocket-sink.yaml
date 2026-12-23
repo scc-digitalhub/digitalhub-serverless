@@ -1,0 +1,7 @@
+# MJPEG frames to a Python function, results sent on a WebSocket.
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - kind: mjpeg
+    url: http://camera:8080/stream
+    sink: {kind: websocket, url: "ws://consumer:9090/frames", messageType: binary, timeout: 10}

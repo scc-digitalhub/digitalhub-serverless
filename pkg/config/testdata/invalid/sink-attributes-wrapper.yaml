@@ -1,0 +1,4 @@
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - {kind: mjpeg, url: "http://camera:8080/stream", sink: {kind: mjpeg, attributes: {port: 8081}}}

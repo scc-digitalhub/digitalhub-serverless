@@ -1,9 +1,8 @@
 import numpy as np
 import whisper
-import nuclio_sdk
 
 
-def handler(context: nuclio_sdk.Context, event: nuclio_sdk.Event):
+def handler(context, event):
     context.logger.info_with('Invoked rtsp handler')
 
     model = whisper.load_model("tiny")

@@ -1,0 +1,4 @@
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - {kind: rtsp, rtsp_url: "rtsp://camera:8554/stream", media_type: subtitles}

@@ -1,0 +1,9 @@
+# RTSP video frames to a Python function, processed frames served again over RTSP.
+version: 1
+workload: {kind: python, handler: handler:handler}
+interfaces:
+  - kind: rtsp
+    rtsp_url: rtsp://camera:8554/stream
+    media_type: video
+    processing_interval: 100
+    sink: {kind: rtsp, port: 8554, path: /processed, type: video}

@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+# SPDX-License-Identifier: Apache-2.0
+
+# The mjpeg-webhook scenario under the gateway: one frame in five of an MJPEG
+# stream to the function, what it returns posted to a webhook.
+version: 1
+name: mjpeg-to-webhook
+workload: {kind: python, handler: "test_handler:handler_serve", workers: 4}
+interfaces:
+  - kind: mjpeg
+    url: "http://77.222.181.11:8080/mjpg/video.mjpg"
+    processing_factor: 5
+    sink:
+      kind: webhook
+      url: "http://localhost:8888/webhook"
+      method: POST
+      headers:
+        Content-Type: application/json
+        X-API-Key: test-api-key-12345
+      timeout: 10
+      maxRetries: 3
+      retryDelay: 1

@@ -1224,16 +1224,22 @@
         },
         "trim_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 1,
+          "description": "Stream mode: what the window loses, from its oldest end, when it is over max_bytes. At most max_bytes. Default 1120000."
         },
         "processing_interval": {
           "type": "integer",
-          "minimum": 0,
-          "description": "Milliseconds."
+          "minimum": 1,
+          "description": "Milliseconds between two events of a client. Default 2000."
         },
         "is_stream": {
           "type": "boolean",
           "description": "Default false."
+        },
+        "max_clients": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Clients connected at the same time; one more is answered 503. Default: the calls the workload takes at the same time (workers × concurrency)."
         }
       },
       "required": [
@@ -1268,19 +1274,20 @@
         },
         "trim_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 1,
+          "description": "Audio: what the window loses, from its oldest end, when it is over max_bytes. At most max_bytes. Default 1120000."
         },
         "processing_interval": {
           "type": "integer",
-          "minimum": 0,
-          "description": "Milliseconds."
+          "minimum": 1,
+          "description": "Milliseconds between two events. Default 2000."
         },
         "media_type": {
           "enum": [
             "audio",
             "video"
           ],
-          "description": "Default audio."
+          "description": "Default audio. video is H.264 and needs a gateway built with cgo and the openh264 tag."
         },
         "sink": {
           "$ref": "#/$defs/sink"

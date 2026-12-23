@@ -3,11 +3,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-import nuclio_sdk
 import json
 import base64
 
-def handler_serve(context: nuclio_sdk.Context, event: nuclio_sdk.Event):
+def handler_serve(context, event):
     """
     Process MJPEG frames and output to WebSocket sink.
     

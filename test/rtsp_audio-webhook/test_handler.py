@@ -1,11 +1,10 @@
 import json
 import whisper
-import nuclio_sdk
 import numpy as np
 
 model = whisper.load_model("tiny")
 
-def handler(context: nuclio_sdk.Context, event: nuclio_sdk.Event):
+def handler(context, event):
     context.logger.info_with('Invoked rtsp handler')
 
     pcm_bytes = event.body

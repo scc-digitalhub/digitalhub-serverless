@@ -359,7 +359,8 @@ pkg/workload/command/          run to completion
 pkg/workload/tvm/              existing runtime (build tag, cgo)
 pkg/supervisor/                managed child processes, signals, readiness probes
 pkg/iface/{job,http,openai,openinference,extproc,websocket,rtsp,mjpeg}/
-pkg/sink/{rtsp,mjpeg,websocket,webhook}/          unchanged apart from imports
+pkg/iface/media/               latest-item buffer and rolling window of rtsp, mjpeg, websocket
+pkg/sink/{rtsp,mjpeg,websocket,webhook}/          where the answers of a media interface go
 pkg/obs/                       health server, OTel setup, logging
 pkg/proto/inference/v2/        unchanged
 py/dhserverless/               Python worker (reference worker-protocol implementation)
@@ -503,7 +504,7 @@ For each call the pipeline does, in order:
 
 Media interfaces put a one-slot "latest frame" buffer in front of `TryInvoke`: a frame
 that arrives while the workload is busy replaces the pending one (`dh.events.dropped`).
-`processing_factor` keeps working as today.
+`processing_factor` keeps working as today. Section 6.7.4 has the details.
 
 This replaces `AllocateWorkerAndSubmitEvent`, `SubmitEventToWorker`, worker indexes and
 extproc's per-worker arrays. Jobs do not use the pipeline (section 6.6.5).
@@ -864,8 +865,8 @@ it applies, the choice of path.
 | `openai` | – | Reverse proxy with GenAI telemetry (section 6.7.1). |
 | `openinference` | Today's REST and gRPC servers, validation, conversion. Uses `TensorInvoker` when available, else the JSON event. | REST proxy, gRPC relay, optional translation. |
 | `extproc` | Today's phases and processor types (`preprocessor`, `postprocessor`, `observeprocessor`, `wrapprocessor`). Each stream has a context; worker timeouts become deadlines. Graceful stop within `gracefulShutdownTimeout`. | gRPC stream relay. Processor types do not apply. |
-| `websocket` | Today's stream and discrete processors. Replies go to the connection that sent the message (today: the last connected client). | Frame relay. |
-| `rtsp`, `mjpeg` | Today's pipelines, reconnect logic and sinks, with the latest-frame buffer. | – |
+| `websocket` | Today's stream and discrete processors, one for each client. Replies go to the connection that sent the message (today: the last connected client). Section 6.7.4. | Frame relay. |
+| `rtsp`, `mjpeg` | Today's pipelines, reconnect logic and sinks, with the latest-frame buffer. Section 6.7.4. | – |
 
 #### 6.7.1 `openai` interface
 
@@ -1049,6 +1050,119 @@ Four of these rules differ from today's trigger: floats are written as floats (t
 regular (today only the count is checked), and an unknown REST path answers the JSON
 error of the protocol.
 
+#### 6.7.4 `mjpeg`, `rtsp`, `websocket` and the sinks
+
+`mjpeg` and `rtsp` read a live source; `websocket` takes what its clients send at their
+own pace. None of the three may make its source wait for the function, and none answers
+a caller that could be told "busy". They share one mechanism, in `pkg/iface/media`.
+
+**The latest-item buffer**
+
+- An interface keeps as many items with the workload as the workload takes calls:
+  `workers × concurrency`, or `maxInFlight` when it is set. `websocket` keeps one for
+  each client.
+- An item that arrives while all of them are busy waits in a slot of one. A newer item
+  replaces it, and the older one is counted in `dh.events.dropped`. Offering an item
+  never blocks: a camera is not slowed down by a slow function, and the function is
+  always given the latest frame, not the oldest one of a queue.
+- The pipeline is asked with `TryInvoke`. When it has no capacity, because another
+  interface is using the workload, the item goes back to the slot and is offered again
+  after 250 ms, unless a newer one has arrived by then.
+- Answers are delivered in the order of the items, also when several workers process
+  them at the same time. Delivery is one answer at a time: a slow sink holds back the
+  taking of new items, so frames are replaced in the slot and nothing queues behind it.
+- An answer goes to the sink, or back to the WebSocket client, when its status is below
+  400. A call that failed and an answer with an error status are logged, at most one
+  line every 5 s for each interface, and nothing is sent. A sink is not sent an answer
+  without a body.
+
+**What a function is given**
+
+| Interface | Body | Content type, method | Fields |
+|---|---|---|---|
+| `mjpeg` | one JPEG frame, as the camera sent it | `image/jpeg`, no method; `url` and `path` are the stream | `frame_num` (counted over all frames, also those `processing_factor` skips), `url`, `timestamp` |
+| `rtsp`, audio | the latest window of samples, little-endian | `application/octet-stream`, `rtsp` | `url`, `media_type`, and for linear PCM `sample_rate`, `channels`, `bit_depth` |
+| `rtsp`, video | the latest frame as a JPEG of quality 80 | `image/jpeg`, `rtsp` | `url`, `media_type`, `width`, `height` |
+| `websocket` | the latest message of a client or, with `is_stream`, the latest window of the bytes it sent | `application/octet-stream`, `websocket` | `connection`, which names the client |
+
+The window (`chunk_bytes`, `max_bytes`, `trim_bytes`) is the one of today: the stream is
+taken in chunks, the window holds the latest ones up to `max_bytes`, and it is due at
+the next `processing_interval` whenever a new chunk has arrived. The URL of a stream is
+given without its password, in events as in logs and telemetry.
+
+**Sources**
+
+- Both readers connect in the background and connect again 5 s after a stream ends or
+  cannot be reached. A camera that is not there yet does not fail the start of the
+  gateway, which would load the function again at every attempt.
+- `rtsp` sets up only the media it was asked for: the audio of a camera does not get
+  the packets of its video. Audio that is linear PCM is depacketized and turned
+  little-endian; any other audio format is given as its packets carry it.
+- `rtsp` video is H.264, decoded with OpenH264, which needs a gateway built with cgo
+  and the `openh264` tag. A gateway built without it refuses `media_type: video` at
+  startup (exit 125). Every frame is decoded; at each interval the latest one is
+  encoded as a JPEG.
+- `mjpeg` reads `multipart/x-mixed-replace`: a part with a `Content-Length` by its
+  length, a part without one up to the next boundary. A frame may be at most 32 MiB.
+
+**`websocket`**
+
+- Clients connect to `/ws`. Each client has its own window, or its own latest message,
+  and the answer to what it sent goes back to it as one message: text when the body is
+  UTF-8, binary otherwise. The answers of one client keep the order of what it sent.
+- At most `max_clients` are connected at the same time; one more is answered 503. The
+  default is the number of calls the workload takes (`workers × concurrency`), which is
+  what the number of workers of the trigger meant before.
+- A client that leaves cancels its call. At shutdown the port closes, the answers under
+  way are sent, and the clients get a close frame with status 1001 (going away).
+- A message may be at most 63 MiB, what one event holds.
+
+**Sinks** (`pkg/sink`)
+
+| Kind | What it does with an answer |
+|---|---|
+| `mjpeg` | serves it as one frame of an MJPEG stream to every client connected to `port` and `path` |
+| `rtsp` | serves it over RTSP on `port` and `path`: a JPEG as MJPEG video, or 16-bit PCM as audio |
+| `websocket` | sends it as one message on a connection the gateway keeps open to `url` |
+| `webhook` | sends it as the body of an HTTP request to `url`, with `maxRetries` further attempts |
+
+The attributes are those of today, next to `kind`. A sink that listens fails the start of
+the gateway when its port is taken. One that connects does not fail it when its
+destination is not there yet: the `websocket` sink tries again every 5 s and refuses what
+it is given meanwhile.
+
+**Differences from today's triggers and sinks**
+
+- A function that is slower than its source is given the latest item. Today the MJPEG
+  reader waits for the function, frames queue in the connection to the camera, and the
+  function falls further and further behind.
+- `workers` count for media: that many frames are processed at the same time, and their
+  answers keep their order. Today one frame is processed at a time whatever the trigger
+  is given.
+- An RTSP session that ends is opened again. Today nothing happens after it, and the
+  function stays idle until the pod is restarted.
+- A stream with audio and video gives the audio interface its audio only. Today the
+  packets of the video are mixed into the window.
+- The frames of RTSP video are `image/jpeg` (today `application/octet-stream`), and
+  events carry the fields of the table above (today `rtsp` and `websocket` have none).
+- WebSocket: a window and answers for each client (today one window for all clients,
+  and every answer to the last one that connected); an answer that is not text is a
+  binary message (today always a text frame, which clients refuse).
+- Sinks are not sent an error of the function nor an empty answer (today an explicit
+  error status is sent, and `mjpeg` sends empty ones).
+- The `rtsp` sink gives its packets the time of their frame and sends audio in network
+  byte order. Today the time never advances, so a player such as ffmpeg stops after the
+  first frames, and little-endian samples go out as they are, which a client hears as
+  noise.
+- The `websocket` sink reads its connection: it answers the pings of its destination
+  and sees it close. Today a destination that pings, as Python's `websockets` does by
+  default, drops the connection every 40 s or so, and what is written until the next
+  attempt is lost.
+- The retries of the `webhook` sink end when the gateway stops; the `mjpeg` sink reports
+  a taken port at the start (today in the log only).
+- `processing_interval` must be at least 1 (0 stops today's processor) and `trim_bytes`
+  between 1 and `max_bytes` (today 0 lets the window grow without end).
+
 ### 6.8 Lifecycle
 
 Service start:
@@ -1135,6 +1249,9 @@ drainTimeout: 20s
 - `extproc` requires `type` and `port`. `processingOptions`, when given, replace the
   defaults as a whole: an option left out is off.
 - A `sink` is flattened like an interface: its attributes sit next to `kind`.
+- `websocket` requires `websocket_addr`; `max_clients` is optional (section 6.7.4).
+  `rtsp` requires `rtsp_url` and `mjpeg` requires `url`. `rtsp` with `media_type: video`
+  needs a gateway built with the `openh264` tag.
 - The schema is [pkg/config/dh-gateway.schema.json](../../pkg/config/dh-gateway.schema.json).
   It is normative where it differs from the excerpt above, and it also encodes the
   support matrix of section 6.2.
@@ -1322,6 +1439,10 @@ Core (W19).
 | Python logs | over socket, re-emitted by Go | direct stdout JSON | – |
 | Python files in the layer | the wrapper, `run_handler.py`, `observable_executor.py` | the `dhserverless` package only; HTTP telemetry comes from the gateway | anything that imports `observable_executor` or `run_handler` from the layer |
 | Python interpreter variable | `NUCLIO_PYTHON_EXE_PATH` | `DH_PYTHON` | if set by Core |
+| Media interfaces (`rtsp`, `mjpeg`) | the reader waits for the function; one item at a time | latest-item buffer; `workers` items at a time, answers in order; an RTSP session is opened again (section 6.7.4) | – |
+| WebSocket | one window for all clients; answers to the last client connected; as many clients as workers of the trigger | a window and answers for each client; `max_clients`, by default the calls the workload takes | optional `max_clients` |
+| Sinks | `sink: {kind, attributes: {…}}` | attributes next to `kind`; the fixes of section 6.7.4 | builder |
+| URL of a stream in events and logs | as configured | without its password | – |
 | OpenAI-compatible servers | outside the processor | `openai` interface | optional adoption in model-serving runtimes |
 | Non-Python workloads | the framework's own runtimes | worker protocol, pass-through, command | optional adoption |
 
@@ -1445,10 +1566,52 @@ The HTTP scenarios are where phase 1 left them. TVM has no scenario (section 10)
 
 ### Phase 3: `websocket`, `rtsp`, `mjpeg` and sinks (about 2 weeks)
 
-- [ ] Latest-frame buffer; port the three interfaces; sinks need import changes only.
-- [ ] WebSocket replies go to the sending connection.
-- [ ] `test/mjpeg*`, `test/rtsp_*`, `test/websocket_*` scenarios pass with converted
-      configs.
+- [x] Latest-item buffer and rolling window: `pkg/iface/media`. As many items with the
+      workload as it takes calls, the newest one waiting, answers in order
+      (section 6.7.4).
+- [x] Port `mjpeg`: `pkg/iface/mjpeg`. Frames without a `Content-Length` are read too.
+- [x] Port `rtsp`: `pkg/iface/rtsp`, audio and H.264 video in one package. A session
+      that ends is opened again, which today's trigger does not do. The video test runs
+      with the `openh264` tag against the synthetic video of the benchmarks and reads the
+      index every frame carries.
+- [x] Port `websocket`: `pkg/iface/websocket`. Each client has its own window, and its
+      answers go to it.
+- [x] Port the sinks: `pkg/sink`, without the registry. Not import changes only: running
+      the scenarios showed what section 6.7.4 lists as fixed (the time of RTSP packets,
+      the byte order of RTSP audio, pings of a WebSocket destination).
+- [x] `test/mjpeg*`, `test/rtsp_*`, `test/websocket_*`: each has its converted
+      `dh-gateway.yaml` and a `run-gateway.sh`. Run on the reference laptop: the four
+      `mjpeg` scenarios against the camera of their configuration (frames read back from
+      the MJPEG sink, from the RTSP sink with ffmpeg, by the webhook and WebSocket test
+      servers of the scenarios, the latter for 50 s without losing its connection);
+      `websocket_discrete` with its client; the two `rtsp` configurations against the
+      go2rtc server of the scenarios, audio from its MP3 and H.264 video from its MP4.
+      Not run as they are: `websocket_stream` and the handlers of the two `rtsp`
+      scenarios, which need Whisper and YOLO; the `rtsp` runs used a handler that reads
+      the audio and decodes the frame.
+- [ ] The images are built without cgo, as today's are: they refuse `rtsp` with
+      `media_type: video` at startup, where today's processor fails when the trigger
+      starts. An image with OpenH264 is a decision for phase 4.
+- [ ] Core runs of the media runtimes on a dev cluster.
+
+Measured as in phase 1 ([results](../../test/bench/results/phase3-gateway-darwin-arm64.json)),
+with the processor measured in the same session
+([results](../../test/bench/results/phase3-processor-darwin-arm64.json)):
+
+| Scenario | Today's processor | Gateway |
+|---|---|---|
+| MJPEG 1280×720 at 30 frames/s, handler decodes and re-encodes each frame, 2 workers | 30.1 of 30 frames/s, 20.5 CPU ms per frame | 30.1 of 30 frames/s, 18.0 CPU ms per frame |
+| RTSP audio, 16 kHz mono, the last 2 s every 200 ms | 5.0 of 5 windows/s, 6.4 CPU ms per window | 5.0 of 5 windows/s, 5.8 CPU ms per window |
+| RTSP H.264 1280×720 at 30 frames/s, the latest frame every 100 ms | 10.1 of 10 frames/s, 30.2 CPU ms per frame, frame age 33 ms | 10.0 of 10 frames/s, 28.5 CPU ms per frame, frame age 33 ms |
+| Stripped binary, without TVM and OpenH264 | 70.8 MB | 24.7 MB |
+
+All three are bound by their source, and both targets process everything it offers: the
+figure to compare is the CPU for each item. The audio scenario has 50 windows in its ten
+seconds, which is at the resolution of the CPU measurement: runs of either target
+have given between 2.6 and 6.4 ms. The benchmark does not overload the function, so
+it does not show the difference a slow function makes; the end-to-end test
+`TestASlowFunctionIsGivenTheLatestFrame` does. The other scenarios are where phases 1
+and 2 left them.
 
 ### Phase 4: switch over and remove Nuclio (about 1 week here, plus the Core release)
 

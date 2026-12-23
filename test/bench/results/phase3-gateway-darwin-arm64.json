@@ -1,0 +1,169 @@
+{
+  "target": "gateway",
+  "label": "phase3-gateway-darwin-arm64",
+  "started": "2026-12-23T09:50:32Z",
+  "machine": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go": "go1.27.1",
+    "python": "3.10.15"
+  },
+  "settings": {
+    "duration": "10s",
+    "warmup": "2s",
+    "log_level": "info",
+    "model_mb": 500,
+    "job_runs": 3
+  },
+  "scenarios": [
+    {
+      "name": "http-echo-1k",
+      "description": "POST 1 KB, handler returns the body as bytes",
+      "workers": 2,
+      "concurrency": 8,
+      "body_bytes": 1024,
+      "requests": 268911,
+      "requests_per_sec": 26891.1,
+      "p50_ms": 0.279,
+      "p90_ms": 0.392,
+      "p99_ms": 0.564,
+      "max_ms": 1.721,
+      "cpu_ms_per_request": 0.137
+    },
+    {
+      "name": "http-echo-1m",
+      "description": "POST 1 MB, handler returns the body as bytes",
+      "workers": 2,
+      "concurrency": 8,
+      "body_bytes": 1048576,
+      "requests": 5916,
+      "requests_per_sec": 591.6,
+      "p50_ms": 14.127,
+      "p90_ms": 15.403,
+      "p99_ms": 18.503,
+      "max_ms": 43.11,
+      "cpu_ms_per_request": 5.668
+    },
+    {
+      "name": "http-json-1k",
+      "description": "POST 1 KB of JSON, decoded for the handler, returned in a JSON object",
+      "workers": 2,
+      "concurrency": 8,
+      "body_bytes": 998,
+      "requests": 257432,
+      "requests_per_sec": 25743.2,
+      "p50_ms": 0.293,
+      "p90_ms": 0.399,
+      "p99_ms": 0.575,
+      "max_ms": 4.68,
+      "cpu_ms_per_request": 0.141
+    },
+    {
+      "name": "http-async-io",
+      "description": "async handler awaiting 100 ms of simulated I/O",
+      "workers": 2,
+      "concurrency": 64,
+      "requests": 198,
+      "requests_per_sec": 19.8,
+      "p50_ms": 3241.278,
+      "p90_ms": 3267.104,
+      "p99_ms": 3269.764,
+      "max_ms": 3269.917,
+      "cpu_ms_per_request": 1.061
+    },
+    {
+      "name": "http-async-io-c32",
+      "description": "async handler awaiting 100 ms of simulated I/O, each worker handling 32 calls at the same time",
+      "workers": 2,
+      "concurrency": 64,
+      "requests": 6144,
+      "requests_per_sec": 614.4,
+      "p50_ms": 103.675,
+      "p90_ms": 106.221,
+      "p99_ms": 108.494,
+      "max_ms": 111.141,
+      "cpu_ms_per_request": 0.269
+    },
+    {
+      "name": "openinference-rest",
+      "description": "FP32 1\u00d73\u00d7224\u00d7224 to a Python handler that answers 1000 scores; REST, tensor as JSON",
+      "workers": 2,
+      "concurrency": 8,
+      "body_bytes": 886398,
+      "requests": 1572,
+      "requests_per_sec": 157.2,
+      "p50_ms": 50.458,
+      "p90_ms": 54.448,
+      "p99_ms": 59.76,
+      "max_ms": 77.86,
+      "cpu_ms_per_request": 57.824
+    },
+    {
+      "name": "openinference-grpc",
+      "description": "FP32 1\u00d73\u00d7224\u00d7224 to a Python handler that answers 1000 scores; gRPC, tensor as raw bytes",
+      "workers": 2,
+      "concurrency": 8,
+      "body_bytes": 602112,
+      "requests": 2027,
+      "requests_per_sec": 202.7,
+      "p50_ms": 39.417,
+      "p90_ms": 41.391,
+      "p99_ms": 43.386,
+      "max_ms": 47.573,
+      "cpu_ms_per_request": 16.685
+    },
+    {
+      "name": "mjpeg-720p30",
+      "description": "MJPEG 1280\u00d7720 at 30 frames/s, the handler decodes and re-encodes each frame (Pillow), results to a webhook sink",
+      "workers": 2,
+      "body_bytes": 297121,
+      "requests": 301,
+      "cpu_ms_per_request": 18.007,
+      "offered_per_sec": 30,
+      "processed_per_sec": 30.1
+    },
+    {
+      "name": "rtsp-audio",
+      "description": "RTSP, 16 kHz mono 16-bit PCM in real time; every 200 ms the handler gets the last 2 s of audio; results to a webhook sink",
+      "workers": 1,
+      "requests": 50,
+      "cpu_ms_per_request": 5.8,
+      "offered_per_sec": 5,
+      "processed_per_sec": 5
+    },
+    {
+      "name": "rtsp-video",
+      "description": "RTSP, H.264 1280\u00d7720 at 30 frames/s; every 100 ms the handler gets the latest frame as a JPEG and decodes it (Pillow); results to a webhook sink",
+      "workers": 1,
+      "requests": 100,
+      "cpu_ms_per_request": 28.5,
+      "offered_per_sec": 10,
+      "processed_per_sec": 10,
+      "lag_p50_ms": 33.333,
+      "lag_p99_ms": 33.333
+    },
+    {
+      "name": "job-noop",
+      "description": "wall time from start to exit of a job whose handler does nothing",
+      "wall_seconds": [
+        0.114,
+        0.105,
+        0.101
+      ],
+      "median_wall_seconds": 0.105
+    },
+    {
+      "name": "idle-rss",
+      "description": "resident memory of an idle service, each worker holding 500 MB allocated in init_context",
+      "workers": 2,
+      "rss_mb": 1068.2,
+      "processes": 3
+    },
+    {
+      "name": "binary-size",
+      "description": "size of the executable, built without cgo, symbols stripped",
+      "size_mb": 24.7
+    }
+  ]
+}

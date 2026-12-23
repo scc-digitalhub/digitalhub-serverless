@@ -1,0 +1,51 @@
+{
+  "target": "processor",
+  "label": "phase3-processor-darwin-arm64",
+  "started": "2026-12-23T09:49:45Z",
+  "machine": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go": "go1.27.1",
+    "python": "3.10.15"
+  },
+  "settings": {
+    "duration": "10s",
+    "warmup": "2s",
+    "log_level": "info",
+    "model_mb": 500,
+    "job_runs": 3
+  },
+  "scenarios": [
+    {
+      "name": "mjpeg-720p30",
+      "description": "MJPEG 1280\u00d7720 at 30 frames/s, the handler decodes and re-encodes each frame (Pillow), results to a webhook sink",
+      "workers": 2,
+      "body_bytes": 297121,
+      "requests": 301,
+      "cpu_ms_per_request": 20.498,
+      "offered_per_sec": 30,
+      "processed_per_sec": 30.1
+    },
+    {
+      "name": "rtsp-audio",
+      "description": "RTSP, 16 kHz mono 16-bit PCM in real time; every 200 ms the handler gets the last 2 s of audio; results to a webhook sink",
+      "workers": 1,
+      "requests": 50,
+      "cpu_ms_per_request": 6.4,
+      "offered_per_sec": 5,
+      "processed_per_sec": 5
+    },
+    {
+      "name": "rtsp-video",
+      "description": "RTSP, H.264 1280\u00d7720 at 30 frames/s; every 100 ms the handler gets the latest frame as a JPEG and decodes it (Pillow); results to a webhook sink",
+      "workers": 1,
+      "requests": 101,
+      "cpu_ms_per_request": 30.198,
+      "offered_per_sec": 10,
+      "processed_per_sec": 10.1,
+      "lag_p50_ms": 33.333,
+      "lag_p99_ms": 33.333
+    }
+  ]
+}

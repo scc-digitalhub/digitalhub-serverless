@@ -1,0 +1,5 @@
+# WebSocket messages to a Python function, the answers back to their clients.
+version: 1
+workload: {kind: python, handler: handler:handler, workers: 2}
+interfaces:
+  - {kind: websocket, websocket_addr: ":9001", processing_interval: 5000, is_stream: false, max_clients: 8}

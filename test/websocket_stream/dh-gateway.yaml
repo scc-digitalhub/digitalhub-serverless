@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+# SPDX-License-Identifier: Apache-2.0
+
+# The websocket_stream scenario under the gateway: what each client sends is a
+# stream of bytes; every 20 ms its latest window, if it grew by a chunk, to
+# the function, and what it returns back to that client.
+version: 1
+name: local-test
+workload: {kind: python, handler: "test_handler:handler", workers: 2}
+interfaces:
+  - kind: websocket
+    name: myWebsocketTrigger
+    websocket_addr: ":9001"
+    chunk_bytes: 160000
+    max_bytes: 1440000
+    trim_bytes: 1120000
+    processing_interval: 20
+    is_stream: true

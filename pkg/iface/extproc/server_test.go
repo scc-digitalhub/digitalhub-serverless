@@ -174,8 +174,10 @@ func TestServerStartAndShutdown(t *testing.T) {
 	begin := time.Now()
 	server.Shutdown(context.Background())
 	require.Less(t, time.Since(begin), 3*time.Second)
-	_, err = net.DialTimeout("tcp", server.Addr(), time.Second)
-	require.Error(t, err, "the port must be closed after Shutdown")
+	// asked of the listener itself: another test may take the port the moment
+	// it is free, and a connection to it would say nothing
+	_, err = server.listener.Accept()
+	require.ErrorIs(t, err, net.ErrClosed, "the port must be closed after Shutdown")
 	mockProcessor.AssertExpectations(t)
 }
 

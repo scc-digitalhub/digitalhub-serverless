@@ -271,6 +271,22 @@ func startGateway(opts Options, fn Function) (*Instance, error) {
 		if fn.QueueTimeout > 0 {
 			workload["queueTimeout"] = fn.QueueTimeout.String()
 		}
+	case KindMJPEG, KindRTSP:
+		// the attributes sit next to the kind, and those of a sink next to
+		// its kind
+		for name, value := range fn.Attributes {
+			iface[name] = value
+		}
+		if nested, isSink := fn.Attributes["sink"].(map[string]any); isSink {
+			sink := map[string]any{"kind": nested["kind"]}
+			if attributes, hasAttributes := nested["attributes"].(map[string]any); hasAttributes {
+				for name, value := range attributes {
+					sink[name] = value
+				}
+			}
+			iface["sink"] = sink
+		}
+		workload["workers"] = fn.Workers
 	default:
 		return nil, fmt.Errorf("the gateway does not implement the %s interface yet", fn.Kind)
 	}
