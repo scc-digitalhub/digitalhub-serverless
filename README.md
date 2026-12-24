@@ -683,6 +683,7 @@ interfaces:
   - kind: openai
     port: 8000                    # default 8080
     observe: usage                # usage (default) or route
+    provider: vllm                # optional: the name of the engine, in spans and metrics
     maxBodySize: 0                # no limit by default: prompts with images are large
 ```
 
@@ -701,7 +702,9 @@ interfaces:
   `gen_ai.usage.output_tokens`; metrics `gen_ai.server.request.duration`,
   `gen_ai.server.time_to_first_token`, `gen_ai.server.time_per_output_token` and
   `gen_ai.client.token.usage`. The metrics are labelled with the model the server names
-  in its answer, never the one a client asked for.
+  in its answer, never the one a client asked for. `provider` is the
+  `gen_ai.provider.name` of both: the gateway cannot tell which engine it is in front
+  of, so the attribute is left out unless the configuration names it.
 - **Usage in streams.** A stream says how many tokens it used only when the client asks
   with `stream_options: {include_usage: true}`. The gateway does not add the option, so
   without it the token counts of a stream are not recorded; durations and the time to
@@ -713,7 +716,8 @@ interfaces:
   `{"error": {"message", "type", "code"}}` with a code such as `gateway_upstream`, so
   that the client libraries report them as they report an error of the server.
 - **Credentials and content.** `Authorization` is relayed and never logged. Prompts and
-  answers are in no log line and in no span.
+  answers are in no log line, and in no span unless
+  [content capture](#health-telemetry-and-logs) is turned on.
 
 ```bash
 go run ./test/openai/mock -address 127.0.0.1:8001 -models my-model &   # a stand-in engine
@@ -763,6 +767,18 @@ interfaces:
   context of the client honoured and passed on to the function; metrics for durations,
   rejections and dropped media frames. `metrics.prometheus: true` adds a scrape endpoint,
   `GET /metrics`, on the health port.
+- **Content capture**, off by default: `OTEL_TRACING_CONTENT=true` puts the beginning
+  of the body of each request and of each answer on the span of its call, as
+  `dh.request.body` and `dh.response.body`, for every interface and workload.
+  `OTEL_TRACING_CONTENT_MAX_BYTES` is how much of each, 8Ki by default, at most 1Mi; a
+  body that was cut has `dh.request.body.truncated`. A body that is not text is not
+  kept: one that is compressed, a file upload, an image or audio frame, the messages of
+  a gRPC call. Its size is recorded (`dh.request.body.size`) and why it was left out
+  (`dh.request.body.omitted`: `compressed` or `binary`). Headers are never captured, so
+  credentials stay out of the traces. The bodies hold what users send and are answered,
+  prompts and personal data among it: the gateway logs a warning at start when this is
+  on, and it is for whoever turns it on to see that the trace backend may hold them.
+  Nothing is captured when no exporter of traces is configured.
 - **Logs**: JSON lines on standard output, from the gateway and from `context.logger`,
   with `trace_id` and `span_id` where there is a trace.
 - **Stop**: on SIGTERM the gateway stops accepting work, lets the calls in flight finish

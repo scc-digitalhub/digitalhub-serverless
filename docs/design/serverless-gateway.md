@@ -513,6 +513,29 @@ Media interfaces put a one-slot "latest frame" buffer in front of `TryInvoke`: a
 that arrives while the workload is busy replaces the pending one (`dh.events.dropped`).
 `processing_factor` keeps working as today. Section 6.7.4 has the details.
 
+Content capture as implemented (`pkg/pipeline/content.go`):
+
+- **The switch** is the environment, as the rest of the telemetry: `OTEL_TRACING_CONTENT`
+  set to `true`, and `OTEL_TRACING_CONTENT_MAX_BYTES` for the limit (8Ki by default, at
+  most 1Mi). It is off without an exporter of traces, with a line in the log that says
+  so. A value that cannot be read leaves it off: telemetry does not keep a function
+  from running. When it is on, the gateway logs a warning at start.
+- **Attributes**: `dh.request.body` and `dh.response.body`, with `.size`, `.truncated`
+  when the body was cut, and `dh.request.content_type`, `dh.response.content_type`. A
+  body is never cut inside a character.
+- **What is not text is counted, not kept**, and the span says why in
+  `dh.request.body.omitted`: `compressed` for a body with a content encoding, `binary`
+  for a content type that is not a textual one (a file upload, a frame of a camera, the
+  messages of a gRPC call). A body without a content type is kept when it reads as
+  text.
+- **Event path**: the body of the event and the answer of the workload, or the first
+  chunks of a streamed answer, when the span is recorded. **Stream path**: an observer
+  that keeps the first bytes as they pass, next to those of the interface. It holds at
+  most the limit, whatever the size of the body.
+- **Headers are not captured**, on either path, so credentials are in no span whatever
+  this is set to.
+
+
 `TryInvoke` asks for capacity before anything is recorded of the call. A media interface
 asks at the rate of its source, and "not now" is the state of the workload, not a failure
 of the gateway: it leaves no span, is not counted in `dh.gateway.rejected` and is not in
@@ -997,9 +1020,11 @@ OpenTelemetry Go module carries for generative AI:
 - The names are written out in `pkg/iface/openai/observe.go`, so that the version
   followed changes on purpose and not with a dependency. The histograms have the
   bucket boundaries the conventions advise.
-- `gen_ai.provider.name`, which the conventions require, is not set: the gateway does
-  not know which engine it is in front of, and `openai` would be a guess. It is a
-  candidate for an attribute of the interface when a dashboard needs it.
+- `gen_ai.provider.name`, which the conventions require, is what the `provider`
+  attribute of the interface says, on the spans and the metrics. The gateway does not
+  know which engine it is in front of, and `openai` would be a guess, so the attribute
+  is left out when the configuration does not name it. Core knows the engine it starts
+  and writes it.
 - The span of a call is named by its operation when it starts, and by operation and
   model once the server has named the model in its answer.
 - Span attributes also carry `gen_ai.request.stream`, `gen_ai.request.max_tokens`,
@@ -1010,8 +1035,12 @@ OpenTelemetry Go module carries for generative AI:
   though it is measured at the server side of the call.
 - `/realtime` is relayed as an upgraded connection, whose frames the gateway does not
   read: the duration of the session is recorded, the count of messages is not.
-- Content capture (`OTEL_TRACING_CONTENT`, section 6.5) is not implemented on either
-  path.
+- Content capture (`OTEL_TRACING_CONTENT`, section 6.5) records the bodies as they
+  are, cut at the limit: the request as the client wrote it, and the answer or the
+  first events of a stream. The structured form of the conventions
+  (`gen_ai.input.messages`, `gen_ai.output.messages`) is not produced: it needs the
+  messages parsed and the deltas of a stream put together, and a body that was cut
+  cannot give it.
 
 **Streaming and cancellation.** Responses are flushed as they arrive. When the client
 disconnects, the upstream request is cancelled at once, so the server stops generating.
@@ -1032,7 +1061,8 @@ logged or put on spans. Access-log lines for this interface carry no bodies and 
 strings. The gateway does not check credentials (section 2).
 
 **Attributes.** `port` (default 8080); `observe: usage | route` (default `usage`; `route`
-turns body observation off and keeps only path-level telemetry); `maxBodySize` (unset by
+turns body observation off and keeps only path-level telemetry); `provider` (the name of
+the engine, unset by default); `maxBodySize` (unset by
 default, since multimodal requests are large). Admission is unlimited by default.
 
 #### 6.7.2 Fit with Core's OpenAI-like runtimes
@@ -1879,8 +1909,9 @@ and 2 left them.
       needs a GPU host, and the run under Core on a cluster.
 
 What is left of the design of this phase, and not done: the count of messages of
-`/realtime`, `gen_ai.provider.name`, a route template for the `http` interface, and
-content capture. The `extproc` and `websocket` interfaces in front of a server are
+`/realtime`, which comes with the frame relay of `websocket` in phase 6, and a route
+template for the `http` interface. `gen_ai.provider.name` and content capture were added
+after the phase, as sections 6.5 and 6.7.1 describe. The `extproc` and `websocket` interfaces in front of a server are
 phase 6, and are refused at startup with a message that says so.
 
 ### Phase 6: external workers, remaining pass-through (about 1 week)

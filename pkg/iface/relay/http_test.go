@@ -134,6 +134,14 @@ func (c *counted) Stream(ctx context.Context, call pipeline.Call, fn func(contex
 	return c.Pipeline.Stream(ctx, call, fn)
 }
 
+// CaptureBody lets the pipeline behind the count capture the content of calls.
+func (c *counted) CaptureBody(direction pipeline.Direction, contentType, contentEncoding string) *pipeline.Capture {
+	if capturer, can := c.Pipeline.(pipeline.ContentCapturer); can {
+		return capturer.CaptureBody(direction, contentType, contentEncoding)
+	}
+	return nil
+}
+
 // callsOf gives, for the recorder of the spans of a relay, the pipeline that
 // counts its calls.
 var callsOf sync.Map
@@ -717,6 +725,85 @@ func TestAnInterfaceObservesWhatIsRelayed(t *testing.T) {
 	span := attributesOf(t, s.spans)
 	if span["name"] != "chat" || span["test.route"] != "/v1/chat/completions" || span["test.request.bytes"] != "1234" || span["test.response.bytes"] != "3000" {
 		t.Errorf("Span: %v", span)
+	}
+}
+
+func TestTheContentOfARelayedCallIsCapturedWhenAsked(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body) // nolint: errcheck
+		switch r.URL.Path {
+		case "/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			for index := range 3 {
+				fmt.Fprintf(w, "data: event %d\n\n", index)
+				w.(http.Flusher).Flush()
+			}
+		case "/compressed":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write([]byte("\x1f\x8b not readable")) // nolint: errcheck
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"answer": "a long answer that goes on"}`)) // nolint: errcheck
+		}
+	})
+	// not unless asked
+	off := relayTo(t, handler, nil)
+	response, err := http.Post(off.URL+"/", "application/json", strings.NewReader(`{"question": "secret"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, response.Body) // nolint: errcheck
+	response.Body.Close()
+	for name, value := range attributesOf(t, off.spans) {
+		if strings.Contains(name, ".body") || strings.Contains(value, "secret") {
+			t.Errorf("Without content capture the span has %s=%s", name, value)
+		}
+	}
+
+	s := relayTo(t, handler, func(_ *HTTPOptions, options *pipeline.Options) {
+		options.ContentCapture, options.ContentMaxBytes = true, 24
+	})
+	exchange := func(path, contentType, body string) map[string]string {
+		request, _ := http.NewRequest(http.MethodPost, s.URL+path, strings.NewReader(body))
+		request.Header.Set("Content-Type", contentType)
+		request.Header.Set("Authorization", "Bearer sk-secret")
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, response.Body) // nolint: errcheck
+		response.Body.Close()
+		return attributesOf(t, s.spans)
+	}
+	span := exchange("/", "application/json", `{"question": "what is the meaning of it all"}`)
+	if span["dh.request.body"] != `{"question": "what is th` || span["dh.request.body.truncated"] != "true" || span["dh.request.body.size"] != "45" ||
+		span["dh.response.body"] != `{"answer": "a long answe` || span["dh.response.content_type"] != "application/json" {
+		t.Errorf("Span: %v", span)
+	}
+	for name, value := range span {
+		if strings.Contains(value, "sk-secret") {
+			t.Errorf("The span has the credential of the request in %s", name)
+		}
+	}
+	// a stream is captured from its beginning, as it passes
+	if span := exchange("/events", "text/plain", "go"); span["dh.response.body"] != "data: event 0\n\ndata: eve" || span["dh.response.body.size"] != "45" || span["dh.request.body"] != "go" {
+		t.Errorf("Span of a stream: %v", span)
+	}
+	// what is not text is counted: an upload, a compressed answer
+	if span := exchange("/compressed", "application/octet-stream", "\x00\x01 bytes"); span["dh.request.body.omitted"] != "binary" || span["dh.request.body.size"] != "8" ||
+		span["dh.response.body.omitted"] != "compressed" || span["dh.request.body"] != "" || span["dh.response.body"] != "" {
+		t.Errorf("Span of what is not text: %v", span)
+	}
+	// a request without a body has none to speak of
+	response, err = http.Get(s.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, response.Body) // nolint: errcheck
+	response.Body.Close()
+	if span := attributesOf(t, s.spans); span["dh.request.body.size"] != "" || span["dh.response.body"] == "" {
+		t.Errorf("Span of a GET: %v", span)
 	}
 }
 

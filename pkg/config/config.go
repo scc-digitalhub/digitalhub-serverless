@@ -154,6 +154,7 @@ type HTTPInterface struct {
 type OpenAIInterface struct {
 	Port        int    `json:"port"`
 	Observe     string `json:"observe"`
+	Provider    string `json:"provider"`
 	MaxBodySize *Size  `json:"maxBodySize"`
 }
 

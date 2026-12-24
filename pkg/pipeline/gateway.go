@@ -35,6 +35,11 @@ type Options struct {
 	Logger  *slog.Logger
 	// AccessLog logs every call at info level instead of debug.
 	AccessLog bool
+	// ContentCapture puts the beginning of the bodies of a call on its span:
+	// see content.go. ContentMaxBytes is how much of each body; zero means
+	// DefaultContentMaxBytes.
+	ContentCapture  bool
+	ContentMaxBytes int
 	// TracerProvider and MeterProvider default to the global ones.
 	TracerProvider trace.TracerProvider
 	MeterProvider  metric.MeterProvider
@@ -56,7 +61,18 @@ type Gateway struct {
 	inFlight sync.WaitGroup
 }
 
-var _ Pipeline = (*Gateway)(nil)
+var (
+	_ Pipeline        = (*Gateway)(nil)
+	_ ContentCapturer = (*Gateway)(nil)
+)
+
+// CaptureBody implements ContentCapturer.
+func (g *Gateway) CaptureBody(direction Direction, contentType, contentEncoding string) *Capture {
+	if !g.opts.ContentCapture {
+		return nil
+	}
+	return newCapture(direction, contentType, contentEncoding, g.opts.ContentMaxBytes)
+}
 
 var propagator = propagation.TraceContext{}
 
@@ -70,6 +86,9 @@ func New(workload core.Workload, opts Options) (*Gateway, error) {
 	}
 	if opts.MeterProvider == nil {
 		opts.MeterProvider = otel.GetMeterProvider()
+	}
+	if opts.ContentMaxBytes <= 0 {
+		opts.ContentMaxBytes = DefaultContentMaxBytes
 	}
 	g := &Gateway{workload: workload, opts: opts, tracer: opts.TracerProvider.Tracer(ScopeName)}
 	if opts.MaxInFlight > 0 {
@@ -219,12 +238,27 @@ func (g *Gateway) invoke(ctx context.Context, call Call, ev *core.Event, wait bo
 		callCtx, cancel = context.WithTimeout(ctx, g.opts.Timeout)
 	}
 	callCtx = core.WithQueueDeadline(callCtx, g.queueDeadline(begin, wait))
+	// the bodies of the call, for a span that is recorded
+	capturing := g.opts.ContentCapture && span.IsRecording()
+	if capturing && len(ev.Body) > 0 {
+		sent := g.CaptureBody(RequestBody, ev.ContentType, header(ev.Headers, "Content-Encoding"))
+		sent.Write(ev.Body)
+		span.SetAttributes(sent.Attributes()...)
+	}
 	upstreamBegin := time.Now()
 	response, err := g.workload.Invoke(callCtx, ev)
 	if err != nil {
 		err = callError(err)
 	}
+	var answered *Capture
+	if capturing && response != nil {
+		answered = g.CaptureBody(ResponseBody, response.ContentType, header(response.Headers, "Content-Encoding"))
+		answered.Write(response.Body)
+	}
 	done := func(streamErr error) {
+		if answered != nil {
+			span.SetAttributes(answered.Attributes()...)
+		}
 		upstream := time.Since(upstreamBegin)
 		g.upstream.Record(ctx, upstream.Seconds(), attributes)
 		cancel()
@@ -266,6 +300,9 @@ func (g *Gateway) invoke(ctx context.Context, call Call, ev *core.Event, wait bo
 					}
 					done(streamErr)
 					return
+				}
+				if answered != nil {
+					answered.Write(chunk)
 				}
 				select {
 				case outer <- chunk:

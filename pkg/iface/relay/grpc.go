@@ -229,12 +229,21 @@ func (g *GRPC) handle(_ any, downstream grpc.ServerStream) error {
 		// metadata carries it to the workload
 		Carrier: metadataCarrier(outgoing),
 	}
+	// The messages are not text, and are not decoded: when the content of
+	// calls is captured, what is said of them is their size.
+	var sent, received *pipeline.Capture
+	if capturer, can := g.opts.Pipeline.(pipeline.ContentCapturer); can {
+		contentType := strings.Join(incoming.Get("content-type"), ",")
+		sent = capturer.CaptureBody(pipeline.RequestBody, contentType, "")
+		received = capturer.CaptureBody(pipeline.ResponseBody, contentType, "")
+		call.RequestObserver, call.ResponseObserver = pipeline.Observers(sent), pipeline.Observers(received)
+	}
 
 	// answer is what the client gets when the call ends: the status of the
 	// workload, as it gave it, or the gateway's own
 	var answer error
 	err := g.opts.Pipeline.Stream(downstream.Context(), call, func(ctx context.Context) (int, error) {
-		code, relayErr := g.relay(ctx, method, incoming, outgoing, downstream, described, &answer)
+		code, relayErr := g.relay(ctx, method, incoming, outgoing, downstream, described, &answer, sent, received)
 		span := trace.SpanFromContext(ctx)
 		span.SetAttributes(attribute.Int("rpc.grpc.status_code", int(code)))
 		// the codes that say the server failed, as the conventions list them
@@ -264,7 +273,7 @@ func (g *GRPC) handle(_ any, downstream grpc.ServerStream) error {
 // ways until it ends. It returns the code the call ended with and, when the
 // gateway and not the workload ended it, why.
 func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing metadata.MD, downstream grpc.ServerStream,
-	described GRPCCall, answer *error) (codes.Code, error) {
+	described GRPCCall, answer *error, sent, received *pipeline.Capture) (codes.Code, error) {
 	ctx, cancel := context.WithCancel(metadata.NewOutgoingContext(ctx, outgoing))
 	defer cancel()
 	options := []grpc.CallOption{
@@ -293,6 +302,9 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 			if err := downstream.RecvMsg(message); err != nil {
 				requests <- err // io.EOF when the client has sent everything
 				return
+			}
+			if sent != nil {
+				sent.Add(message.payload.Len())
 			}
 			if first && described.First != nil {
 				shown := make([]byte, min(message.payload.Len(), headBytes))
@@ -340,6 +352,9 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 			if err := upstream.RecvMsg(message); err != nil {
 				answers <- err // io.EOF when the workload ended the call well
 				return
+			}
+			if received != nil {
+				received.Add(message.payload.Len())
 			}
 			if err := downstream.SendMsg(message); err != nil {
 				if message.payload != nil {

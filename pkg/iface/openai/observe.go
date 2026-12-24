@@ -21,6 +21,7 @@ import (
 // version the gateway follows changes on purpose and not with a dependency.
 const (
 	attrOperationName   = "gen_ai.operation.name"
+	attrProviderName    = "gen_ai.provider.name"
 	attrRequestModel    = "gen_ai.request.model"
 	attrRequestStream   = "gen_ai.request.stream"
 	attrRequestMaxToken = "gen_ai.request.max_tokens"

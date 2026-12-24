@@ -30,6 +30,8 @@ type Telemetry struct {
 	// MetricsHandler serves the Prometheus scrape endpoint; nil when it is
 	// not enabled.
 	MetricsHandler http.Handler
+	// Traces reports whether spans are exported.
+	Traces bool
 
 	shutdown []func(context.Context) error
 }
@@ -90,6 +92,7 @@ func SetupTelemetry(ctx context.Context, opts TelemetryOptions) (*Telemetry, err
 		provider := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exporter), sdktrace.WithResource(described))
 		otel.SetTracerProvider(provider)
 		telemetry.shutdown = append(telemetry.shutdown, provider.Shutdown)
+		telemetry.Traces = true
 	}
 
 	var readers []sdkmetric.Option

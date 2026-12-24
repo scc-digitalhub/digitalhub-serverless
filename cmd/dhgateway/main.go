@@ -268,7 +268,57 @@ func runGateway(path string) int {
 	if cfg.IsJob() {
 		return runJob(ctx, cfg, env, gates, logger)
 	}
-	return runService(ctx, cfg, env, gates, logger)
+	return runService(ctx, cfg, env, gates, logger, contentCapture(telemetry, logger))
+}
+
+// Variables that put the bodies of calls on their spans.
+const (
+	// contentVariable turns content capture on: "true" or "false".
+	contentVariable = "OTEL_TRACING_CONTENT"
+	// contentMaxVariable is how much of each body is kept: a number of
+	// bytes, or a size such as 8Ki. The default is 8Ki.
+	contentMaxVariable = "OTEL_TRACING_CONTENT_MAX_BYTES"
+)
+
+// content is what the environment says about the capture of content.
+type content struct {
+	capture  bool
+	maxBytes int
+}
+
+// contentCapture reads whether the bodies of calls go on their spans. It is
+// off unless asked for, and says so loudly when it is on: bodies hold what
+// users send and are answered. A value it cannot read leaves it off, since
+// telemetry must not keep a function from running.
+func contentCapture(telemetry *obs.Telemetry, logger *slog.Logger) content {
+	asked := os.Getenv(contentVariable)
+	if asked == "" {
+		return content{}
+	}
+	enabled, err := strconv.ParseBool(asked)
+	if err != nil {
+		logger.Error("the content of calls is not captured: "+contentVariable+" must be true or false", "value", asked)
+		return content{}
+	}
+	if !enabled {
+		return content{}
+	}
+	if !telemetry.Traces {
+		logger.Warn("the content of calls is not captured: " + contentVariable + " is set, but no exporter of traces is configured")
+		return content{}
+	}
+	maxBytes := pipeline.DefaultContentMaxBytes
+	if text := os.Getenv(contentMaxVariable); text != "" {
+		var size config.Size
+		if err := size.UnmarshalJSON([]byte(strconv.Quote(text))); err != nil || size <= 0 || size > 1<<20 {
+			logger.Error(contentMaxVariable+" must be a size between 1 and 1Mi, such as 8Ki: the default is used", "value", text)
+		} else {
+			maxBytes = int(size)
+		}
+	}
+	logger.Warn("the bodies of requests and answers are recorded in the traces ("+contentVariable+"): they may hold prompts and personal data",
+		"max_bytes", maxBytes)
+	return content{capture: true, maxBytes: maxBytes}
 }
 
 func runJob(ctx context.Context, cfg *config.Config, env []string, gates *obs.Gates, logger *slog.Logger) int {
@@ -308,7 +358,7 @@ type service interface {
 	Shutdown(ctx context.Context) error
 }
 
-func runService(ctx context.Context, cfg *config.Config, env []string, gates *obs.Gates, logger *slog.Logger) int {
+func runService(ctx context.Context, cfg *config.Config, env []string, gates *obs.Gates, logger *slog.Logger, captured content) int {
 	// fatal receives the exit code of the gateway when it cannot go on
 	fatal := make(chan int, 1)
 	gates.Set(obs.GateStarted, obs.GatePending, "")
@@ -366,6 +416,9 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 		Timeout:      cfg.Workload.Timeout.Or(0),
 		Logger:       logger,
 		AccessLog:    cfg.Log.AccessLog,
+		// off unless the environment asks for it
+		ContentCapture:  captured.capture,
+		ContentMaxBytes: captured.maxBytes,
 	})
 	if err != nil {
 		logger.Error("the gateway could not start", "error", err.Error())
@@ -515,7 +568,7 @@ func startInterface(cfg *config.Config, iface config.Interface, workload core.Wo
 		}
 		server, err := openai.New(openai.Options{
 			Name: iface.Name, Address: fmt.Sprintf(":%d", attributes.Port), Upstream: upstream, Pipeline: gateway,
-			Observe: attributes.Observe, MaxBodySize: limit, Logger: logger,
+			Observe: attributes.Observe, Provider: attributes.Provider, MaxBodySize: limit, Logger: logger,
 		})
 		if err != nil {
 			return nil, "", err

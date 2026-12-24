@@ -50,6 +50,10 @@ type Options struct {
 	Pipeline pipeline.Pipeline
 	// Observe is ObserveUsage, the default, or ObserveRoute.
 	Observe string
+	// Provider names the engine behind the interface, as gen_ai.provider.name
+	// of the spans and metrics of the operations it knows; empty to leave
+	// the attribute out. The gateway cannot tell which engine it relays to.
+	Provider string
 	// MaxBodySize bounds a request body; zero means no bound.
 	MaxBodySize int64
 	Logger      *slog.Logger
@@ -61,6 +65,9 @@ type Options struct {
 type Server struct {
 	*relay.HTTP
 	bodies bool
+	// what every recognised call has: its operation and, when the
+	// configuration names it, the provider
+	provider []attribute.KeyValue
 
 	duration   metric.Float64Histogram
 	firstToken metric.Float64Histogram
@@ -82,6 +89,9 @@ func New(opts Options) (*Server, error) {
 		opts.MeterProvider = otel.GetMeterProvider()
 	}
 	s := &Server{bodies: opts.Observe == ObserveUsage}
+	if opts.Provider != "" {
+		s.provider = []attribute.KeyValue{attribute.String(attrProviderName, opts.Provider)}
+	}
 	// The bucket boundaries are those the conventions advise: the defaults
 	// of the SDK are made for milliseconds.
 	meter := opts.MeterProvider.Meter(pipeline.ScopeName)
@@ -131,7 +141,7 @@ func (s *Server) describe(request *http.Request) relay.Exchange {
 	began := time.Now()
 	exchange := relay.Exchange{
 		Operation:  known.name,
-		Attributes: []attribute.KeyValue{attribute.String(attrOperationName, known.name)},
+		Attributes: append([]attribute.KeyValue{attribute.String(attrOperationName, known.name)}, s.provider...),
 	}
 	var answer *responseObserver
 	if s.bodies && known.bodies {
@@ -154,7 +164,7 @@ func (s *Server) describe(request *http.Request) relay.Exchange {
 func (s *Server) record(ctx context.Context, known *operation, answer *responseObserver, result relay.Result) {
 	// the client may be gone: its context must not drop the measurement
 	recordCtx := context.WithoutCancel(ctx)
-	attributes := []attribute.KeyValue{attribute.String(attrOperationName, known.name)}
+	attributes := append([]attribute.KeyValue{attribute.String(attrOperationName, known.name)}, s.provider...)
 	var read summary
 	if answer != nil {
 		read = answer.summary()

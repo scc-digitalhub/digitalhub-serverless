@@ -6,7 +6,9 @@ package openai
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -56,6 +58,14 @@ type counted struct {
 func (c *counted) Stream(ctx context.Context, call pipeline.Call, fn func(context.Context) (int, error)) error {
 	c.started.Add(1)
 	return c.Pipeline.Stream(ctx, call, fn)
+}
+
+// CaptureBody lets the pipeline behind the count capture the content of calls.
+func (c *counted) CaptureBody(direction pipeline.Direction, contentType, contentEncoding string) *pipeline.Capture {
+	if capturer, can := c.Pipeline.(pipeline.ContentCapturer); can {
+		return capturer.CaptureBody(direction, contentType, contentEncoding)
+	}
+	return nil
 }
 
 type setup struct {
@@ -381,6 +391,34 @@ func TestOtherOperationsAreRead(t *testing.T) {
 		t.Errorf("Speech: %d, %d bytes, span %v", status, len(audio), span)
 	}
 
+	// images: asked for in JSON, and sent for an edit as files of a form
+	status, _, body = post(t, s.URL+"/v1/images/generations", map[string]any{"prompt": "a red square", "n": 2, "model": "other-model"})
+	span = s.span()
+	if status != 200 || strings.Count(body, `"b64_json"`) != 2 || span["name"] != "images/generations" || span["gen_ai.request.model"] != "other-model" {
+		t.Errorf("Image generation: %d %.120s, span %v", status, body, span)
+	}
+	contentType, upload = form(t, [3]string{"image", "one.png", strings.Repeat("p", 200000)}, [3]string{"image", "two.png", "pp"},
+		[3]string{"prompt", "", "make it blue"}, [3]string{"model", "", "mock-model"})
+	request, _ = http.NewRequest(http.MethodPost, s.URL+"/v1/images/edits", bytes.NewReader(upload))
+	request.Header.Set("Content-Type", contentType)
+	response, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, _ = io.ReadAll(response.Body)
+	response.Body.Close()
+	span = s.span()
+	var edited struct {
+		Data []struct {
+			Image []byte `json:"b64_json"`
+		} `json:"data"`
+	}
+	json.Unmarshal(answer, &edited) // nolint: errcheck
+	if len(edited.Data) != 1 || !strings.HasSuffix(string(edited.Data[0].Image), "200002 bytes of 2 images, a mask of 0 bytes, edited as: make it blue") ||
+		span["name"] != "images/edits" || span["gen_ai.request.model"] != "mock-model" {
+		t.Errorf("Image edit: %s, span %v", answer, span)
+	}
+
 	// an endpoint the gateway does not know is relayed as plain HTTP
 	status, _, body = post(t, s.URL+"/v1/some/new/endpoint?beta=1", `{"model":"mock-model","anything":true}`)
 	span = s.span()
@@ -545,6 +583,112 @@ func TestALargePromptIsRelayedWhole(t *testing.T) {
 	// three words and an image: the server read the whole prompt
 	if status != 200 || !strings.Contains(body, `"prompt_tokens":4`) || span["gen_ai.request.model"] != "mock-model" || span["gen_ai.usage.input_tokens"] != "4" {
 		t.Errorf("Got %d %.200s, span %v", status, body, span)
+	}
+}
+
+func TestAPromptWithMoreThanTextArrivesUnchanged(t *testing.T) {
+	s := serve(t, nil)
+	audio := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0, 1, 0xfe, 0xff}, 50000))
+	// the model after everything else, as the client libraries write it
+	request := `{"messages":[{"role":"user","content":[` +
+		`{"type":"text","text":"look and listen \"closely\" {not a brace}"},` +
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(make([]byte, 300000)) + `","detail":"high"}},` +
+		`{"type":"image_url","image_url":{"url":"https://images.example/cat.png?a=1&b=%2F"}},` +
+		`{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}},` +
+		`{"type":"file","file":{"filename":"report \\ final.pdf","file_data":"data:application/pdf;base64,JVBERi0="}}` +
+		`]}],"stream":false,"max_completion_tokens":3,"model":"mock-model"}`
+	sent := sha256.Sum256([]byte(request))
+	for _, target := range []string{s.Direct, s.URL} {
+		status, _, body := post(t, target+"/v1/chat/completions", request)
+		// seven words, and one token for each of the four parts that are not text
+		if status != 200 || !strings.Contains(body, `"prompt_tokens":11`) {
+			t.Fatalf("%s: %d %.200s", target, status, body)
+		}
+		if stats := s.mock.Stats(); stats.LastBodySHA256 != hex.EncodeToString(sent[:]) || stats.LastBodyBytes != int64(len(request)) {
+			t.Errorf("%s: the server received %d bytes with another content than the %d sent", target, stats.LastBodyBytes, len(request))
+		}
+	}
+	span := s.span()
+	if span["gen_ai.request.model"] != "mock-model" || span["gen_ai.request.stream"] != "false" || span["gen_ai.request.max_tokens"] != "3" ||
+		span["gen_ai.usage.input_tokens"] != "11" {
+		t.Errorf("Span: %v", span)
+	}
+	// nothing of the prompt is in the span
+	for name, value := range span {
+		if len(value) > 200 || strings.Contains(value, "closely") || strings.Contains(value, "images.example") {
+			t.Errorf("The span says too much in %s: %.80s", name, value)
+		}
+	}
+}
+
+func TestTheProviderIsNamedWhenTheConfigurationNamesIt(t *testing.T) {
+	s := serve(t, func(options *Options, _ *pipeline.Options) { options.Provider = "vllm" })
+	if status, _, body := post(t, s.URL+"/v1/chat/completions", chat("mock-model", false, false, "hi")); status != 200 {
+		t.Fatalf("Got %d %s", status, body)
+	}
+	if span := s.span(); span["gen_ai.provider.name"] != "vllm" || span["gen_ai.operation.name"] != "chat" {
+		t.Errorf("Span: %v", span)
+	}
+	if got := s.points("gen_ai.server.request.duration"); got["gen_ai.operation.name=chat,gen_ai.provider.name=vllm,gen_ai.response.model=mock-model"] != "1" {
+		t.Errorf("Duration: %v", got)
+	}
+	tokens := s.points("gen_ai.client.token.usage")
+	if tokens["gen_ai.operation.name=chat,gen_ai.provider.name=vllm,gen_ai.response.model=mock-model,gen_ai.token.type=output"] != "1/5" {
+		t.Errorf("Token usage: %v", tokens)
+	}
+	// what is plain HTTP for the gateway has no attribute of generative AI
+	post(t, s.URL+"/v1/some/new/endpoint", `{}`)
+	if span := s.span(); span["gen_ai.provider.name"] != "" {
+		t.Errorf("Span of an unknown endpoint: %v", span)
+	}
+}
+
+func TestPromptsAndAnswersAreCapturedOnlyWhenAsked(t *testing.T) {
+	// by default nothing of either is in the span: see TestAChatIsRelayedAndRead
+	s := serve(t, func(_ *Options, options *pipeline.Options) {
+		options.ContentCapture, options.ContentMaxBytes = true, 200
+	})
+	status, _, body := post(t, s.URL+"/v1/chat/completions", chat("mock-model", false, false, "three words here"))
+	span := s.span()
+	if status != 200 || !strings.Contains(span["dh.request.body"], `"content":"three words here"`) || !strings.HasPrefix(span["dh.response.body"], body[:150]) {
+		t.Errorf("Span: %v", span)
+	}
+	// what the gateway reads for its telemetry is read as before
+	if span["gen_ai.request.model"] != "mock-model" || span["gen_ai.usage.output_tokens"] != "5" {
+		t.Errorf("Span: %v", span)
+	}
+	// the key of the client is in a header, and headers are not captured
+	for name, value := range span {
+		if strings.Contains(value, "sk-secret-key") {
+			t.Errorf("The span has the key of the client in %s", name)
+		}
+	}
+
+	// a stream: its first events
+	post(t, s.URL+"/v1/chat/completions", chat("mock-model", true, true, "hi"))
+	if span := s.span(); !strings.HasPrefix(span["dh.response.body"], `data: {"choices":[{"delta":{"content":"","role":"assistant"}`) ||
+		span["dh.response.body.truncated"] != "true" || span["gen_ai.usage.output_tokens"] != "5" {
+		t.Errorf("Span of a stream: %v", span)
+	}
+
+	// an image in a prompt is cut with the rest; an audio upload is counted
+	image := "data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, 1<<20))
+	post(t, s.URL+"/v1/chat/completions", chat("mock-model", false, false, []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": image}}}))
+	if span := s.span(); len(span["dh.request.body"]) != 200 || span["dh.request.body.truncated"] != "true" || span["gen_ai.request.model"] != "mock-model" {
+		t.Errorf("Span of a prompt with an image: %d bytes kept, %v", len(span["dh.request.body"]), span["dh.request.body.truncated"])
+	}
+	contentType, upload := form(t, [3]string{"file", "speech.wav", strings.Repeat("a", 5000)}, [3]string{"model", "", "mock-model"})
+	request, _ := http.NewRequest(http.MethodPost, s.URL+"/v1/audio/transcriptions", bytes.NewReader(upload))
+	request.Header.Set("Content-Type", contentType)
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, response.Body) // nolint: errcheck
+	response.Body.Close()
+	if span := s.span(); span["dh.request.body.omitted"] != "binary" || span["dh.request.body"] != "" || span["gen_ai.request.model"] != "mock-model" ||
+		span["dh.response.body"] != `{"text":"5000 bytes of audio"}` {
+		t.Errorf("Span of an upload: %v", span)
 	}
 }
 

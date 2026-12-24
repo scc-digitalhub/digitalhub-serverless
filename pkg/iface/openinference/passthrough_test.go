@@ -133,6 +133,14 @@ func (c *counted) Stream(ctx context.Context, call pipeline.Call, fn func(contex
 	return c.Pipeline.Stream(ctx, call, fn)
 }
 
+// CaptureBody lets the pipeline behind the count capture the content of calls.
+func (c *counted) CaptureBody(direction pipeline.Direction, contentType, contentEncoding string) *pipeline.Capture {
+	if capturer, can := c.Pipeline.(pipeline.ContentCapturer); can {
+		return capturer.CaptureBody(direction, contentType, contentEncoding)
+	}
+	return nil
+}
+
 type front struct {
 	t      *testing.T
 	server *modelServer
@@ -148,8 +156,15 @@ type front struct {
 // server; attributes are added to the configuration of the interface.
 func passThrough(t *testing.T, server *modelServer, attributes string) *front {
 	t.Helper()
+	return passThroughWith(t, server, attributes, pipeline.Options{})
+}
+
+// passThroughWith is passThrough with options of the pipeline.
+func passThroughWith(t *testing.T, server *modelServer, attributes string, options pipeline.Options) *front {
+	t.Helper()
 	spans := tracetest.NewSpanRecorder()
-	gateway, err := pipeline.New(server, pipeline.Options{QueueTimeout: time.Second, TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))})
+	options.QueueTimeout, options.TracerProvider = time.Second, sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+	gateway, err := pipeline.New(server, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -470,6 +485,20 @@ func TestMetadataOfATranslatedCallBecomesHeaders(t *testing.T) {
 		if strings.HasSuffix(name, "-Bin") || strings.HasPrefix(name, "Grpc-") || name == "Te" {
 			t.Errorf("The header %s reached the model server", name)
 		}
+	}
+}
+
+func TestATranslatedCallIsCapturedInItsJSONForm(t *testing.T) {
+	server := newModelServer(t)
+	server.withoutGRPC = true
+	f := passThroughWith(t, server, `, "translate": true`, pipeline.Options{ContentCapture: true, ContentMaxBytes: 60})
+	if _, err := f.client.ModelInfer(context.Background(), rawRequest("x")); err != nil {
+		t.Fatal(err)
+	}
+	span := f.span()
+	if !strings.HasPrefix(span["dh.request.body"], `{"id":"r2","inputs":[{"name":"x"`) || span["dh.request.body.truncated"] != "true" ||
+		!strings.Contains(span["dh.response.body"], `"model_name":"resnet"`) || span["dh.response.content_type"] != "application/json" {
+		t.Errorf("Span: %v", span)
 	}
 }
 

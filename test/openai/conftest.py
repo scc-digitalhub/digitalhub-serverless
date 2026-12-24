@@ -34,7 +34,7 @@ workload:
   http: http://127.0.0.1:{upstream}
   readiness: {{httpGet: /health, models: [{model}], period: 100ms}}
 interfaces:
-  - {{kind: openai, port: {port}}}
+  - {{kind: openai, port: {port}, provider: mock}}
 health: {{address: "127.0.0.1:{health}"}}
 metrics: {{prometheus: true}}
 """

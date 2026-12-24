@@ -461,6 +461,20 @@ func TestHealthReflectionAndCompressionPassThrough(t *testing.T) {
 	}
 }
 
+func TestTheMessagesOfACallAreCountedNotKept(t *testing.T) {
+	s := relayGRPC(t, func(_ *GRPCOptions, options *pipeline.Options) { options.ContentCapture = true })
+	message := []byte("a tensor, or anything else: it is not text")
+	if _, _, _, err := invoke(s.conn, context.Background(), "/test.Echo/Unary", message); err != nil {
+		t.Fatal(err)
+	}
+	span := attributesOf(t, s.spans)
+	size := fmt.Sprint(len(message))
+	if span["dh.request.body.size"] != size || span["dh.response.body.size"] != size ||
+		span["dh.request.body.omitted"] != "binary" || span["dh.response.body.omitted"] != "binary" || span["dh.request.body"] != "" {
+		t.Errorf("Span: %v", span)
+	}
+}
+
 func TestAGRPCRelayNeedsAWorkloadThatServesGRPC(t *testing.T) {
 	if _, err := NewGRPC(GRPCOptions{Kind: "openinference", Name: "models", Upstream: grpcUpstream{}}); err == nil || !strings.Contains(err.Error(), "workload.grpc") {
 		t.Errorf("Got %v", err)

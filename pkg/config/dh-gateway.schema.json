@@ -1054,6 +1054,13 @@
           ],
           "description": "usage reads model and token usage from the relayed bodies; route keeps path-level telemetry only. Default usage."
         },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$",
+          "description": "Name of the engine behind the interface, such as vllm: gen_ai.provider.name of its spans and metrics. Left out when not set: the gateway cannot tell which engine it relays to."
+        },
         "maxBodySize": {
           "$ref": "#/$defs/size",
           "description": "Largest request body. Default unlimited."

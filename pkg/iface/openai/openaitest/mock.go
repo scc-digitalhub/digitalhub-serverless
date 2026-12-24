@@ -6,6 +6,10 @@
 // interface run against it, directly and through the gateway. What it
 // answers depends only on the request, so two runs can be compared.
 //
+// It takes what a client may send in a prompt besides text: a part of a
+// message that is an image, an audio or a file counts as one input token,
+// so that the usage of an answer says how many parts arrived.
+//
 // A request steers the mock with headers:
 //
 //	X-Mock-Tokens      how many tokens the answer has (default: max_tokens, else 8)
@@ -17,8 +21,12 @@ package openaitest
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"strconv"
@@ -41,6 +49,8 @@ type Mock struct {
 
 	mu          sync.Mutex
 	lastHeaders http.Header
+	lastBody    string // SHA-256 of the body of the last request, in hexadecimal
+	lastBytes   int64
 }
 
 // Stats is what the mock saw, for a test to ask.
@@ -50,6 +60,10 @@ type Stats struct {
 	// of the answer.
 	Cancelled   int64       `json:"cancelled"`
 	LastHeaders http.Header `json:"last_headers"`
+	// LastBodySHA256 and LastBodyBytes describe the body of the last request
+	// as the mock received it, for a test to see that it arrived unchanged.
+	LastBodySHA256 string `json:"last_body_sha256"`
+	LastBodyBytes  int64  `json:"last_body_bytes"`
 }
 
 // New returns a mock that serves the given models; "mock-model" when none
@@ -65,7 +79,24 @@ func New(models ...string) *Mock {
 func (m *Mock) Stats() Stats {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return Stats{Requests: m.requests.Load(), Cancelled: m.cancelled.Load(), LastHeaders: m.lastHeaders.Clone()}
+	return Stats{
+		Requests: m.requests.Load(), Cancelled: m.cancelled.Load(), LastHeaders: m.lastHeaders.Clone(),
+		LastBodySHA256: m.lastBody, LastBodyBytes: m.lastBytes,
+	}
+}
+
+// hashed is a request body that is summed as it is read.
+type hashed struct {
+	io.ReadCloser
+	sum   hash.Hash
+	bytes int64
+}
+
+func (h *hashed) Read(p []byte) (int, error) {
+	n, err := h.ReadCloser.Read(p)
+	h.sum.Write(p[:n])
+	h.bytes += int64(n)
+	return n, err
 }
 
 // ServeHTTP implements http.Handler.
@@ -83,6 +114,13 @@ func (m *Mock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	m.lastHeaders = r.Header.Clone()
 	m.mu.Unlock()
+	body := &hashed{ReadCloser: r.Body, sum: sha256.New()}
+	r.Body = body
+	defer func() {
+		m.mu.Lock()
+		m.lastBody, m.lastBytes = hex.EncodeToString(body.sum.Sum(nil)), body.bytes
+		m.mu.Unlock()
+	}()
 	if status, _ := strconv.Atoi(r.Header.Get("X-Mock-Fail")); status != 0 {
 		io.Copy(io.Discard, r.Body) // nolint: errcheck
 		writeError(w, r, status, "the mock was asked to fail", "mock_error")
@@ -107,6 +145,10 @@ func (m *Mock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.transcribe(w, r)
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/audio/speech"):
 		m.speak(w, r)
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/images/generations"):
+		m.draw(w, r)
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/images/edits"):
+		m.edit(w, r)
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/realtime"):
 		m.realtime(w, r)
 	default:
@@ -444,6 +486,76 @@ func (m *Mock) speak(w http.ResponseWriter, r *http.Request) {
 		w.Write(make([]byte, 1600)) // nolint: errcheck
 		w.(http.Flusher).Flush()
 	}
+}
+
+// picture is a stand-in for a generated image: bytes that say what it was
+// made from, in base64 as the API gives an image.
+func picture(index int, description string) map[string]any {
+	return map[string]any{"b64_json": base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "\x89PNG image %d: %s", index, description))}
+}
+
+// draw answers a request for images with as many as it asks for.
+func (m *Mock) draw(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Model  string `json:"model"`
+		Prompt string `json:"prompt"`
+		N      int    `json:"n"`
+	}
+	body, _ := io.ReadAll(r.Body)
+	if err := json.Unmarshal(body, &request); err != nil {
+		writeError(w, r, http.StatusBadRequest, "the body is not JSON: "+err.Error(), "invalid_json")
+		return
+	}
+	if !m.serves(request.Model) {
+		writeError(w, r, http.StatusNotFound, fmt.Sprintf("The model `%s` does not exist.", request.Model), "model_not_found")
+		return
+	}
+	images := make([]any, max(request.N, 1))
+	for index := range images {
+		images[index] = picture(index, request.Prompt)
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"created": 1700000000, "data": images})
+}
+
+// edit answers an edit of images with one that says how much it was sent:
+// the images, a mask, and the prompt.
+func (m *Mock) edit(w http.ResponseWriter, r *http.Request) {
+	reader, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "the body is not a form: "+err.Error(), "invalid_form")
+		return
+	}
+	var (
+		model, prompt     string
+		images, maskBytes int64
+		count             int
+	)
+	for {
+		part, err := reader.NextPart()
+		if err != nil {
+			break
+		}
+		switch part.FormName() {
+		case "model":
+			value, _ := io.ReadAll(io.LimitReader(part, 1024))
+			model = string(value)
+		case "prompt":
+			value, _ := io.ReadAll(io.LimitReader(part, 64<<10))
+			prompt = string(value)
+		case "image", "image[]":
+			size, _ := io.Copy(io.Discard, part)
+			images += size
+			count++
+		case "mask":
+			maskBytes, _ = io.Copy(io.Discard, part)
+		}
+	}
+	if !m.serves(model) {
+		writeError(w, r, http.StatusNotFound, fmt.Sprintf("The model `%s` does not exist.", model), "model_not_found")
+		return
+	}
+	description := fmt.Sprintf("%d bytes of %d images, a mask of %d bytes, edited as: %s", images, count, maskBytes, prompt)
+	writeJSON(w, r, http.StatusOK, map[string]any{"created": 1700000000, "data": []any{picture(0, description)}})
 }
 
 var upgrader = websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}

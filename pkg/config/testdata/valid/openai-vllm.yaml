@@ -14,4 +14,4 @@ workload:
       timeout: 5m
   restart: never
 interfaces:
-  - {kind: openai, port: 8000}
+  - {kind: openai, port: 8000, provider: vllm}

@@ -79,7 +79,17 @@ func (t *translator) request(ctx context.Context, operation, method, path string
 	var (
 		statusCode int
 		answer     []byte
+		received   *pipeline.Capture
 	)
+	// the request and the answer in their JSON form, when content is captured
+	if capturer, can := t.pipeline.(pipeline.ContentCapturer); can {
+		sent := capturer.CaptureBody(pipeline.RequestBody, "application/json", "")
+		if sent != nil && len(body) > 0 {
+			sent.Write(body)
+		}
+		received = capturer.CaptureBody(pipeline.ResponseBody, "application/json", "")
+		call.RequestObserver, call.ResponseObserver = pipeline.Observers(sent), pipeline.Observers(received)
+	}
 	err := t.pipeline.Stream(ctx, call, func(ctx context.Context) (int, error) {
 		outgoing, err := http.NewRequestWithContext(ctx, method, t.upstream.BaseURL().JoinPath(path).String(), bytes.NewReader(body))
 		if err != nil {
@@ -114,6 +124,9 @@ func (t *translator) request(ctx context.Context, operation, method, path string
 		statusCode = response.StatusCode
 		if answer, err = io.ReadAll(io.LimitReader(response.Body, maxCheckedBody)); err != nil {
 			return statusCode, fmt.Errorf("%w: %v", core.ErrUpstream, err)
+		}
+		if received != nil {
+			received.Write(answer)
 		}
 		return statusCode, nil
 	})

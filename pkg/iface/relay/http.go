@@ -114,6 +114,8 @@ type HTTP struct {
 	// left, upgraded connections among them, are cut
 	closing context.Context
 	cut     context.CancelFunc
+	// capturer is the pipeline, when it can capture the content of calls
+	capturer pipeline.ContentCapturer
 
 	duration     metric.Float64Histogram
 	active       metric.Int64UpDownCounter
@@ -136,6 +138,7 @@ func NewHTTP(opts HTTPOptions) (*HTTP, error) {
 		opts.MeterProvider = otel.GetMeterProvider()
 	}
 	h := &HTTP{opts: opts}
+	h.capturer, _ = opts.Pipeline.(pipeline.ContentCapturer)
 	h.closing, h.cut = context.WithCancel(context.Background())
 	meter := opts.MeterProvider.Meter(pipeline.ScopeName)
 	var err error
@@ -208,10 +211,15 @@ func NewHTTP(opts HTTPOptions) (*HTTP, error) {
 			if response.Header.Get("Grpc-Status") != "" {
 				current.writer.hold = true
 			}
-			if current.exchange.Response == nil {
-				return nil
+			var observer pipeline.BodyObserver
+			if current.exchange.Response != nil {
+				observer = current.exchange.Response(response)
 			}
-			if observer := current.exchange.Response(response); observer != nil {
+			if h.capturer != nil {
+				observer = pipeline.Observers(observer, h.capturer.CaptureBody(pipeline.ResponseBody,
+					response.Header.Get("Content-Type"), response.Header.Get("Content-Encoding")))
+			}
+			if observer != nil {
 				current.response.set(observer)
 				response.Body = &observedBody{ReadCloser: response.Body, observer: observer}
 			}
@@ -407,6 +415,10 @@ func (h *HTTP) relay(w http.ResponseWriter, r *http.Request, begin time.Time) (s
 	var received atomic.Int64
 	tooLarge := h.opts.MaxBodySize > 0 && r.ContentLength > h.opts.MaxBodySize
 	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
+		if h.capturer != nil {
+			exchange.RequestObserver = pipeline.Observers(exchange.RequestObserver,
+				h.capturer.CaptureBody(pipeline.RequestBody, r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding")))
+		}
 		body := r.Body
 		if h.opts.MaxBodySize > 0 {
 			body = http.MaxBytesReader(w, body, h.opts.MaxBodySize)
