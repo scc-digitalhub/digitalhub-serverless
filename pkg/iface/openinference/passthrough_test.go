@@ -5,6 +5,7 @@ package openinference
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -142,14 +144,15 @@ func (c *counted) CaptureBody(direction pipeline.Direction, contentType, content
 }
 
 type front struct {
-	t      *testing.T
-	server *modelServer
-	spans  *tracetest.SpanRecorder
-	REST   string           // of the gateway
-	conn   *grpc.ClientConn // to the gateway
-	direct *grpc.ClientConn // to the model server
-	client pb.GRPCInferenceServiceClient
-	calls  *counted
+	t           *testing.T
+	server      *modelServer
+	spans       *tracetest.SpanRecorder
+	REST        string           // of the gateway
+	conn        *grpc.ClientConn // to the gateway
+	direct      *grpc.ClientConn // to the model server
+	client      pb.GRPCInferenceServiceClient
+	calls       *counted
+	passThrough *PassThrough
 }
 
 // passThrough puts the interface, with a real pipeline, in front of a model
@@ -187,7 +190,7 @@ func passThroughWith(t *testing.T, server *modelServer, attributes string, optio
 		defer cancel()
 		relayed.Shutdown(ctx) // nolint: errcheck
 	})
-	f := &front{t: t, server: server, spans: spans, calls: calls, direct: server.conn}
+	f := &front{t: t, server: server, spans: spans, calls: calls, direct: server.conn, passThrough: relayed}
 	if address := relayed.RESTAddr(); address != "" {
 		f.REST = "http://" + strings.Replace(address, "[::]", "127.0.0.1", 1)
 	}
@@ -499,6 +502,266 @@ func TestATranslatedCallIsCapturedInItsJSONForm(t *testing.T) {
 	if !strings.HasPrefix(span["dh.request.body"], `{"id":"r2","inputs":[{"name":"x"`) || span["dh.request.body.truncated"] != "true" ||
 		!strings.Contains(span["dh.response.body"], `"model_name":"resnet"`) || span["dh.response.content_type"] != "application/json" {
 		t.Errorf("Span: %v", span)
+	}
+}
+
+// binaryServer is a REST-only model server that has the binary data
+// extension, as Triton and KServe do, and nothing of base64: it gives each
+// input back as an output, as bytes after the JSON when it is asked to.
+type binaryServer struct {
+	seen     atomic.Value // what the last request was: its headers and the JSON part
+	elements atomic.Value // the elements of the last BYTES input, as received
+	refuse   atomic.Bool  // answer as a server without the extension does
+}
+
+func (b *binaryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	header, tensors := body, []byte(nil)
+	if length := r.Header.Get("Inference-Header-Content-Length"); length != "" {
+		if b.refuse.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error": "this server takes tensors as JSON only"}`)) // nolint: errcheck
+			return
+		}
+		size, _ := strconv.Atoi(length)
+		header, tensors = body[:size], body[size:]
+	}
+	b.seen.Store(r.Header.Get("Content-Type") + " " + string(header))
+	var request struct {
+		ID         string         `json:"id"`
+		Parameters map[string]any `json:"parameters"`
+		Inputs     []struct {
+			Name       string         `json:"name"`
+			Datatype   string         `json:"datatype"`
+			Shape      []int64        `json:"shape"`
+			Parameters map[string]any `json:"parameters"`
+			Data       any            `json:"data"`
+		} `json:"inputs"`
+	}
+	if err := json.Unmarshal(header, &request); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	binaryOutput, _ := request.Parameters["binary_data_output"].(bool)
+	var outputs []map[string]any
+	var packed []byte
+	for _, input := range request.Inputs {
+		output := map[string]any{"name": "out_" + input.Name, "datatype": input.Datatype, "shape": input.Shape}
+		size, isBinary := input.Parameters["binary_data_size"].(float64)
+		switch {
+		case isBinary:
+			own := tensors[:int(size)]
+			tensors = tensors[int(size):]
+			if input.Datatype == "BYTES" {
+				elements, _ := splitRawBytes(own)
+				b.elements.Store(elements)
+			}
+			output["parameters"] = map[string]any{"binary_data_size": len(own)}
+			packed = append(packed, own...)
+		case binaryOutput && input.Datatype == "FP32":
+			// a number written in JSON, given back as bytes
+			var raw []byte
+			for _, value := range input.Data.([]any) {
+				raw = binary.LittleEndian.AppendUint32(raw, math.Float32bits(float32(value.(float64))))
+			}
+			output["parameters"] = map[string]any{"binary_data_size": len(raw)}
+			packed = append(packed, raw...)
+		default:
+			output["data"] = input.Data
+		}
+		outputs = append(outputs, output)
+	}
+	answer, _ := json.Marshal(map[string]any{"model_name": "vision", "id": request.ID, "outputs": outputs})
+	if len(packed) > 0 {
+		w.Header().Set("Inference-Header-Content-Length", strconv.Itoa(len(answer)))
+		w.Header().Set("Content-Type", "application/octet-stream")
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+	}
+	w.Write(append(answer, packed...)) // nolint: errcheck
+}
+
+func TestBytesThatAreNotTextAreSentAsBytes(t *testing.T) {
+	model := &binaryServer{}
+	backend := httptest.NewServer(model)
+	t.Cleanup(backend.Close)
+	server := &modelServer{rest: strings.TrimPrefix(backend.URL, "http://"), withoutGRPC: true, transport: &http.Transport{}}
+	f := passThrough(t, server, `, "translate": true`)
+	jpeg := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0xfe}
+	ctx := context.Background()
+
+	// an image in typed contents, next to a tensor of numbers
+	request := &pb.ModelInferRequest{
+		ModelName: "vision", Id: "r1",
+		Inputs: []*pb.ModelInferRequest_InferInputTensor{
+			{Name: "image", Datatype: "BYTES", Shape: []int64{2}, Contents: &pb.InferTensorContents{BytesContents: [][]byte{jpeg, []byte("a caption")}}},
+			{Name: "scale", Datatype: "FP32", Shape: []int64{2}, Contents: &pb.InferTensorContents{Fp32Contents: []float32{0.5, 2}}},
+		},
+	}
+	answer, err := f.client.ModelInfer(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the server received the bytes of the image, and not a text that stands for them
+	received, _ := model.elements.Load().([][]byte)
+	if len(received) != 2 || !bytes.Equal(received[0], jpeg) || string(received[1]) != "a caption" {
+		t.Errorf("The server received %q", received)
+	}
+	sent := model.seen.Load().(string)
+	if !strings.HasPrefix(sent, "application/octet-stream ") || strings.Contains(sent, "base64") || strings.Contains(sent, `"data":null`) ||
+		!strings.Contains(sent, `"binary_data_size":29`) || !strings.Contains(sent, `"binary_data_output":true`) || !strings.Contains(sent, `"data":[0.5,2.0]`) {
+		t.Errorf("The request the server received: %s", sent)
+	}
+	// and the answer comes back in the form the client used: typed contents
+	if len(answer.GetOutputs()) != 2 || len(answer.GetRawOutputContents()) != 0 ||
+		!bytes.Equal(answer.GetOutputs()[0].GetContents().GetBytesContents()[0], jpeg) ||
+		string(answer.GetOutputs()[0].GetContents().GetBytesContents()[1]) != "a caption" ||
+		fmt.Sprint(answer.GetOutputs()[1].GetContents().GetFp32Contents()) != "[0.5 2]" {
+		t.Errorf("The answer: %v", answer)
+	}
+	if _, has := answer.GetOutputs()[0].GetParameters()["binary_data_size"]; has {
+		t.Error("The answer carries a parameter of the REST extension")
+	}
+
+	// raw contents: the same bytes go and come back raw
+	packed := packBytes([][]byte{jpeg})
+	raw := &pb.ModelInferRequest{
+		ModelName: "vision", Id: "r2",
+		Inputs:           []*pb.ModelInferRequest_InferInputTensor{{Name: "image", Datatype: "BYTES", Shape: []int64{1}}},
+		RawInputContents: [][]byte{packed},
+	}
+	answer, err = f.client.ModelInfer(ctx, raw)
+	if err != nil || len(answer.GetRawOutputContents()) != 1 || !bytes.Equal(answer.GetRawOutputContents()[0], packed) {
+		t.Errorf("Raw: %v, %v", answer, err)
+	}
+
+	// text stays JSON, as before: the extension is used only where it is needed
+	text := &pb.ModelInferRequest{
+		ModelName: "vision",
+		Inputs:    []*pb.ModelInferRequest_InferInputTensor{{Name: "words", Datatype: "BYTES", Shape: []int64{2}, Contents: &pb.InferTensorContents{BytesContents: [][]byte{[]byte("caffè"), []byte("東京")}}}},
+	}
+	answer, err = f.client.ModelInfer(ctx, text)
+	sent = model.seen.Load().(string)
+	if err != nil || !strings.HasPrefix(sent, "application/json ") || !strings.Contains(sent, `"data":["caffè","東京"]`) || strings.Contains(sent, "binary_data") ||
+		string(answer.GetOutputs()[0].GetContents().GetBytesContents()[1]) != "東京" {
+		t.Errorf("Text: %v, %v; the server received %s", answer, err, sent)
+	}
+
+	// a server without the extension refuses, in its own words: nothing is
+	// changed into something it would take for the data
+	model.refuse.Store(true)
+	if _, err := f.client.ModelInfer(ctx, request); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "this server takes tensors as JSON only" {
+		t.Errorf("A server without the extension: %v", err)
+	}
+}
+
+func TestNamesThatAreNotNamesAreRefusedBeforeTheServer(t *testing.T) {
+	server := newModelServer(t)
+	server.withoutGRPC = true
+	f := passThrough(t, server, `, "translate": true`)
+	ctx := context.Background()
+	for _, name := range []string{"", ".", ".."} {
+		request := rawRequest("x")
+		request.ModelName = name
+		if _, err := f.client.ModelInfer(ctx, request); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("ModelInfer of %q: %v", name, err)
+		}
+		if _, err := f.client.ModelMetadata(ctx, &pb.ModelMetadataRequest{Name: name}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("ModelMetadata of %q: %v", name, err)
+		}
+		if _, err := f.client.ModelReady(ctx, &pb.ModelReadyRequest{Name: name}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("ModelReady of %q: %v", name, err)
+		}
+	}
+	if _, err := f.client.ModelReady(ctx, &pb.ModelReadyRequest{Name: "resnet", Version: ".."}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("ModelReady of version ..: %v", err)
+	}
+	if server.calls.Load() != 0 {
+		t.Errorf("The server was asked %d times", server.calls.Load())
+	}
+	// a name with a slash is one name, in one segment of the path
+	if ready, err := f.client.ModelReady(ctx, &pb.ModelReadyRequest{Name: "org/resnet"}); err != nil || ready.GetReady() {
+		t.Errorf("ModelReady of a name with a slash: %v, %v", ready, err)
+	}
+	if span := f.span(); span["dh.translated.route"] != "GET /v2/models/org%2Fresnet/ready" {
+		t.Errorf("Span: %v", span)
+	}
+}
+
+func TestWhatCannotBeCheckedIsLeftToTheServer(t *testing.T) {
+	// the server says what arrives, whatever it is
+	var seen atomic.Value
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seen.Store(fmt.Sprintf("%s %d bytes, encoding %q", r.URL.EscapedPath(), len(body), r.Header.Get("Content-Encoding")))
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"model_name":"m","outputs":[]}`)) // nolint: errcheck
+	}))
+	t.Cleanup(backend.Close)
+	server := &modelServer{rest: strings.TrimPrefix(backend.URL, "http://"), withoutGRPC: true, transport: &http.Transport{DisableCompression: true}}
+	f := passThrough(t, server, `, "validate": true, "enable_grpc": false`)
+
+	// a tensor in shared memory carries no data, and is not held to its shape
+	shared := `{"inputs": [{"name": "x", "datatype": "FP32", "shape": [1, 3], "parameters": {"shared_memory_region": "region0", "shared_memory_byte_size": 12}},
+		{"name": "y", "datatype": "INT32", "shape": [2], "data": [1, 2]}]}`
+	if code, _, body := do(t, http.MethodPost, f.REST+"/v2/models/m/infer", shared); code != 200 {
+		t.Errorf("Shared memory: %d %s", code, body)
+	}
+	// while the tensor next to it is still checked
+	if code, _, body := do(t, http.MethodPost, f.REST+"/v2/models/m/infer", strings.Replace(shared, "[1, 2]", "[1]", 1)); code != 400 || !strings.Contains(body, `input[1] \"y\"`) {
+		t.Errorf("Shared memory next to an invalid tensor: %d %s", code, body)
+	}
+
+	// a compressed body is not read, and arrives compressed
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	writer.Write([]byte(inferBody)) // nolint: errcheck
+	writer.Close()
+	request, _ := http.NewRequest(http.MethodPost, f.REST+"/v2/models/m/infer", bytes.NewReader(compressed.Bytes()))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Content-Encoding", "gzip")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if got := seen.Load(); response.StatusCode != 200 || got != fmt.Sprintf(`/v2/models/m/infer %d bytes, encoding "gzip"`, compressed.Len()) {
+		t.Errorf("Compressed: %d, the server received %v", response.StatusCode, got)
+	}
+
+	// a name with an escaped slash is one name: its request is checked too
+	invalid := `{"inputs": [{"name": "x", "datatype": "FP32", "shape": [2], "data": [1]}]}`
+	if code, _, body := do(t, http.MethodPost, f.REST+"/v2/models/org%2Fm/infer", invalid); code != 400 || !strings.Contains(body, "input[0]") {
+		t.Errorf("A name with a slash: %d %s", code, body)
+	}
+	do(t, http.MethodPost, f.REST+"/v2/models/org%2Fm/versions/1%2E0/infer", inferBody)
+	if span := f.span(); span["name"] != "POST /v2/models/{model}/versions/{version}/infer" || span["dh.model.name"] != "org/m" || span["dh.model.version"] != "1.0" ||
+		seen.Load() != fmt.Sprintf(`/v2/models/org%%2Fm/versions/1%%2E0/infer %d bytes, encoding ""`, len(inferBody)) {
+		t.Errorf("Span %v; the server received %v", span, seen.Load())
+	}
+}
+
+func TestSharedMemoryAndLimitsOverGRPC(t *testing.T) {
+	server := newModelServer(t)
+	f := passThrough(t, server, `, "validate": true`)
+	// an input in shared memory, and one with raw contents: only the second has any
+	request := rawRequest("y")
+	request.Inputs = append([]*pb.ModelInferRequest_InferInputTensor{{
+		Name: "x", Datatype: "FP32", Shape: []int64{1, 3},
+		Parameters: map[string]*pb.InferParameter{"shared_memory_region": {ParameterChoice: &pb.InferParameter_StringParam{StringParam: "region0"}}},
+	}}, request.Inputs...)
+	_, err := f.client.ModelInfer(context.Background(), request)
+	// the model server of the test has no shared memory, and says so itself:
+	// what matters is that the gateway let the call through
+	if server.calls.Load() == 0 && status.Code(err) == codes.InvalidArgument && strings.Contains(err.Error(), "no contents") {
+		t.Errorf("The gateway refused a call with shared memory: %v", err)
+	}
+	if span := f.span(); span["dh.request.id"] != "r2" || span["dh.model.name"] != "resnet" {
+		t.Errorf("Span: %v", span)
+	}
+	// the message that is decoded to be checked has the limit of a REST request
+	if call := f.passThrough.describeGRPC(pb.GRPCInferenceService_ModelInfer_FullMethodName); !call.Whole || call.Limit != maxCheckedBody {
+		t.Errorf("Whole %v with a limit of %d", call.Whole, call.Limit)
 	}
 }
 

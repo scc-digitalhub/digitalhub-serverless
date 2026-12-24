@@ -72,6 +72,13 @@ check(relayed[1] is not None, "the stream carries its usage when the client asks
 direct, relayed = both(lambda client: sorted(model.id for model in client.models.list()))
 check(relayed == direct and MODEL in relayed, f"the models are listed the same: {relayed}")
 
+# The engine answers under its own name, whatever name a client asks for:
+# the metrics of the gateway are labelled with it, and a client cannot make
+# as many series as it likes by asking for as many models.
+made_up = OpenAI(base_url=gateway_url + "/v1", api_key="none", max_retries=0).chat.completions.create(
+    model="a-name-the-client-made-up", messages=MESSAGES, max_tokens=2)
+check(made_up.model == MODEL, f"asked for a model it does not have, the engine names its own: {made_up.model}")
+
 # the engine's own API, which the gateway knows nothing about
 direct = requests.post(direct_url + "/tokenize", json={"content": "three small words"}, timeout=30)
 relayed = requests.post(gateway_url + "/tokenize", json={"content": "three small words"}, timeout=30)

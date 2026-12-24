@@ -107,6 +107,17 @@ func TestACaptureCountsWhatItCannotShow(t *testing.T) {
 	if got := described(counted.Attributes()); got["dh.request.body.size"] != "1234" || got["dh.request.body.omitted"] != "binary" {
 		t.Errorf("Got %v", got)
 	}
+	// also when their content type could have been text: nothing of them was shown
+	for _, contentType := range []string{"application/grpc+json", ""} {
+		unseen := newCapture(RequestBody, contentType, "", 1024)
+		unseen.Add(77)
+		if got := described(unseen.Attributes()); got["dh.request.body.omitted"] != "binary" || got["dh.request.body.truncated"] != "" || got["dh.request.body.size"] != "77" {
+			t.Errorf("%q: %v", contentType, got)
+		}
+		if _, kept := described(unseen.Attributes())["dh.request.body"]; kept {
+			t.Errorf("%q: a body is reported of which nothing was seen", contentType)
+		}
+	}
 }
 
 func TestSeveralObserversOfOneBody(t *testing.T) {

@@ -30,6 +30,9 @@ const maxKey = 32
 // values, or wrong ones that fail to decode, and never an error.
 type jsonScanner struct {
 	want map[string]bool
+	// top holds the first key of every path asked for: under any other key
+	// of the document nothing is looked for, and nothing is computed
+	top  map[string]bool
 	emit func(path string, raw []byte)
 
 	stack [trackedDepth]frame
@@ -57,11 +60,13 @@ type frame struct {
 }
 
 func newJSONScanner(emit func(path string, raw []byte), paths ...string) *jsonScanner {
-	want := make(map[string]bool, len(paths))
+	want, top := make(map[string]bool, len(paths)), make(map[string]bool, len(paths))
 	for _, path := range paths {
 		want[path] = true
+		first, _, _ := strings.Cut(path, ".")
+		top[first] = true
 	}
-	return &jsonScanner{want: want, emit: emit}
+	return &jsonScanner{want: want, top: top, emit: emit}
 }
 
 // Write reads the next piece of the document.
@@ -231,6 +236,11 @@ func (s *jsonScanner) endScalar() {
 // beginValue starts keeping the value that begins here, if it is asked for.
 func (s *jsonScanner) beginValue() {
 	if s.capturing || s.depth == 0 || s.depth > trackedDepth {
+		return
+	}
+	// the many values of a part of the document that is not looked at, the
+	// numbers of an embedding for one, cost nothing more than this
+	if !s.stack[0].object || !s.top[s.stack[0].key] {
 		return
 	}
 	path := s.path()

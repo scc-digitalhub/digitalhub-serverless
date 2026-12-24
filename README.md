@@ -649,7 +649,8 @@ included. A request reaches the server with two differences: the peer the gatewa
 added to `X-Forwarded-For`, and `traceparent` is that of the gateway's span when
 telemetry is on. Clients speak HTTP/1.1 or HTTP/2 without TLS to the gateway, which
 speaks HTTP/1.1 to the server, and HTTP/2 for gRPC requests. A client that goes away
-cancels the request at the server. [test/conformance](test/conformance) runs the same
+cancels the request at the server. When the gateway stops, an upgraded connection such
+as a WebSocket session is waited for like a request, until `drainTimeout`, and then cut. [test/conformance](test/conformance) runs the same
 client against a server directly and through the gateway and compares what it sees.
 
 **Errors.** An answer of the server is relayed whatever its status. An error the
@@ -710,8 +711,8 @@ interfaces:
   without it the token counts of a stream are not recorded; durations and the time to
   the first token always are.
 - **What is not read.** A compressed answer is relayed and not decompressed: its model
-  and usage are left out, and `dh.gateway.observe.skipped` counts it. `observe: route`
-  reads no body at all.
+  and usage are left out, and `dh.gateway.observe.skipped` counts it, as it counts a
+  compressed request. `observe: route` reads no body at all.
 - **Errors of the gateway** have the error body of the APIs,
   `{"error": {"message", "type", "code"}}` with a code such as `gateway_upstream`, so
   that the client libraries report them as they report an error of the server.
@@ -749,10 +750,15 @@ interfaces:
 
 - `translate: true` serves the gRPC port for a workload that has the REST API only: each
   call becomes the REST request that means the same, with the conversion of tensors the
-  gateway uses for functions.
+  gateway uses for functions. A `BYTES` tensor that is not text, such as an image,
+  cannot be written in JSON: it is sent as bytes after the JSON, with the binary data
+  extension of the protocol, which Triton and KServe implement. A server without the
+  extension, such as MLServer, refuses such a request.
 - `validate: true` refuses a request whose tensors do not fit their shape and datatype,
   with 400 or `INVALID_ARGUMENT`, before the server sees it. It reads the whole request,
-  where a relay otherwise holds nothing.
+  where a relay otherwise holds nothing, up to 512 MiB. What it cannot read is relayed
+  unchecked: tensors sent as binary data after the JSON, a compressed request, and
+  tensors in shared memory. It is a help against mistakes, not a guard.
 - `model_name`, `model_version` and the tensor definitions do not apply: they are the
   server's.
 
@@ -778,7 +784,9 @@ interfaces:
   credentials stay out of the traces. The bodies hold what users send and are answered,
   prompts and personal data among it: the gateway logs a warning at start when this is
   on, and it is for whoever turns it on to see that the trace backend may hold them.
-  Nothing is captured when no exporter of traces is configured.
+  Nothing is captured when no exporter of traces is configured. Raise the limit with
+  the collector in mind: at 1Mi a batch of spans can pass what a collector accepts in
+  one request, 4 MiB by default over gRPC, and the whole batch is then lost.
 - **Logs**: JSON lines on standard output, from the gateway and from `context.logger`,
   with `trace_id` and `span_id` where there is a trace.
 - **Stop**: on SIGTERM the gateway stops accepting work, lets the calls in flight finish

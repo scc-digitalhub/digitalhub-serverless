@@ -94,6 +94,9 @@ func (s *Server) newChecks() ([]check, error) {
 		}
 
 	case ProtocolOpenAI:
+		if readiness.GRPC {
+			return nil, errors.New("readiness.grpc has no meaning with an openai interface, whose APIs are HTTP: use readiness.httpGet or readiness.models")
+		}
 		if len(readiness.Models) > 0 {
 			if s.http == nil {
 				return nil, errors.New("readiness.models asks GET /v1/models: it needs workload.http")
@@ -148,7 +151,8 @@ func brief(err error) string {
 }
 
 func (s *Server) get(ctx context.Context, path string) (*http.Response, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, s.http.base.JoinPath(path).String(), nil)
+	// the path as it is written, with a query when it has one
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(s.http.base.String(), "/")+path, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -58,6 +58,24 @@ func childServer(address string) {
 	signal.Notify(terminated, syscall.SIGTERM)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") })
+	// DH_TEST_SERVER_GRPC serves the inference service there, ready, once
+	// DH_TEST_SERVER_GRPC_AFTER has passed: a server that loads before it listens
+	if grpcAddress := os.Getenv("DH_TEST_SERVER_GRPC"); grpcAddress != "" {
+		go func() {
+			delay, _ := time.ParseDuration(os.Getenv("DH_TEST_SERVER_GRPC_AFTER"))
+			time.Sleep(delay)
+			listener, err := net.Listen("tcp", grpcAddress)
+			if err != nil {
+				os.Exit(9)
+			}
+			service := &inference{}
+			service.ready.Store(true)
+			backend := grpc.NewServer()
+			pb.RegisterGRPCInferenceServiceServer(backend, service)
+			os.WriteFile(os.Getenv("DH_TEST_SERVER_GRPC_LISTENING"), []byte(time.Now().Format(time.RFC3339Nano)), 0o644) // nolint: errcheck
+			backend.Serve(listener)                                                                                      // nolint: errcheck
+		}()
+	}
 	mux.HandleFunc("/life", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, lives) })
 	mux.HandleFunc("/die", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "dying")
@@ -228,7 +246,8 @@ func TestReadinessIsWhatTheConfigurationAsks(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/health":
-			if !healthy.Load() {
+			// the path of the check is asked as it is written, query and all
+			if !healthy.Load() || r.URL.RawQuery != "verbose=1&x=a%2Fb" {
 				w.WriteHeader(http.StatusServiceUnavailable)
 			}
 		case "/v1/models":
@@ -249,14 +268,14 @@ func TestReadinessIsWhatTheConfigurationAsks(t *testing.T) {
 	server, recorded := newServer(t, Options{
 		HTTP: "http://" + address, Protocol: ProtocolOpenAI,
 		Readiness: Readiness{
-			HTTPGet: "/health", Models: []string{"my-model", "adapter"},
+			HTTPGet: "/health?verbose=1&x=a%2Fb", Models: []string{"my-model", "adapter"},
 			Warmup: &Warmup{Path: "/v1/chat/completions?warm=1", Body: []byte(`{"model":"my-model"}`)},
 		},
 	})
 	started := startInBackground(server)
 	eventually(t, "the health route is asked", func() bool {
 		state, detail := recorded.get(GateInitialized)
-		return state == Pending && detail == "GET /health: answered 503"
+		return state == Pending && detail == "GET /health?verbose=1&x=a%2Fb: answered 503"
 	})
 	healthy.Store(true)
 	eventually(t, "the models are asked", func() bool {
@@ -557,6 +576,259 @@ func TestAServerHasATimeToBecomeReady(t *testing.T) {
 	}
 }
 
+func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+
+func TestCloseDuringTheStartLeavesNoServerBehind(t *testing.T) {
+	for round := range 15 {
+		address := freeAddress(t)
+		server, recorded := newServer(t, managed(t, address))
+		go server.Start(context.Background()) // nolint: errcheck
+		// as soon as the start has begun, or a moment into it
+		for {
+			server.mu.Lock()
+			began := server.started
+			server.mu.Unlock()
+			if began {
+				break
+			}
+			time.Sleep(50 * time.Microsecond)
+		}
+		time.Sleep(time.Duration(round%5) * 300 * time.Microsecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		server.Close(ctx) // nolint: errcheck
+		cancel()
+		if _, detail := recorded.get(GateStarted); strings.HasPrefix(detail, "pid ") {
+			pid, _ := strconv.Atoi(strings.TrimPrefix(detail, "pid "))
+			if alive(pid) {
+				t.Fatalf("Round %d: process %d was started and is still there after Close", round, pid)
+			}
+		}
+		if conn, err := net.DialTimeout("tcp", address, 100*time.Millisecond); err == nil {
+			conn.Close()
+			t.Fatalf("Round %d: a server listens after Close", round)
+		}
+	}
+}
+
+// leavesAChild is a server that starts a process of its own and exits: its
+// leader is gone, and what it started is still there.
+func leavesAChild(t *testing.T) (command []string, children func() []int) {
+	t.Helper()
+	pids := filepath.Join(t.TempDir(), "pids")
+	command = []string{"/bin/sh", "-c", "sleep 30 & echo $! >> " + pids + "; exit 3"}
+	return command, func() []int {
+		data, _ := os.ReadFile(pids)
+		var found []int
+		for _, line := range strings.Fields(string(data)) {
+			pid, _ := strconv.Atoi(line)
+			found = append(found, pid)
+		}
+		return found
+	}
+}
+
+func TestWhatAServerLeavesBehindGoesWithIt(t *testing.T) {
+	// a server that is not restarted
+	command, children := leavesAChild(t)
+	options := Options{HTTP: "http://" + freeAddress(t), Protocol: ProtocolHTTP, Command: command, Env: os.Environ()}
+	server, _ := newServer(t, options)
+	var exit *ExitError
+	if err := server.Start(context.Background()); !errors.As(err, &exit) || exit.Code != 3 {
+		t.Fatalf("Start returned %v", err)
+	}
+	// killed, and then collected by whoever adopts it: that is not instant
+	if left := children(); len(left) != 1 {
+		t.Fatalf("The server started %v", left)
+	}
+	eventually(t, "the process the server started is gone", func() bool { return !alive(children()[0]) })
+
+	// one that is restarted: each life is cleared before the next starts,
+	// which would otherwise find its port or its memory taken
+	command, children = leavesAChild(t)
+	options.Command, options.Restart = command, true
+	options.Readiness.Warmup = &Warmup{Path: "/warm"}
+	server, recorded := newServer(t, options)
+	go server.Start(context.Background()) // nolint: errcheck
+	eventually(t, "the server was started twice", func() bool { return len(children()) >= 2 })
+	eventually(t, "the process of the first life is gone", func() bool { return !alive(children()[0]) })
+	// a server that was never ready has gates that wait: they did not fail
+	if history := recorded.history(); strings.Contains(history, "failed") || !strings.Contains(history, "warm=pending") {
+		t.Errorf("Gates: %s", history)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	server.Close(ctx) // nolint: errcheck
+	started := children()
+	eventually(t, "every process is gone after Close", func() bool {
+		for _, pid := range started {
+			if alive(pid) {
+				return false
+			}
+		}
+		return true
+	})
+	// and nothing more is started
+	time.Sleep(100 * time.Millisecond)
+	if after := children(); len(after) != len(started) {
+		t.Errorf("A server was started after Close: %v, then %v", started, after)
+	}
+}
+
+func TestTheTimeToBecomeReadyBoundsEverything(t *testing.T) {
+	// a warm-up request that is never answered
+	address := freeAddress(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	serveHTTP(t, address, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/warm" {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}
+	}))
+	server, _ := newServer(t, Options{
+		HTTP: "http://" + address, Protocol: ProtocolHTTP, InitTimeout: 200 * time.Millisecond,
+		Readiness: Readiness{Warmup: &Warmup{Path: "/warm", Timeout: 10 * time.Second}},
+	})
+	began := time.Now()
+	err := server.Start(context.Background())
+	var notReady *NotReadyError
+	if !errors.As(err, &notReady) || !strings.Contains(notReady.Detail, "warm-up") {
+		t.Fatalf("Start returned %v", err)
+	}
+	if elapsed := time.Since(began); elapsed > time.Second {
+		t.Errorf("A server with 200 ms to become ready was waited for %s", elapsed)
+	}
+
+	// a server that exits at once and is started again: the wait between
+	// two starts is part of the time it has
+	options := Options{
+		HTTP: "http://" + freeAddress(t), Protocol: ProtocolHTTP, InitTimeout: 300 * time.Millisecond,
+		Command: []string{"/bin/sh", "-c", "exit 1"}, Env: os.Environ(), Restart: true,
+	}
+	server, _ = newServer(t, options)
+	began = time.Now()
+	if err := server.Start(context.Background()); !errors.As(err, &notReady) {
+		t.Fatalf("Start returned %v", err)
+	}
+	if elapsed := time.Since(began); elapsed > 800*time.Millisecond {
+		t.Errorf("A server with 300 ms to become ready was waited for %s", elapsed)
+	}
+}
+
+func TestAServerThatListensLateOverGRPCIsSeenSoon(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits six seconds for a server to listen")
+	}
+	// gRPC only, and the port opens after six seconds of "loading": by then
+	// the default of gRPC would wait several seconds more between attempts
+	grpcAddress := freeAddress(t)
+	listening := filepath.Join(t.TempDir(), "listening")
+	options := managed(t, freeAddress(t), "DH_TEST_SERVER_GRPC="+grpcAddress, "DH_TEST_SERVER_GRPC_AFTER=6s", "DH_TEST_SERVER_GRPC_LISTENING="+listening)
+	options.HTTP, options.GRPC, options.Protocol = "", grpcAddress, ProtocolOpenInference
+	options.Readiness = Readiness{}
+	recorded := newGates()
+	options.OnGate = recorded.set
+	options.Readiness.Period, options.Readiness.Timeout = 100*time.Millisecond, 500*time.Millisecond
+	server, err := New(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		server.Close(ctx) // nolint: errcheck
+	})
+	if err := server.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ready := time.Now()
+	data, _ := os.ReadFile(listening)
+	since, err := time.Parse(time.RFC3339Nano, string(data))
+	if err != nil {
+		t.Fatalf("When the server began to listen: %q", data)
+	}
+	if late := ready.Sub(since); late > 1500*time.Millisecond {
+		t.Errorf("The server was seen ready %s after it began to listen", late.Round(time.Millisecond))
+	}
+}
+
+// failure is an error that a test sets and a server reads.
+type failure struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (f *failure) Store(err error) {
+	f.mu.Lock()
+	f.err = err
+	f.mu.Unlock()
+}
+
+func (f *failure) Load() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.err
+}
+
+func TestOneConnectionThatFailsIsNotARestart(t *testing.T) {
+	var warmups atomic.Int32
+	address := freeAddress(t)
+	serveHTTP(t, address, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/warm" {
+			warmups.Add(1)
+		}
+	}))
+	server, recorded := newServer(t, Options{
+		HTTP: "http://" + address, Protocol: ProtocolHTTP,
+		Readiness: Readiness{FailureThreshold: 4, Warmup: &Warmup{Path: "/warm"}},
+	})
+	// what the next connections give, in place of real ones
+	var failing failure
+	var attempts atomic.Int32
+	connect := server.dial
+	server.dial = func(ctx context.Context) error {
+		attempts.Add(1)
+		if err := failing.Load(); err != nil {
+			return err
+		}
+		return connect(ctx)
+	}
+	if err := server.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// a connection that takes too long, as with a server under load: a few
+	// of them change nothing, and the server is not warmed up again
+	failing.Store(context.DeadlineExceeded)
+	seen := attempts.Load()
+	eventually(t, "two connections failed", func() bool { return attempts.Load() >= seen+2 })
+	if err := server.Ready(context.Background()); err != nil {
+		t.Errorf("Not ready after two slow connections: %v", err)
+	}
+	failing.Store(nil)
+	time.Sleep(50 * time.Millisecond)
+	if state, _ := recorded.get(GateStarted); state != Passed || warmups.Load() != 1 {
+		t.Errorf("Started gate %s, warmed up %d times", state, warmups.Load())
+	}
+	// as many in a row as the threshold: gone
+	failing.Store(context.DeadlineExceeded)
+	eventually(t, "the server is taken for gone", func() bool { state, _ := recorded.get(GateStarted); return state == Failed })
+	failing.Store(nil)
+	eventually(t, "the server is ready again", func() bool { return server.Ready(context.Background()) == nil })
+	if warmups.Load() != 2 {
+		t.Errorf("Warmed up %d times in all", warmups.Load())
+	}
+	// a connection that is refused says so at once
+	failing.Store(syscall.ECONNREFUSED)
+	seen = attempts.Load()
+	eventually(t, "the server is taken for gone at once", func() bool { state, _ := recorded.get(GateStarted); return state == Failed })
+	if after := attempts.Load() - seen; after > 2 {
+		t.Errorf("A refused connection was tried %d times before the server was taken for gone", after)
+	}
+}
+
 func TestAServerOnAUnixSocket(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "dh-server-")
 	if err != nil {
@@ -597,6 +869,7 @@ func TestTheChecksMustFitTheServer(t *testing.T) {
 		{Options{HTTP: "http://127.0.0.1:1", Protocol: ProtocolHTTP, Readiness: Readiness{Models: []string{"m"}}}, "needs an openai or an openinference interface"},
 		{Options{GRPC: "127.0.0.1:1", Protocol: ProtocolOpenAI, Readiness: Readiness{Models: []string{"m"}}}, "needs workload.http"},
 		{Options{GRPC: "127.0.0.1:1", Readiness: Readiness{Warmup: &Warmup{Path: "/"}}}, "needs workload.http"},
+		{Options{HTTP: "http://127.0.0.1:1", GRPC: "127.0.0.1:2", Protocol: ProtocolOpenAI, Readiness: Readiness{GRPC: true}}, "no meaning with an openai interface"},
 	}
 	for _, c := range cases {
 		server, err := New(c.options)

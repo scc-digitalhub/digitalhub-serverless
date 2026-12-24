@@ -9,6 +9,7 @@
 package relay
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,14 +74,20 @@ type Exchange struct {
 	// request and must then put it back. When it returns a refusal, that is
 	// the answer, and the workload is not asked.
 	Before func(request *http.Request) *Refusal
-	// RequestObserver sees the body of the request as it is relayed.
+	// RequestObserver sees the body of the request as it is relayed. The
+	// body is read by the connection to the workload, which may still be
+	// reading when the workload has answered: the observer must be safe to
+	// write to while, and after, its attributes are asked for.
 	RequestObserver pipeline.BodyObserver
 	// Response is called with the head of the answer, before its body is
 	// relayed, and returns what observes that body, or nil. It must not
 	// change the response.
 	Response func(response *http.Response) pipeline.BodyObserver
-	// Done is called when the relay is over, while the span of the call is
-	// still open in ctx.
+	// Done is called once for every request. For one that was relayed, it
+	// is called when the relay is over, while the span of the call is still
+	// open in ctx. For one the gateway refused before relaying, for lack of
+	// capacity or because it is stopping, it is called with status 0 and the
+	// error, after the span has ended.
 	Done func(ctx context.Context, result Result)
 }
 
@@ -116,6 +124,9 @@ type HTTP struct {
 	cut     context.CancelFunc
 	// capturer is the pipeline, when it can capture the content of calls
 	capturer pipeline.ContentCapturer
+	// upgraded counts the connections that were taken over from the server
+	// and are relayed as bytes, which the server no longer waits for
+	upgraded atomic.Int64
 
 	duration     metric.Float64Histogram
 	active       metric.Int64UpDownCounter
@@ -175,12 +186,18 @@ func NewHTTP(opts HTTPOptions) (*HTTP, error) {
 			request.Out.Trailer = request.In.Trailer
 			// What a proxy before the gateway said of the client stays, and
 			// the gateway adds the peer it saw, as any proxy does.
+			// A header that the client named in Connection was for this hop
+			// only, and is not put back.
+			hop := hopHeaders(request.In.Header)
 			for _, name := range []string{"Forwarded", "X-Forwarded-Host", "X-Forwarded-Proto"} {
-				if values, present := request.In.Header[name]; present {
+				if values, present := request.In.Header[name]; present && !hop[name] {
 					request.Out.Header[name] = values
 				}
 			}
-			forwarded := request.In.Header["X-Forwarded-For"]
+			var forwarded []string
+			if !hop["X-Forwarded-For"] {
+				forwarded = request.In.Header["X-Forwarded-For"]
+			}
 			if peer, _, err := net.SplitHostPort(request.In.RemoteAddr); err == nil {
 				forwarded = append(append([]string(nil), forwarded...), peer)
 			}
@@ -198,10 +215,10 @@ func NewHTTP(opts HTTPOptions) (*HTTP, error) {
 			if current == nil {
 				return nil
 			}
-			// The body of an upgraded connection is the connection itself,
-			// and its head is written to the connection, past the writer.
+			// The body of an upgraded connection is the connection itself:
+			// there is nothing to observe. Whether the upgrade is carried out
+			// is known when the connection of the client is taken over.
 			if response.StatusCode == http.StatusSwitchingProtocols {
-				current.upgraded = true
 				return nil
 			}
 			// A gRPC call that ends without a message carries its status in
@@ -274,10 +291,10 @@ func (h *HTTP) Addr() string {
 }
 
 // Shutdown stops accepting requests and waits for those in flight until ctx
-// is done; then it cuts what is left, upgraded connections included.
+// is done; then it cuts what is left. Upgraded connections, such as a
+// WebSocket session, are waited for like the requests.
 func (h *HTTP) Shutdown(ctx context.Context) error {
-	// an upgraded connection is not the server's any more: it is not waited
-	// for, and it ends when the relays are cut
+	// when the time is over, what is still relayed is cut
 	stop := context.AfterFunc(ctx, h.cut)
 	defer stop()
 	err := h.server.Shutdown(ctx)
@@ -286,8 +303,41 @@ func (h *HTTP) Shutdown(ctx context.Context) error {
 			"kind", h.opts.Kind, "name", h.opts.Name, "error", err.Error())
 		h.server.Close() // nolint: errcheck
 	}
+	// An upgraded connection is not the server's any more, and the server
+	// does not wait for it: the relay does.
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for h.upgraded.Load() > 0 && ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case <-poll.C:
+		}
+	}
+	if left := h.upgraded.Load(); left > 0 {
+		h.opts.Logger.Warn("closing the upgraded connections that are still open", "kind", h.opts.Kind, "name", h.opts.Name, "connections", left)
+		if err == nil {
+			err = ctx.Err()
+		}
+	}
 	h.cut()
 	return err
+}
+
+// hopHeaders returns the names of the headers that a request lists in its
+// Connection header, in their canonical form.
+func hopHeaders(header http.Header) map[string]bool {
+	var named map[string]bool
+	for _, line := range header["Connection"] {
+		for _, name := range strings.Split(line, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				if named == nil {
+					named = map[string]bool{}
+				}
+				named[http.CanonicalHeaderKey(name)] = true
+			}
+		}
+	}
+	return named
 }
 
 // relayed is the state of one request in the reverse proxy.
@@ -296,7 +346,9 @@ type relayed struct {
 	response *lateObserver
 	writer   *recorder
 	err      error
-	upgraded bool
+	// overLimit is set when the body of the request passed maxBodySize, by
+	// the connection to the workload, which reads it
+	overLimit atomic.Bool
 }
 
 type relayKey struct{}
@@ -323,10 +375,18 @@ type observedBody struct {
 	io.ReadCloser
 	observer pipeline.BodyObserver
 	count    *atomic.Int64
+	// overLimit is told when the body is larger than it may be
+	overLimit *atomic.Bool
 }
 
 func (b *observedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
+	if err != nil && b.overLimit != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			b.overLimit.Store(true)
+		}
+	}
 	if n > 0 {
 		if b.count != nil {
 			b.count.Add(int64(n))
@@ -338,14 +398,32 @@ func (b *observedBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// recorder notes the status and the size of what is written to the client.
-// Flushing, hijacking and the rest reach the writer through Unwrap.
+// recorder notes the status and the size of what is written to the client,
+// and whether the connection was taken over for an upgrade. Flushing and the
+// rest reach the writer through Unwrap.
 type recorder struct {
 	http.ResponseWriter
 	status int
 	bytes  int64
 	// hold keeps the head of the answer until the handler returns
 	hold bool
+	// hijacked: the connection is relayed as bytes from here on
+	hijacked bool
+	onHijack func()
+}
+
+// Hijack is what the reverse proxy takes the connection over with, to carry
+// an upgrade out. Until it has, the upgrade can still fail, and the client
+// can still be answered.
+func (r *recorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, buffered, err := http.NewResponseController(r.ResponseWriter).Hijack()
+	if err == nil {
+		r.hijacked = true
+		if r.onHijack != nil {
+			r.onHijack()
+		}
+	}
+	return conn, buffered, err
 }
 
 // FlushError is what the reverse proxy flushes with.
@@ -411,6 +489,12 @@ func (h *HTTP) relay(w http.ResponseWriter, r *http.Request, begin time.Time) (s
 	// as the answer begins: the relay reads and writes at the same time.
 	http.NewResponseController(w).EnableFullDuplex() // nolint: errcheck
 	writer := &recorder{ResponseWriter: w}
+	writer.onHijack = func() { h.upgraded.Add(1) }
+	defer func() {
+		if writer.hijacked {
+			h.upgraded.Add(-1)
+		}
+	}()
 	current := &relayed{exchange: exchange, response: &lateObserver{}, writer: writer}
 	var received atomic.Int64
 	tooLarge := h.opts.MaxBodySize > 0 && r.ContentLength > h.opts.MaxBodySize
@@ -423,7 +507,7 @@ func (h *HTTP) relay(w http.ResponseWriter, r *http.Request, begin time.Time) (s
 		if h.opts.MaxBodySize > 0 {
 			body = http.MaxBytesReader(w, body, h.opts.MaxBodySize)
 		}
-		r.Body = &observedBody{ReadCloser: body, observer: exchange.RequestObserver, count: &received}
+		r.Body = &observedBody{ReadCloser: body, observer: exchange.RequestObserver, count: &received, overLimit: &current.overLimit}
 	}
 
 	call := pipeline.Call{
@@ -447,7 +531,9 @@ func (h *HTTP) relay(w http.ResponseWriter, r *http.Request, begin time.Time) (s
 	defer cancel()
 	defer context.AfterFunc(h.closing, cancel)()
 
+	relayed, internal := false, false
 	err := h.opts.Pipeline.Stream(ctx, call, func(ctx context.Context) (int, error) {
+		relayed = true
 		var err error
 		var refusal *Refusal
 		if !tooLarge && exchange.Before != nil {
@@ -464,13 +550,24 @@ func (h *HTTP) relay(w http.ResponseWriter, r *http.Request, begin time.Time) (s
 			writer.Write(refusal.Body) // nolint: errcheck
 		default:
 			func() {
-				defer func() { abort = recover() }()
+				defer func() {
+					abort = recover()
+					// The reverse proxy ends an answer it cannot finish with
+					// this panic. Any other is a defect of the gateway, and
+					// is said to be one: it is not the workload's failure.
+					if abort != nil && abort != http.ErrAbortHandler {
+						internal = true
+						h.opts.Logger.Error("panic while relaying a request", "kind", h.opts.Kind, "name", h.opts.Name,
+							"panic", fmt.Sprint(abort), "stack", string(debug.Stack()))
+					}
+				}()
 				h.proxy.ServeHTTP(writer, r.WithContext(context.WithValue(ctx, relayKey{}, current)))
 			}()
-			if current.upgraded && writer.status == 0 {
+			// the head of an upgrade is written to the connection, past the writer
+			if writer.hijacked && writer.status == 0 {
 				writer.status = http.StatusSwitchingProtocols
 			}
-			err = h.failure(ctx, r, current.err, abort)
+			err = h.failure(ctx, r, current, abort, internal)
 		}
 		if exchange.Done != nil {
 			exchange.Done(ctx, Result{
@@ -480,6 +577,10 @@ func (h *HTTP) relay(w http.ResponseWriter, r *http.Request, begin time.Time) (s
 		}
 		return writer.status, err
 	})
+	if !relayed && exchange.Done != nil {
+		// refused before it was relayed: the interface still hears of it
+		exchange.Done(ctx, Result{Err: err, Duration: time.Since(begin)})
+	}
 	requestBytes, responseBytes, status = received.Load(), writer.bytes, writer.status
 	if err == nil || status != 0 {
 		// the workload answered, or began to
@@ -503,16 +604,29 @@ func (h *HTTP) relay(w http.ResponseWriter, r *http.Request, begin time.Time) (s
 	return status, requestBytes, responseBytes, nil
 }
 
-// failure names what broke a relay: relayErr is what the reverse proxy
-// reported before any answer, abort its panic in the middle of one.
-func (h *HTTP) failure(ctx context.Context, r *http.Request, relayErr error, abort any) error {
+// errInternal is a defect of the gateway while it relayed a request.
+var errInternal = errors.New("gateway: internal error")
+
+// failure names what broke a relay: the error the reverse proxy reported
+// before any answer, or abort, its panic in the middle of one.
+func (h *HTTP) failure(ctx context.Context, r *http.Request, current *relayed, abort any, internal bool) error {
+	relayErr := current.err
 	if relayErr == nil && abort == nil {
 		return nil
 	}
 	var tooLarge *http.MaxBytesError
 	switch {
-	case errors.As(relayErr, &tooLarge):
-		return fmt.Errorf("%w: the request body is more than the %d bytes of maxBodySize", core.ErrTooLarge, tooLarge.Limit)
+	case internal:
+		return fmt.Errorf("%w: %v", errInternal, abort)
+	case errors.As(relayErr, &tooLarge), current.overLimit.Load():
+		// The limit may be passed after the workload has begun to answer,
+		// when it answers while it reads: the body is the client's, and the
+		// workload is not to blame for the answer that is cut.
+		return fmt.Errorf("%w: the request body is more than the %d bytes of maxBodySize", core.ErrTooLarge, h.opts.MaxBodySize)
+	case h.closing.Err() != nil:
+		// the gateway stopped waiting and cut the relay: the connection of
+		// the client may be closed by now, and that is not the client leaving
+		return core.ErrShutdown
 	case r.Context().Err() != nil:
 		// the client went away
 		return context.Canceled

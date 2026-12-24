@@ -144,33 +144,42 @@ func (s *Server) describe(request *http.Request) relay.Exchange {
 		Attributes: append([]attribute.KeyValue{attribute.String(attrOperationName, known.name)}, s.provider...),
 	}
 	var answer *responseObserver
+	var unread string // why the request body is not read, when it is not
 	if s.bodies && known.bodies {
-		if observer := newRequestObserver(request.Header.Get("Content-Type")); observer != nil {
+		observer, skipped := newRequestObserver(request.Header.Get("Content-Type"), request.Header.Get("Content-Encoding"))
+		if observer != nil {
 			exchange.RequestObserver = observer
 		}
+		unread = skipped
 		exchange.Response = func(response *http.Response) pipeline.BodyObserver {
 			answer = newResponseObserver(began, response)
 			return answer
 		}
 	}
 	exchange.Done = func(ctx context.Context, result relay.Result) {
-		s.record(ctx, known, answer, result)
+		s.record(ctx, known, answer, unread, result)
 	}
 	return exchange
 }
 
 // record writes the metrics of a call and names its span after the model
 // that answered.
-func (s *Server) record(ctx context.Context, known *operation, answer *responseObserver, result relay.Result) {
+func (s *Server) record(ctx context.Context, known *operation, answer *responseObserver, unread string, result relay.Result) {
 	// the client may be gone: its context must not drop the measurement
 	recordCtx := context.WithoutCancel(ctx)
 	attributes := append([]attribute.KeyValue{attribute.String(attrOperationName, known.name)}, s.provider...)
 	var read summary
+	skipped := func(body, reason string) {
+		s.skipped.Add(recordCtx, 1, metric.WithAttributes(
+			attribute.String(attrOperationName, known.name), attribute.String("body", body), attribute.String("reason", reason)))
+	}
+	if unread != "" && result.RequestBytes > 0 {
+		skipped("request", unread)
+	}
 	if answer != nil {
 		read = answer.summary()
-		if answer.skipped != "" {
-			s.skipped.Add(recordCtx, 1, metric.WithAttributes(
-				attribute.String(attrOperationName, known.name), attribute.String("reason", answer.skipped)))
+		for _, reason := range answer.skips() {
+			skipped("response", reason)
 		}
 	}
 	// The model the server names, never the one the client asked for: a

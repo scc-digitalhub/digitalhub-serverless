@@ -110,6 +110,13 @@ func (m *Mock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	// The list of models is what a gateway asks again and again to know that
+	// the server is ready. Like the health route, it is not a request of a
+	// test: it is not counted, and it does not replace the last one recorded.
+	if r.Method == http.MethodGet && strings.HasSuffix(path, "/models") {
+		m.list(w, r)
+		return
+	}
 	m.requests.Add(1)
 	m.mu.Lock()
 	m.lastHeaders = r.Header.Clone()
@@ -127,12 +134,6 @@ func (m *Mock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
-	case r.Method == http.MethodGet && strings.HasSuffix(path, "/models"):
-		models := make([]map[string]any, len(m.Models))
-		for index, model := range m.Models {
-			models[index] = map[string]any{"id": model, "object": "model", "created": 1700000000, "owned_by": "mock"}
-		}
-		writeJSON(w, r, http.StatusOK, map[string]any{"object": "list", "data": models})
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/chat/completions"):
 		m.generate(w, r, "chat")
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/completions"):
@@ -159,6 +160,15 @@ func (m *Mock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"mock": "unknown endpoint", "method": r.Method, "path": r.URL.Path, "query": r.URL.RawQuery, "body_bytes": len(body),
 		})
 	}
+}
+
+// list answers with the models the mock serves.
+func (m *Mock) list(w http.ResponseWriter, r *http.Request) {
+	models := make([]map[string]any, len(m.Models))
+	for index, model := range m.Models {
+		models[index] = map[string]any{"id": model, "object": "model", "created": 1700000000, "owned_by": "mock"}
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"object": "list", "data": models})
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, value any) {

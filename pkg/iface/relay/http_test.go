@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -372,21 +373,233 @@ func TestAnUpgradedConnectionIsRelayed(t *testing.T) {
 		}
 	}
 
-	// a shutdown does not wait for ever for a connection that stays open
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	// A shutdown waits for a connection that stays open, as it waits for a
+	// request, and not for ever: when its time is over the connection is cut.
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 	defer cancel()
 	began := time.Now()
-	s.relay.Shutdown(ctx)                                 // nolint: errcheck
-	conn.SetReadDeadline(time.Now().Add(2 * time.Second)) // nolint: errcheck
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.relay.Shutdown(ctx) }()
+	// while the shutdown waits, the session goes on
+	time.Sleep(150 * time.Millisecond)
+	conn.WriteMessage(websocket.TextMessage, []byte("still here")) // nolint: errcheck
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))          // nolint: errcheck
+	if _, message, err := conn.ReadMessage(); err != nil || string(message) != "echo: still here" {
+		t.Errorf("During the shutdown: %q, %v", message, err)
+	}
 	if _, _, err := conn.ReadMessage(); err == nil {
 		t.Error("The connection is still open after the shutdown")
 	}
-	if elapsed := time.Since(began); elapsed > 1500*time.Millisecond {
-		t.Errorf("The connection was cut after %s", elapsed)
+	if err := <-stopped; err == nil {
+		t.Error("A shutdown that cut a connection says it went well")
+	}
+	if elapsed := time.Since(began); elapsed < 350*time.Millisecond || elapsed > 1500*time.Millisecond {
+		t.Errorf("The connection was cut after %s of a shutdown of 400 ms", elapsed)
 	}
 	span := attributesOf(t, s.spans)
 	if span["http.response.status_code"] != "101" {
 		t.Errorf("Span: %v", span)
+	}
+}
+
+func TestAShutdownEndsWhenTheLastUpgradedConnectionDoes(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	s := relayTo(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.ReadMessage() // nolint: errcheck
+	}), nil)
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(s.URL, "http")+"/session", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	began := time.Now()
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.relay.Shutdown(ctx) }()
+	time.Sleep(100 * time.Millisecond)
+	conn.Close()
+	select {
+	case err := <-stopped:
+		if err != nil || time.Since(began) > 2*time.Second {
+			t.Errorf("The shutdown ended with %v after %s", err, time.Since(began))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("The shutdown goes on after the last connection ended")
+	}
+}
+
+func TestAnUpgradeThatCannotBeCarriedOutIsTheGatewaysError(t *testing.T) {
+	// the client asks for a WebSocket, and the workload switches to something else
+	s := relayTo(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buffered, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n") // nolint: errcheck
+		buffered.Flush()
+	}), nil)
+	request, _ := http.NewRequest(http.MethodGet, s.URL+"/v1/realtime", nil)
+	request.Header.Set("Connection", "Upgrade")
+	request.Header.Set("Upgrade", "websocket")
+	request.Header.Set("Sec-WebSocket-Version", "13")
+	request.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusBadGateway || response.Header.Get(core.GatewayErrorHeader) != "upstream" {
+		t.Errorf("The client got %d %q", response.StatusCode, response.Header.Get(core.GatewayErrorHeader))
+	}
+	span := attributesOf(t, s.spans)
+	if span["dh.gateway.error"] != "upstream" || span["http.response.status_code"] == "101" {
+		t.Errorf("Span: %v", span)
+	}
+}
+
+func TestABodyOverTheLimitIsTheClientsEvenAfterTheAnswerBegan(t *testing.T) {
+	// a workload that answers at once and gives back what it reads
+	s := relayTo(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NewResponseController(w).EnableFullDuplex() // nolint: errcheck
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		io.Copy(w, r.Body) // nolint: errcheck
+	}), func(options *HTTPOptions, _ *pipeline.Options) { options.MaxBodySize = 1024 })
+	reader, writer := io.Pipe()
+	go func() {
+		for range 4 {
+			writer.Write(make([]byte, 1000)) // nolint: errcheck
+			time.Sleep(20 * time.Millisecond)
+		}
+		writer.Close()
+	}()
+	response, err := http.Post(s.URL+"/echo", "application/octet-stream", reader)
+	if err == nil {
+		_, err = io.ReadAll(response.Body)
+		response.Body.Close()
+	}
+	if err == nil {
+		t.Error("The client was given a whole answer to a body that was cut")
+	}
+	// the workload is not blamed for it
+	span := attributesOf(t, s.spans)
+	if span["dh.gateway.error"] != "too_large" {
+		t.Errorf("Span: %v", span)
+	}
+}
+
+func TestAnInterfaceHearsOfEveryCallAlsoThoseRefused(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 2)
+	var mu sync.Mutex
+	var results []Result
+	s := relayTo(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-release
+	}), func(options *HTTPOptions, limits *pipeline.Options) {
+		limits.MaxInFlight, limits.QueueTimeout = 1, 50*time.Millisecond
+		options.Describe = func(*http.Request) Exchange {
+			return Exchange{Operation: "chat", Done: func(_ context.Context, result Result) {
+				mu.Lock()
+				results = append(results, result)
+				mu.Unlock()
+			}}
+		}
+	})
+	first := make(chan struct{})
+	go func() {
+		defer close(first)
+		if response, err := http.Get(s.URL + "/held"); err == nil {
+			response.Body.Close()
+		}
+	}()
+	<-entered
+	response, err := http.Get(s.URL + "/refused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	close(release)
+	<-first
+	mu.Lock()
+	defer mu.Unlock()
+	if response.StatusCode != http.StatusServiceUnavailable || len(results) != 2 {
+		t.Fatalf("Status %d, %d calls heard of", response.StatusCode, len(results))
+	}
+	// the refused one first: it never reached the workload
+	if refused := results[0]; refused.Status != 0 || !errors.Is(refused.Err, core.ErrBusy) || refused.Duration <= 0 {
+		t.Errorf("The refused call: %+v", refused)
+	}
+	if relayed := results[1]; relayed.Status != http.StatusOK || relayed.Err != nil {
+		t.Errorf("The relayed call: %+v", relayed)
+	}
+}
+
+func TestADefectOfAnInterfaceIsNotBlamedOnTheWorkload(t *testing.T) {
+	var logged syncedBuffer
+	s := relayTo(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("fine")) }), // nolint: errcheck
+		func(options *HTTPOptions, _ *pipeline.Options) {
+			options.Logger = slog.New(slog.NewTextHandler(&logged, nil))
+			options.Describe = func(*http.Request) Exchange {
+				return Exchange{Response: func(*http.Response) pipeline.BodyObserver { panic("a bug in the interface") }}
+			}
+		})
+	response, err := http.Get(s.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusInternalServerError || response.Header.Get(core.GatewayErrorHeader) != "" {
+		t.Errorf("The client got %d %q", response.StatusCode, response.Header.Get(core.GatewayErrorHeader))
+	}
+	if span := attributesOf(t, s.spans); span["dh.gateway.error"] == "upstream" || span["status"] != "Error" {
+		t.Errorf("Span: %v", span)
+	}
+	if text := logged.String(); !strings.Contains(text, "a bug in the interface") || !strings.Contains(text, "level=ERROR") {
+		t.Errorf("Log: %s", text)
+	}
+}
+
+// syncedBuffer is a buffer that a logger writes and a test reads.
+type syncedBuffer struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *syncedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.Write(p)
+}
+
+func (b *syncedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.String()
+}
+
+func TestAHeaderMeantForOneHopIsNotCarriedOn(t *testing.T) {
+	var seen http.Header
+	s := relayTo(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { seen = r.Header.Clone() }), nil)
+	request, _ := http.NewRequest(http.MethodGet, s.URL+"/", nil)
+	request.Header.Set("Connection", "X-Forwarded-Proto, x-forwarded-for, X-Hop")
+	request.Header.Set("X-Forwarded-Proto", "https")
+	request.Header.Set("X-Forwarded-For", "203.0.113.7")
+	request.Header.Set("X-Forwarded-Host", "kept.example")
+	request.Header.Set("X-Hop", "1")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if seen.Get("X-Forwarded-Proto") != "" || seen.Get("X-Hop") != "" || seen.Get("X-Forwarded-For") != "127.0.0.1" || seen.Get("X-Forwarded-Host") != "kept.example" {
+		t.Errorf("The workload saw %v", seen)
 	}
 }
 

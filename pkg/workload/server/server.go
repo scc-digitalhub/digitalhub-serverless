@@ -19,9 +19,12 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
@@ -163,6 +166,9 @@ type Server struct {
 	client    *http.Client
 	conn      *grpc.ClientConn
 	checks    []check
+	// dial says whether an external server is there: connect, unless a test
+	// puts something else in its place
+	dial func(ctx context.Context) error
 
 	firstReady chan struct{}
 	startErr   chan error
@@ -255,16 +261,29 @@ func New(opts Options) (*Server, error) {
 		if target.network == "unix" {
 			name = "unix://" + target.address
 		}
+		// A server that is still loading refuses connections for a while.
+		// With the defaults of gRPC the wait between two attempts grows to
+		// two minutes, and the gateway would be that late in seeing the
+		// server: it is kept near the period of the checks, which also
+		// start an attempt at once when one fails.
 		conn, err := grpc.NewClient(name,
 			grpc.WithTransportCredentials(insecure.NewCredentials()),
 			grpc.WithNoProxy(),
 			grpc.WithDisableServiceConfig(),
+			grpc.WithConnectParams(grpc.ConnectParams{
+				Backoff: backoff.Config{
+					BaseDelay: 100 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2,
+					MaxDelay: min(max(opts.Readiness.Period, 200*time.Millisecond), 2*time.Second),
+				},
+				MinConnectTimeout: 5 * time.Second,
+			}),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("workload.grpc: %w", err)
 		}
 		s.conn = conn
 	}
+	s.dial = s.connect
 	var err error
 	if s.checks, err = s.newChecks(); err != nil {
 		s.closeConnections()
@@ -360,11 +379,16 @@ func (s *Server) Start(ctx context.Context) error {
 func (s *Server) Close(ctx context.Context) error {
 	s.stopOnce.Do(func() { close(s.stop) })
 	s.mu.Lock()
-	started, process := s.started, s.process
+	started := s.started
 	s.mu.Unlock()
 	if started {
 		<-s.finished
 	}
+	// Read once the loop that starts the server has ended: a server it
+	// started while this was called is stopped too.
+	s.mu.Lock()
+	process := s.process
+	s.mu.Unlock()
 	if process != nil {
 		grace := stopGrace
 		if deadline, bounded := ctx.Deadline(); bounded {
@@ -412,15 +436,19 @@ func (s *Server) stopping() bool {
 func (s *Server) run() {
 	defer close(s.finished)
 	var (
-		backoff   supervisor.Backoff
+		restarts  supervisor.Backoff
 		everReady bool
-		deadline  <-chan time.Time
-		began     = time.Now()
+		// until when the server has to be ready for the first time; zero
+		// for no bound
+		deadline time.Time
+		expired  <-chan time.Time
+		began    = time.Now()
 	)
 	if s.opts.InitTimeout > 0 {
+		deadline = began.Add(s.opts.InitTimeout)
 		timer := time.NewTimer(s.opts.InitTimeout)
 		defer timer.Stop()
-		deadline = timer.C
+		expired = timer.C
 	}
 	failStart := func(err error) {
 		select {
@@ -428,17 +456,28 @@ func (s *Server) run() {
 		default:
 		}
 	}
+	notReady := func() {
+		s.mu.Lock()
+		detail := s.detail
+		s.mu.Unlock()
+		failStart(&NotReadyError{After: time.Since(began).Round(time.Millisecond), Detail: detail})
+	}
 	for {
+		// asked to stop while the last server was going, or between two
+		if s.stopping() {
+			return
+		}
 		var process *supervisor.Process
 		if s.Managed() {
 			started, err := supervisor.Start(supervisor.Spec{Argv: s.opts.Command, Env: s.opts.Env})
 			if err != nil {
-				if !everReady && backoff.Failures() == 0 {
+				if !everReady && restarts.Failures() == 0 {
 					// a command that cannot be run is a mistake in the
 					// configuration: trying again does not help
 					failStart(fmt.Errorf("starting the server: %w", err))
 					return
 				}
+				s.setReady(false, "the server could not be started again: "+err.Error())
 				s.opts.Logger.Error("the server could not be started again", "error", err.Error())
 			} else {
 				process = started
@@ -453,20 +492,21 @@ func (s *Server) run() {
 			life := s.serve(process, &everReady, deadline)
 			switch life {
 			case lifeStopped:
-				return
+				return // Close stops the server
 			case lifeExpired:
-				s.mu.Lock()
-				detail := s.detail
-				s.mu.Unlock()
-				failStart(&NotReadyError{After: time.Since(began).Round(time.Millisecond), Detail: detail})
-				return
+				notReady()
+				return // and so it does here, when the gateway gives up
 			case lifeServed:
 				// a server that came back to ready is a restart that worked
-				backoff.Reset()
+				restarts.Reset()
 			}
 			if process == nil {
 				return // an external server has no exit to act on
 			}
+			// What the server started and left behind goes with it: a
+			// worker that outlives its parent still holds the port and the
+			// memory that the next server needs.
+			process.Stop(0)
 			exitCode, _ := process.ExitCode()
 			s.setReady(false, fmt.Sprintf("the server exited with status %d", exitCode))
 			s.opts.Logger.Error("the server exited", "exit_code", exitCode, "was_ready", life == lifeServed)
@@ -480,23 +520,34 @@ func (s *Server) run() {
 				}
 				return
 			}
-			state := Failed
-			if !everReady {
-				state = Pending
-			}
+			state := s.unready(everReady)
 			detail := fmt.Sprintf("the server exited with status %d and is started again", exitCode)
 			s.gate(GateStarted, state, detail)
 			s.gate(GateInitialized, state, detail)
+			if s.opts.Readiness.Warmup != nil {
+				s.gate(GateWarm, Pending, "")
+			}
 		}
 
-		delay := backoff.Next()
-		if backoff.Failures() > maxFailedRestarts && s.opts.OnRestartsExhausted != nil {
+		delay := restarts.Next()
+		if restarts.Failures() > maxFailedRestarts && s.opts.OnRestartsExhausted != nil {
 			s.opts.OnRestartsExhausted()
 		}
+		wait := time.NewTimer(delay)
 		select {
 		case <-s.stop:
+			wait.Stop()
 			return
-		case <-time.After(delay):
+		case <-expired:
+			// the time to become ready passed between two starts
+			wait.Stop()
+			if !everReady {
+				notReady()
+				return
+			}
+			expired = nil
+			<-wait.C
+		case <-wait.C:
 		}
 	}
 }
@@ -516,9 +567,9 @@ const (
 )
 
 // serve checks the server until it exits, for a managed one, or until the
-// gateway stops. deadline, when it fires before the server was ever ready,
-// ends the wait.
-func (s *Server) serve(process *supervisor.Process, everReady *bool, deadline <-chan time.Time) life {
+// gateway stops. Until the server was ready for the first time, deadline
+// bounds everything that is asked of it, the warm-up request included.
+func (s *Server) serve(process *supervisor.Process, everReady *bool, deadline time.Time) life {
 	// the context of everything asked of this life of the server
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -534,6 +585,21 @@ func (s *Server) serve(process *supervisor.Process, everReady *bool, deadline <-
 		}
 		cancel()
 	}()
+	// the same, bounded by the time the server has to become ready
+	starting, expired := ctx, (<-chan struct{})(nil)
+	if !*everReady && !deadline.IsZero() {
+		var release context.CancelFunc
+		starting, release = context.WithDeadline(ctx, deadline)
+		defer release()
+		expired = starting.Done()
+	}
+	// asking is what a check or the warm-up request runs under
+	asking := func() context.Context {
+		if *everReady {
+			return ctx
+		}
+		return starting
+	}
 
 	var (
 		readiness   = s.opts.Readiness
@@ -541,24 +607,35 @@ func (s *Server) serve(process *supervisor.Process, everReady *bool, deadline <-
 		initialized bool             // the checks passed in this life
 		warm        = readiness.Warmup == nil
 		served      bool // ready at least once in this life
-		failures    int
+		failures    int  // checks that failed in a row
+		unreachable int  // connections that failed in a row
 		tick        = time.NewTimer(0)
 	)
 	defer tick.Stop()
 	if !connected {
-		s.gate(GateStarted, Pending, "connecting to "+s.dialled().String())
+		s.gate(GateStarted, s.unready(*everReady), "connecting to "+s.dialled().String())
 	}
 	if !warm {
 		s.gate(GateWarm, Pending, "")
 	}
+	// end says why this life is over, once something of it was cancelled
 	end := func() life {
-		if s.stopping() {
+		gone := false
+		select {
+		case <-exited:
+			gone = true
+		default:
+		}
+		switch {
+		case s.stopping():
 			return lifeStopped
-		}
-		if served {
+		case gone && served:
 			return lifeServed
+		case gone:
+			return lifeFailed
+		default:
+			return lifeExpired
 		}
-		return lifeFailed
 	}
 	for {
 		select {
@@ -566,36 +643,53 @@ func (s *Server) serve(process *supervisor.Process, everReady *bool, deadline <-
 			return lifeStopped
 		case <-exited:
 			return end()
-		case <-deadline:
+		case <-expired:
 			if !*everReady {
-				return lifeExpired
+				return end()
 			}
-			deadline = nil
+			expired = nil
 			continue
 		case <-tick.C:
 		}
+		// whichever of them the select took, a deadline that passed ends the wait
+		if asking().Err() != nil {
+			return end()
+		}
 		tick.Reset(readiness.Period)
+		// an attempt to connect now, in place of one that gRPC put off
+		if s.conn != nil && s.conn.GetState() == connectivity.TransientFailure {
+			s.conn.ResetConnectBackoff()
+		}
 
 		// an external server: is anything listening at all
 		if process == nil {
-			err := s.connect(ctx)
-			if ctx.Err() != nil {
+			err := s.dial(asking())
+			if asking().Err() != nil {
 				return end()
 			}
+			if err != nil {
+				unreachable++
+			} else {
+				unreachable = 0
+			}
 			switch {
-			case err != nil && connected:
-				// It went away: its container restarts. What it had loaded
-				// is gone with it.
+			case err != nil && connected && (refused(err) || unreachable >= readiness.FailureThreshold):
+				// It went away: its container restarts, and what it had
+				// loaded is gone with it. A connection that is refused says
+				// so at once; one that only takes too long, as with a
+				// server under load, says so when it goes on.
 				connected, initialized, warm = false, false, readiness.Warmup == nil
 				failures = 0
 				detail := "the connection to " + s.dialled().String() + " was lost: " + err.Error()
 				s.setReady(false, detail)
-				s.gate(GateStarted, Failed, detail)
-				s.gate(GateInitialized, Failed, detail)
+				s.gate(GateStarted, s.unready(*everReady), detail)
+				s.gate(GateInitialized, s.unready(*everReady), detail)
 				if !warm {
 					s.gate(GateWarm, Pending, "")
 				}
 				continue
+			case err != nil && connected:
+				continue // not yet taken for gone
 			case err != nil:
 				detail := "connecting to " + s.dialled().String() + ": " + err.Error()
 				s.setReady(false, detail)
@@ -604,11 +698,14 @@ func (s *Server) serve(process *supervisor.Process, everReady *bool, deadline <-
 			case !connected:
 				connected = true
 				s.gate(GateStarted, Passed, "connected to "+s.dialled().String())
+				if s.conn != nil {
+					s.conn.ResetConnectBackoff()
+				}
 			}
 		}
 
-		detail := s.check(ctx)
-		if ctx.Err() != nil {
+		detail := s.check(asking())
+		if asking().Err() != nil {
 			return end()
 		}
 		if detail != "" {
@@ -630,8 +727,10 @@ func (s *Server) serve(process *supervisor.Process, everReady *bool, deadline <-
 		s.gate(GateInitialized, Passed, "")
 
 		if !warm {
-			detail := s.warmup(ctx)
-			if ctx.Err() != nil {
+			detail := s.warmup(asking())
+			if asking().Err() != nil {
+				// what it was waiting for, for the error that says so
+				s.setReady(false, "the warm-up request was not answered in time")
 				return end()
 			}
 			if detail != "" {
@@ -646,9 +745,16 @@ func (s *Server) serve(process *supervisor.Process, everReady *bool, deadline <-
 		served = true
 		if !*everReady {
 			*everReady = true
+			expired = nil
 			close(s.firstReady)
 		}
 	}
+}
+
+// refused reports whether a connection failed because nothing listens: the
+// port is closed, or the socket is not there.
+func refused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT)
 }
 
 // unready is the state of a gate that does not pass: pending while the

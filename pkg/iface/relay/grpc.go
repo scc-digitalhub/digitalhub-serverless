@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -55,12 +56,16 @@ type GRPCOptions struct {
 type GRPCCall struct {
 	// Attributes are added to the span.
 	Attributes []attribute.KeyValue
-	// First is shown the first message the client sends, before it is
-	// relayed: its first bytes or, with Whole, all of it. It returns
-	// attributes for the span, and an error, with a gRPC status, to refuse
-	// the call in place of the workload. The message is relayed as it came.
+	// First is shown the first message the client sends, before the call is
+	// opened on the workload: its first bytes or, with Whole, all of it. It
+	// returns attributes for the span, and an error, with a gRPC status, to
+	// refuse the call in place of the workload, which then hears nothing of
+	// it. The message is relayed as it came. First must not keep the bytes.
 	First func(message []byte) ([]attribute.KeyValue, error)
 	Whole bool
+	// Limit bounds the message that is shown whole: a larger one is refused
+	// with RESOURCE_EXHAUSTED. Zero means no bound.
+	Limit int
 }
 
 // GRPC is a running gRPC relay. Every call, of any service, is relayed to
@@ -71,6 +76,9 @@ type GRPC struct {
 	opts     GRPCOptions
 	server   *grpc.Server
 	listener net.Listener
+	// cutting is set when a shutdown stops waiting and closes the
+	// connections: the calls that end then were not cancelled by a client
+	cutting atomic.Bool
 }
 
 // NewGRPC returns a relay that is not listening yet.
@@ -131,6 +139,7 @@ func (g *GRPC) Shutdown(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		g.opts.Logger.Warn("interface did not shut down in time, closing its connections", "kind", g.opts.Kind, "name", g.opts.Name)
+		g.cutting.Store(true)
 		g.server.Stop()
 		return ctx.Err()
 	}
@@ -193,12 +202,24 @@ func (c metadataCarrier) Keys() []string {
 	return keys
 }
 
+// perConnection are the headers of a call that belong to one of its two
+// connections and are written anew for the other: how the message is framed
+// and compressed there, how long the call may take, which is carried as the
+// deadline, and who the client program is.
+var perConnection = map[string]bool{
+	"content-type": true, "user-agent": true, "te": true,
+	"grpc-timeout": true, "grpc-encoding": true, "grpc-accept-encoding": true, "grpc-message-type": true,
+	"grpc-status": true, "grpc-message": true,
+}
+
 // forwarded returns the metadata of a call as it goes to the workload:
 // everything the client sent, less what belongs to one HTTP/2 connection.
+// The other grpc- keys are metadata like any other, tracing and retry
+// information among them.
 func forwarded(incoming metadata.MD) metadata.MD {
 	outgoing := make(metadata.MD, len(incoming))
 	for key, values := range incoming {
-		if key == "" || key[0] == ':' || key == "content-type" || key == "user-agent" || key == "te" || strings.HasPrefix(key, "grpc-") {
+		if key == "" || key[0] == ':' || perConnection[key] {
 			continue
 		}
 		outgoing[key] = values
@@ -259,7 +280,7 @@ func (g *GRPC) handle(_ any, downstream grpc.ServerStream) error {
 	if err == nil {
 		return answer
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) && !g.cutting.Load() {
 		return status.Error(codes.Canceled, "the client cancelled the call")
 	}
 	// the gateway answers for itself
@@ -287,40 +308,74 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 			options = append(options, grpc.CallContentSubtype(subtype))
 		}
 	}
+	// the workload sees the authority the client named, as it sees the Host
+	// of an HTTP request
+	if authority := incoming.Get(":authority"); len(authority) > 0 && authority[0] != "" {
+		options = append(options, grpc.CallAuthority(authority[0]))
+	}
+
+	// An interface that reads the first message does so before the workload
+	// is asked: a call it refuses is one the workload never hears of.
+	var (
+		pending  *frame // the first message, read and not yet relayed
+		finished bool   // the client ended its side without a message
+	)
+	if described.First != nil {
+		message := &frame{}
+		switch err := downstream.RecvMsg(message); {
+		case errors.Is(err, io.EOF):
+			finished = true
+		case err != nil:
+			return g.ended(ctx, downstream, connectivity.Ready, true, err, answer)
+		default:
+			size := message.payload.Len()
+			if sent != nil {
+				sent.Add(size)
+			}
+			if described.Whole && described.Limit > 0 && size > described.Limit {
+				message.payload.Free()
+				*answer = status.Errorf(codes.ResourceExhausted, "the message is %d bytes, more than the %d that are read to check it", size, described.Limit)
+				return codes.ResourceExhausted, nil
+			}
+			attributes, err := described.First(shown(message.payload, described.Whole))
+			trace.SpanFromContext(ctx).SetAttributes(attributes...)
+			if err != nil {
+				message.payload.Free()
+				*answer = err
+				return status.Code(err), nil
+			}
+			pending = message
+		}
+	}
+
 	conn := g.opts.Upstream.Conn()
 	upstream, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, method, options...)
 	if err != nil {
+		if pending != nil {
+			pending.payload.Free()
+		}
 		return g.ended(ctx, downstream, conn.GetState(), false, err, answer)
 	}
 
 	// requests: from the client to the workload
 	requests := make(chan error, 1)
 	go func() {
-		first := true
+		message := pending
 		for {
-			message := &frame{}
-			if err := downstream.RecvMsg(message); err != nil {
-				requests <- err // io.EOF when the client has sent everything
-				return
-			}
-			if sent != nil {
-				sent.Add(message.payload.Len())
-			}
-			if first && described.First != nil {
-				shown := make([]byte, min(message.payload.Len(), headBytes))
-				if described.Whole {
-					shown = make([]byte, message.payload.Len())
-				}
-				message.payload.CopyTo(shown)
-				attributes, err := described.First(shown)
-				trace.SpanFromContext(ctx).SetAttributes(attributes...)
-				if err != nil {
-					message.payload.Free()
-					requests <- refusal{err}
+			if message == nil {
+				if finished {
+					requests <- io.EOF
 					return
 				}
+				message = &frame{}
+				if err := downstream.RecvMsg(message); err != nil {
+					requests <- err // io.EOF when the client has sent everything
+					return
+				}
+				if sent != nil {
+					sent.Add(message.payload.Len())
+				}
 			}
-			first = false
 			if err := upstream.SendMsg(message); err != nil {
 				if message.payload != nil {
 					message.payload.Free()
@@ -330,11 +385,19 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 				requests <- nil
 				return
 			}
+			message = nil
 		}
 	}()
 
-	// answers: from the workload to the client
-	answers := make(chan error, 1)
+	// answers: from the workload to the client. What ends them is either the
+	// end of the call at the workload, with its status, or the client, to
+	// whom nothing more can be sent.
+	type end struct {
+		err error
+		// ended: the call at the workload is over, and its trailers are there
+		ended bool
+	}
+	answers := make(chan end, 1)
 	headers := make(chan bool, 1)
 	go func() {
 		// the head of the answer goes to the client when the workload
@@ -343,14 +406,14 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 		headers <- err == nil && head != nil
 		if err == nil && head != nil {
 			if err := downstream.SendHeader(head); err != nil {
-				answers <- err
+				answers <- end{err: err}
 				return
 			}
 		}
 		for {
 			message := &frame{}
 			if err := upstream.RecvMsg(message); err != nil {
-				answers <- err // io.EOF when the workload ended the call well
+				answers <- end{err: err, ended: true} // io.EOF when the workload ended the call well
 				return
 			}
 			if received != nil {
@@ -360,7 +423,7 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 				if message.payload != nil {
 					message.payload.Free()
 				}
-				answers <- err
+				answers <- end{err: err}
 				return
 			}
 		}
@@ -369,25 +432,26 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 	for {
 		select {
 		case err := <-requests:
-			switch refused := err.(type) {
-			case nil:
-			case refusal:
-				// the interface refused the call before the workload saw it
-				*answer = refused.err
-				return status.Code(refused.err), nil
+			switch {
+			case err == nil:
+			case errors.Is(err, io.EOF):
+				upstream.CloseSend() // nolint: errcheck
 			default:
-				if errors.Is(err, io.EOF) {
-					upstream.CloseSend() // nolint: errcheck
-				} else {
-					// the client went away, or broke the protocol: the
-					// workload is told to stop
-					cancel()
-				}
+				// the client went away, or broke the protocol: the
+				// workload is told to stop
+				cancel()
 			}
 			requests = nil
-		case err := <-answers:
+		case last := <-answers:
+			if !last.ended {
+				// The client could not be sent the answer: it is gone, or
+				// its deadline passed. The call at the workload is still
+				// open, and is cancelled when this returns; its trailers are
+				// not there to read.
+				return g.ended(ctx, downstream, connectivity.Ready, true, last.err, answer)
+			}
 			downstream.SetTrailer(upstream.Trailer())
-			if errors.Is(err, io.EOF) {
+			if errors.Is(last.err, io.EOF) {
 				return codes.OK, nil
 			}
 			gotHeaders := false
@@ -395,15 +459,26 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 			case gotHeaders = <-headers:
 			default:
 			}
-			return g.ended(ctx, downstream, conn.GetState(), gotHeaders, err, answer)
+			return g.ended(ctx, downstream, conn.GetState(), gotHeaders, last.err, answer)
 		}
 	}
 }
 
-// refusal is the error with which an interface refuses a call.
-type refusal struct{ err error }
-
-func (r refusal) Error() string { return r.err.Error() }
+// shown returns what an interface is shown of a message: all of it, or its
+// first bytes. The bytes are those of the message when it came in one piece,
+// and a copy otherwise; they are not to be kept.
+func shown(payload mem.BufferSlice, whole bool) []byte {
+	size := payload.Len()
+	if !whole {
+		size = min(size, headBytes)
+	}
+	if len(payload) > 0 && payload[0].Len() >= size {
+		return payload[0].ReadOnlyData()[:size]
+	}
+	copied := make([]byte, size)
+	payload.CopyTo(copied)
+	return copied
+}
 
 // ended names the end of a call that did not end well: an answer of the
 // workload, which is relayed as it is, or a failure of the gateway to reach
@@ -420,6 +495,9 @@ func (g *GRPC) ended(ctx context.Context, downstream grpc.ServerStream, state co
 		return errors.Is(ctx.Err(), context.DeadlineExceeded) || (bounded && !now.Before(deadline))
 	}
 	switch {
+	case g.cutting.Load() && clientCtx.Err() != nil:
+		// the gateway closed the connection when it stopped waiting
+		return codes.Unavailable, core.ErrShutdown
 	case passed(clientCtx):
 		// the deadline of the client itself: not a failure of the gateway
 		*answer = status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error())

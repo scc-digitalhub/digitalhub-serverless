@@ -9,7 +9,7 @@ the gateway.
 
 | File | |
 |---|---|
-| [pod.yaml](pod.yaml) | the pod and its Service, with the gateway as a native sidecar and the probes on its health port |
+| [pod.yaml](pod.yaml) | the pod and its Service, with the gateway as a native sidecar and the probes on its health port. It has no `startupProbe` for the gateway: as a native sidecar the gateway must be started before the engine is, and its `/startup` waits for the engine. The manifest has not been applied to a cluster yet |
 | [dh-gateway.yaml](dh-gateway.yaml) | the configuration: a `server` workload without a `command` |
 | [dh-gateway-socket.yaml](dh-gateway-socket.yaml) | the same over a Unix socket |
 | [run.sh](run.sh), [Dockerfile](Dockerfile) | a test of it with two containers |

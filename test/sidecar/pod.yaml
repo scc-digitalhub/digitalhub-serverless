@@ -20,8 +20,12 @@ spec:
       ports:
         - {name: api, containerPort: 8080}
         - {name: health, containerPort: 8082}
-      # the readiness of the pod is the gateway's, which follows the engine's
-      startupProbe: {httpGet: {path: /startup, port: health}, periodSeconds: 2, failureThreshold: 300}
+      # The readiness of the pod is the gateway's, which follows the engine's.
+      # There is no startupProbe here, on purpose: Kubernetes starts the main
+      # containers only once the startup probe of a native sidecar has
+      # passed, and /startup of the gateway passes only once the engine is
+      # ready. The engine would never be started. The gateway is live as soon
+      # as it runs, and a slow engine keeps the pod not ready, not restarted.
       readinessProbe: {httpGet: {path: /ready, port: health}, periodSeconds: 5}
       livenessProbe: {httpGet: {path: /live, port: health}, periodSeconds: 10}
       volumeMounts:

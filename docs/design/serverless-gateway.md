@@ -531,7 +531,16 @@ Content capture as implemented (`pkg/pipeline/content.go`):
 - **Event path**: the body of the event and the answer of the workload, or the first
   chunks of a streamed answer, when the span is recorded. **Stream path**: an observer
   that keeps the first bytes as they pass, next to those of the interface. It holds at
-  most the limit, whatever the size of the body.
+  most the limit, whatever the size of the body, and it is made for every call: whether
+  a span is recorded is not known when the body begins, so a call that is not sampled
+  costs the copy of at most the limit too.
+- **gRPC.** The messages of a relayed call are counted and not kept, whatever format
+  the client names for them. With `translate` the call is a REST request to the
+  workload: its JSON and the JSON of the answer are kept, tensor data included up to
+  the limit, and tensors sent as bytes after the JSON are counted.
+- **Size of the spans.** At the largest limit, 1 MiB, a batch of spans can pass what a
+  collector accepts in one request (4 MiB by default over gRPC), and the whole batch is
+  then lost. The limit is to be raised with the collector in mind.
 - **Headers are not captured**, on either path, so credentials are in no span whatever
   this is set to.
 
@@ -703,7 +712,19 @@ As implemented in phase 5 (`pkg/iface/relay`, used by the three interfaces):
   interface. There is no setting for it.
 - **Both directions at once.** A workload may answer while it still reads the request.
   The relay reads and writes at the same time, also over HTTP/1.1, where a server of Go
-  does not by default. Request trailers are relayed.
+  does not by default. Request trailers are relayed. A body that passes `maxBodySize`
+  after the workload has begun to answer is still the client's error (`too_large`): the
+  answer is cut, and the workload is not blamed for it.
+- **Upgrades.** A connection is counted as upgraded when the gateway has taken the
+  connection of the client over, not when the workload answered 101: an upgrade that
+  cannot be carried out, such as a switch to another protocol than was asked for, is
+  answered 502 with `upstream`. On a stop, upgraded connections are waited for like
+  requests, until `drainTimeout`, and cut then (section 6.8).
+- **Hop headers.** A header that the client names in `Connection` is not carried on,
+  the `Forwarded` and `X-Forwarded-*` ones included.
+- **A defect of the gateway is not the workload's failure.** A panic in the code of an
+  interface while a request is relayed is logged with its stack and answered 500
+  without `X-DH-Gateway-Error`; it is not reported as `upstream`.
 - **A gRPC status without a message** is the head of the answer and its end at once. It
   is not flushed ahead of the end, as every other head is: a client would see a stream
   that ends without a status.
@@ -711,22 +732,50 @@ As implemented in phase 5 (`pkg/iface/relay`, used by the three interfaces):
   not decode, so every method of every service is relayed, as the bytes it came in.
   Metadata passes in both directions, binary values included; the deadline of the
   client is the deadline of the call to the workload; the status of the workload comes
-  back with its message and details. Two things are not carried over: the `user-agent`
-  of the client, which is that of the gateway, and compression, since a message that
-  the client compressed reaches the workload uncompressed over the loopback interface.
-  The limits on the size of a message are the workload's: the relay has none.
+  back with its message and details. The workload sees the `:authority` the client
+  named, as it sees the `Host` of an HTTP request, and the `grpc-` metadata that is not
+  of one connection (`grpc-trace-bin`, `grpc-previous-rpc-attempts`). What belongs to a
+  connection is written anew for the other: `content-type`, `te`, `grpc-timeout`, which
+  is carried as the deadline, `grpc-encoding` and `grpc-accept-encoding`, since a
+  message that the client compressed reaches the workload uncompressed over the
+  loopback interface, and the `user-agent`, which is that of the gateway. The limits on
+  the size of a message are the workload's: the relay has none.
+- **Reading the first message.** An interface that reads the first message of a call
+  (`openinference`, for the name and the version of the model and the `id` of the
+  request, which is the span attribute `dh.request.id`) is shown it before the call is
+  opened on the workload. A call it refuses, with `validate`, is one the workload never
+  hears of.
 - **Whose error it is.** An `UNAVAILABLE` without an answer from the workload, while
   the connection to it is not established, is the gateway's (`upstream`). A deadline
   that passed is the client's when the client set it, and then not an error of the
   gateway; it is the gateway's (`timeout`) when it is the `timeout` of the workload.
-  Both are read from the clock, since either side may notice first.
+  Both are read from the clock, since either side may notice first. A call that the
+  gateway cuts when it stops waiting at a shutdown is `shutdown`, not a client that
+  cancelled.
 - **`translate`** answers the whole service from the REST API of the workload:
   `ModelInfer`, and also liveness, readiness and metadata, which the gateway does not
   answer from its own configuration. The metadata of the call becomes headers of the
-  request, except binary values.
-- **`validate`** leaves a REST request that carries tensors as binary data after the
-  JSON (the binary data extension) to the workload: the gateway does not read that
-  form.
+  request, except binary values. The conversion of tensors is that of the event path,
+  with one difference. A `BYTES` tensor with an element that is not valid UTF-8, an
+  image for one, cannot be written in JSON. A function is given it in base64 with the
+  parameter `content_type: base64`, which is a convention of this gateway and of
+  MLServer; Triton and KServe would take the base64 text for the data. A server is
+  therefore sent such a tensor as bytes after the JSON, with the binary data extension
+  of the protocol (`Inference-Header-Content-Length`, `binary_data_size`), and is asked
+  for its outputs in the same form (`binary_data_output`). An answer with binary
+  outputs is turned into raw contents as it is, or into typed contents for a client
+  that sent typed contents. A server without the extension refuses the request in its
+  own words, which the client is given. A model name or version that is empty, `.` or
+  `..` is refused with `INVALID_ARGUMENT`: in a path it would name another route. An
+  answer over 512 MiB is refused with `RESOURCE_EXHAUSTED`.
+- **`validate`** checks what it can read and leaves the rest to the workload,
+  unchecked: a REST request that carries tensors as binary data after the JSON (the
+  binary data extension), a compressed REST request, and a tensor whose data are in
+  shared memory (`shared_memory_region`, an extension of Triton), over REST and gRPC.
+  Any client can send a request of the first two kinds, so `validate` is a help against
+  mistakes and not a guard. Over gRPC the message is decoded to be checked, which takes
+  several times its size: one over 512 MiB, the limit of a REST request, is refused
+  with `RESOURCE_EXHAUSTED`.
 
 #### 6.6.4 In-process (`tvm`)
 
@@ -866,7 +915,7 @@ waits on a model that is still loading.
 1. `readiness.httpGet`: the engine's own health route answers 2xx.
 2. `readiness.models`: `GET /v1/models` answers 200 and lists every given name. Core puts
    there the served model name and the names of the adapters. Without names the check
-   cannot say anything about models and is reported as `skipped`.
+   cannot say anything about models and is left out.
 
 `workload.warm`, when `readiness.warmup` is set, sends one real request once per workload
 start and requires a 2xx answer:
@@ -905,18 +954,35 @@ As implemented in phase 5 (`pkg/workload/server`):
 
 - `readiness.tcp: true` asks for a connection only, in place of the check of the
   protocol, and `readiness.grpc: true` asks over gRPC what is asked over HTTP by
-  default. A server that has gRPC only is asked over gRPC without it.
+  default. A server that has gRPC only is asked over gRPC without it. With an `openai`
+  interface, whose APIs are HTTP, `readiness.grpc` is refused at startup, as `httpGet`
+  and `models` are when they do not fit the server. A path of `httpGet` is asked as it
+  is written, with its query.
+- The connection to a gRPC server is tried again at about the period of the checks,
+  and at once when a check fails: with the defaults of gRPC the wait between two
+  attempts grows to two minutes, and a server that listens late would be seen that
+  late, by the checks and by the relay alike.
 - The warm-up request carries the header `X-DH-Warmup: 1`. An answer that is not 2xx
   leaves the gate pending, and the request is sent again at the next period: an engine
   that answers 503 while it loads is waited for.
 - An external server that can no longer be connected to is taken to have restarted:
-  `workload.started` fails, and the warm-up request is sent again when it is back.
-- `initTimeout` bounds the first wait for the server. When it passes the gateway exits
-  with 126, and the log has the check that did not pass.
+  `workload.started` fails, and the warm-up request is sent again when it is back. A
+  connection that is refused says so at once. One that only takes too long, as with a
+  server under load, does when `failureThreshold` of them failed in a row: a warm-up
+  request may cost an inference.
+- `initTimeout` bounds the first wait for the server, all of it: the checks, the
+  warm-up request, which is cancelled when the time is over, and the waits between
+  two starts with `restart: always`. When it passes the gateway exits with 126, and the
+  log has what did not pass.
 - A managed server that exits before it was ever ready ends the gateway with its own
   exit code (1 when that is 0), as one that exits later does. With `restart: always`
-  the gates fail while it is started again, and the gateway is not live after five
-  restarts in a row that did not bring it back.
+  the gates go back while it is started again, `workload.warm` included: to `pending`
+  for a gateway that was never ready, to `failed` for one that was. The gateway is not
+  live after five restarts in a row that did not bring it back.
+- What a managed server started goes with it. When the server has exited, the
+  processes left in its group are killed before it is started again or the gateway
+  exits: a worker that outlives its parent holds the port and the memory that the next
+  server needs. A stop that comes while the server is being started stops it too.
 
 **How it is exposed**
 
@@ -1035,6 +1101,25 @@ OpenTelemetry Go module carries for generative AI:
   though it is measured at the server side of the call.
 - `/realtime` is relayed as an upgraded connection, whose frames the gateway does not
   read: the duration of the session is recorded, the count of messages is not.
+- The time to the first token of a stream is taken at its first event that carries
+  output: an event whose type ends with `delta`, or a chunk with a text that is not
+  empty, a tool call or audio. Events that only say the answer has begun
+  (`response.created`, a chunk with the role alone) do not count. A stream in which
+  nothing is recognised as output is timed at its first event.
+- A `null` in a request leaves its attribute unset.
+- An event of a stream that is longer than 256 KiB, as the last event of a response
+  that repeats the whole of it, is not held: its usage, model and id are read as its
+  pieces pass.
+- `dh.gateway.observe.skipped` has the attributes `body` (`request` or `response`) and
+  `reason`: `compressed`, or `split_event` for a stream with an event in several data
+  lines, which are read one by one.
+- A call the gateway refuses before relaying it, for lack of capacity or because it is
+  stopping, is in `gen_ai.server.request.duration` with its `error.type`, like one that
+  failed later.
+- The model in the metrics is the one the server names. This bounds the series only if
+  the server names its own model, and not the one a client asked for: llama.cpp's
+  server does, and its check asks for a made-up name to see it. An engine that repeats
+  the name of the client would need a bound in the gateway, which there is not.
 - Content capture (`OTEL_TRACING_CONTENT`, section 6.5) records the bodies as they
   are, cut at the limit: the request as the client wrote it, and the answer or the
   first events of a stream. The structured form of the conventions
@@ -1361,7 +1446,9 @@ Service start:
 Service stop (signal):
 
 1. Mark not ready; interfaces stop accepting new work.
-2. Wait for in-flight calls, bounded by `drainTimeout` (default 20 s).
+2. Wait for in-flight calls, bounded by `drainTimeout` (default 20 s). An upgraded
+   connection that an interface relays, such as a `/realtime` session, is a call in
+   flight: it is waited for, and cut when the time is over.
 3. Stop managed workloads (`stop` frame or SIGTERM; SIGKILL after 5 s).
 4. Flush telemetry (2 s). Exit.
 
@@ -1907,6 +1994,14 @@ and 2 left them.
       ([test/openinference/mlserver](../../test/openinference/mlserver/run.sh)); the
       custom container is the scripted engine of the sidecar test. **Open: vLLM**, which
       needs a GPU host, and the run under Core on a cluster.
+
+The phase was reviewed on 2026-12-24 ([phase5-review.md](phase5-review.md)), and what
+the review found is corrected: the stop and the restart of a managed server, what
+`initTimeout` bounds, the reconnection over gRPC, upgrades that fail and upgraded
+connections at a stop, `BYTES` tensors that are not text with `translate`, the pod
+manifest of the sidecar, and the smaller defects of telemetry and validation. Sections
+6.5, 6.6.3, 6.6.7, 6.7.1 and 6.8 say what the code does now, where the review found the
+two apart.
 
 What is left of the design of this phase, and not done: the count of messages of
 `/realtime`, which comes with the frame relay of `websocket` in phase 6, and a route

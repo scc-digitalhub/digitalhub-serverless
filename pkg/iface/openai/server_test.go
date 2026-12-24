@@ -5,6 +5,7 @@ package openai
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -546,7 +547,27 @@ func TestACompressedAnswerIsRelayedAndNotRead(t *testing.T) {
 	if span["gen_ai.request.model"] != "mock-model" || span["gen_ai.response.model"] != "" || span["gen_ai.usage.output_tokens"] != "" {
 		t.Errorf("Span: %v", span)
 	}
-	if got := s.points("dh.gateway.observe.skipped"); got["gen_ai.operation.name=chat,reason=compressed"] != "1" {
+	if got := s.points("dh.gateway.observe.skipped"); got["body=response,gen_ai.operation.name=chat,reason=compressed"] != "1" {
+		t.Errorf("Skipped: %v", got)
+	}
+}
+
+func TestACompressedRequestIsRelayedAndCountedAsNotRead(t *testing.T) {
+	s := serve(t, nil)
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	json.NewEncoder(writer).Encode(chat("mock-model", false, false, "hi")) // nolint: errcheck
+	writer.Close()
+	// the mock does not decompress: what matters is what the gateway does with it
+	status, _, _ := post(t, s.URL+"/v1/chat/completions", compressed.Bytes(), "Content-Encoding", "gzip")
+	span := s.span()
+	if status != 400 || span["gen_ai.request.model"] != "" {
+		t.Errorf("Got %d, span %v", status, span)
+	}
+	if stats := s.mock.Stats(); stats.LastBodyBytes != int64(compressed.Len()) {
+		t.Errorf("The server received %d bytes of the %d sent", stats.LastBodyBytes, compressed.Len())
+	}
+	if got := s.points("dh.gateway.observe.skipped"); got["body=request,gen_ai.operation.name=chat,reason=compressed"] != "1" {
 		t.Errorf("Skipped: %v", got)
 	}
 }

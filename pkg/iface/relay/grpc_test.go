@@ -396,7 +396,8 @@ func TestAnInterfaceReadsTheFirstMessage(t *testing.T) {
 		t.Errorf("Got %v; the interface was shown %v bytes", err, shown.Load())
 	}
 
-	// a call the interface refuses never reaches the workload
+	// a call the interface refuses never reaches the workload: not its
+	// message, and not the call either
 	calls := s.echo.calls.Load()
 	_, _, _, err = invoke(s.conn, context.Background(), "/test.Echo/Unary", []byte("refuse this"))
 	if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "the tensor has the wrong shape" {
@@ -404,11 +405,7 @@ func TestAnInterfaceReadsTheFirstMessage(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	if s.echo.calls.Load() != calls {
-		// the call is opened on the workload before the first message is
-		// read; what matters is that the message did not arrive
-		if seen := s.echo.metadata.Load(); seen == nil {
-			t.Error("No metadata")
-		}
+		t.Error("The workload was asked about a call the interface refused")
 	}
 	span = attributesOf(t, s.spans)
 	if span["rpc.grpc.status_code"] != "3" || span["dh.gateway.error"] != "" {
@@ -471,6 +468,83 @@ func TestTheMessagesOfACallAreCountedNotKept(t *testing.T) {
 	size := fmt.Sprint(len(message))
 	if span["dh.request.body.size"] != size || span["dh.response.body.size"] != size ||
 		span["dh.request.body.omitted"] != "binary" || span["dh.response.body.omitted"] != "binary" || span["dh.request.body"] != "" {
+		t.Errorf("Span: %v", span)
+	}
+}
+
+func TestAMessageShownWholeHasALimit(t *testing.T) {
+	var shownBytes atomic.Int64
+	s := relayGRPC(t, func(options *GRPCOptions, _ *pipeline.Options) {
+		options.Describe = func(string) GRPCCall {
+			return GRPCCall{Whole: true, Limit: 1 << 20, First: func(message []byte) ([]attribute.KeyValue, error) {
+				shownBytes.Store(int64(len(message)))
+				return nil, nil
+			}}
+		}
+	})
+	calls := s.echo.calls.Load()
+	_, _, _, err := invoke(s.conn, context.Background(), "/test.Echo/Unary", make([]byte, 1<<20+1))
+	if status.Code(err) != codes.ResourceExhausted || shownBytes.Load() != 0 || s.echo.calls.Load() != calls {
+		t.Errorf("Over the limit: %v, %d bytes shown, %d calls", err, shownBytes.Load(), s.echo.calls.Load()-calls)
+	}
+	if _, _, _, err := invoke(s.conn, context.Background(), "/test.Echo/Unary", make([]byte, 1<<20)); err != nil || shownBytes.Load() != 1<<20 {
+		t.Errorf("At the limit: %v, %d bytes shown", err, shownBytes.Load())
+	}
+	// a client that ends its side without a message is relayed as such
+	stream, err := s.conn.NewStream(context.Background(), &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, "/test.Echo/Stream", grpc.ForceCodecV2(frameCodec{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream.CloseSend() // nolint: errcheck
+	if err := stream.RecvMsg(&frame{}); !errors.Is(err, io.EOF) {
+		t.Errorf("A call without a message ended with %v", err)
+	}
+}
+
+func TestTheWorkloadSeesTheAuthorityAndTheMetadataOfTheClient(t *testing.T) {
+	s := relayGRPC(t, nil)
+	named, err := grpc.NewClient("passthrough:///"+s.relay.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithAuthority("models.example:9000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer named.Close()
+	ctx := metadata.AppendToOutgoingContext(context.Background(), "grpc-trace-bin", "\x00\x01\x02", "grpc-previous-rpc-attempts", "2", "x-custom", "v")
+	if _, _, _, err := invoke(named, ctx, "/test.Echo/Unary", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	seen := s.echo.metadata.Load().(metadata.MD)
+	if fmt.Sprint(seen.Get(":authority")) != "[models.example:9000]" {
+		t.Errorf("Authority at the workload: %v", seen.Get(":authority"))
+	}
+	if fmt.Sprint(seen.Get("grpc-trace-bin")) != "[\x00\x01\x02]" || fmt.Sprint(seen.Get("grpc-previous-rpc-attempts")) != "[2]" || fmt.Sprint(seen.Get("x-custom")) != "[v]" {
+		t.Errorf("Metadata at the workload: %v", seen)
+	}
+	// what belongs to a connection is that of the gateway's, once
+	if len(seen.Get("grpc-accept-encoding")) > 1 || len(seen.Get("content-type")) != 1 {
+		t.Errorf("Headers of the connection at the workload: %v", seen)
+	}
+}
+
+func TestAShutdownThatCutsACallIsNotAClientThatCancelled(t *testing.T) {
+	s := relayGRPC(t, nil)
+	failed := make(chan error, 1)
+	var trailer metadata.MD
+	go func() {
+		_, _, got, err := invoke(s.conn, context.Background(), "/test.Echo/Slow", []byte("x"))
+		trailer = got
+		failed <- err
+	}()
+	for s.echo.calls.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	s.relay.Shutdown(ctx) // nolint: errcheck
+	if err := <-failed; status.Code(err) != codes.Unavailable {
+		t.Errorf("The client got %v with %v", err, trailer)
+	}
+	span := attributesOf(t, s.spans)
+	if span["dh.gateway.error"] != "shutdown" {
 		t.Errorf("Span: %v", span)
 	}
 }

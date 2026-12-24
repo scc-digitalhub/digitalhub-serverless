@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -209,7 +210,14 @@ func writeGatewayError(w http.ResponseWriter, statusCode int, reason, _ string) 
 // names the call, and the model it is about. An unknown path has no
 // template: its call is named by the method alone.
 func route(path string) (template, model, version string) {
+	// The path as it was written: a name with an escaped slash is one name.
 	path = strings.TrimSuffix(path, "/")
+	name := func(segment string) string {
+		if unescaped, err := url.PathUnescape(segment); err == nil {
+			return unescaped
+		}
+		return segment
+	}
 	switch path {
 	case "/v2", "/v2/health/live", "/v2/health/ready":
 		return path, "", ""
@@ -219,11 +227,11 @@ func route(path string) (template, model, version string) {
 		return "", "", ""
 	}
 	parts := strings.Split(rest, "/")
-	model = parts[0]
+	model = name(parts[0])
 	template = "/v2/models/{model}"
 	parts = parts[1:]
 	if len(parts) >= 2 && parts[0] == "versions" {
-		version = parts[1]
+		version = name(parts[1])
 		template += "/versions/{version}"
 		parts = parts[2:]
 	}
@@ -252,7 +260,7 @@ func modelAttributes(model, version string) []attribute.KeyValue {
 
 // describeREST says what the gateway knows of a REST request.
 func (p *PassThrough) describeREST(request *http.Request) relay.Exchange {
-	template, model, version := route(request.URL.Path)
+	template, model, version := route(request.URL.EscapedPath())
 	exchange := relay.Exchange{Attributes: modelAttributes(model, version)}
 	if template != "" {
 		exchange.Operation = request.Method + " " + template
@@ -263,12 +271,21 @@ func (p *PassThrough) describeREST(request *http.Request) relay.Exchange {
 	return exchange
 }
 
+// sharedMemory is the parameter of a tensor whose data are in a region of
+// memory that client and server share (an extension of Triton): the request
+// carries none of them.
+const sharedMemory = "shared_memory_region"
+
 // checkREST validates the tensors of an inference request, as the event
-// path does, and puts the body back for the relay. A request it cannot
-// read, because it carries tensors as binary data after the JSON, is left to
-// the workload.
+// path does, and puts the body back for the relay. What it cannot read is
+// left to the workload, unchecked: a request with tensors as binary data
+// after the JSON, a compressed one, and a tensor whose data are in shared
+// memory.
 func checkREST(request *http.Request) *relay.Refusal {
-	if request.Header.Get("Inference-Header-Content-Length") != "" {
+	if request.Header.Get(binaryHeader) != "" {
+		return nil
+	}
+	if encoding := request.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
 		return nil
 	}
 	refuse := func(statusCode int, message string) *relay.Refusal {
@@ -291,6 +308,9 @@ func checkREST(request *http.Request) *relay.Refusal {
 	}
 	for index := range inferRequest.Inputs {
 		input := &inferRequest.Inputs[index]
+		if _, shared := input.Parameters[sharedMemory]; shared {
+			continue
+		}
 		if err := checkInputTensor(input); err != nil {
 			return refuse(http.StatusBadRequest, fmt.Sprintf("input[%d] %q: %v", index, input.Name, err))
 		}
@@ -311,24 +331,59 @@ func (p *PassThrough) describeGRPC(method string) relay.GRPCCall {
 	if !modelMethods[method] {
 		return relay.GRPCCall{}
 	}
-	if p.configuration.Validate && method == pb.GRPCInferenceService_ModelInfer_FullMethodName {
-		return relay.GRPCCall{Whole: true, First: func(message []byte) ([]attribute.KeyValue, error) {
-			fields := leadingStrings(message, 2)
+	infer := method == pb.GRPCInferenceService_ModelInfer_FullMethodName
+	// what the gateway reads of every such call, from the start of its message
+	read := func(message []byte) []attribute.KeyValue {
+		fields := leadingStrings(message, 3)
+		attributes := modelAttributes(fields[0], fields[1])
+		// the third field is the id of an inference, and of nothing else
+		if infer && fields[2] != "" {
+			attributes = append(attributes, attribute.String("dh.request.id", fields[2]))
+		}
+		return attributes
+	}
+	if p.configuration.Validate && infer {
+		// The message is decoded to be checked, which takes several times
+		// its size in memory: it has the limit of a request over REST.
+		return relay.GRPCCall{Whole: true, Limit: maxCheckedBody, First: func(message []byte) ([]attribute.KeyValue, error) {
+			attributes := read(message)
 			request := &pb.ModelInferRequest{}
 			if err := proto.Unmarshal(message, request); err != nil {
-				return modelAttributes(fields[0], fields[1]), status.Error(codes.InvalidArgument, "the request is not a ModelInferRequest")
+				return attributes, status.Error(codes.InvalidArgument, "the request is not a ModelInferRequest")
 			}
 			converter := &grpcInferenceServer{trigger: &openInference{configuration: p.configuration, logger: p.logger}}
-			if _, err := converter.convertGRPCToRESTRequest(request); err != nil {
-				return modelAttributes(fields[0], fields[1]), status.Error(codes.InvalidArgument, err.Error())
+			if _, err := converter.convertGRPCToRESTRequest(withoutSharedMemory(request)); err != nil {
+				return attributes, status.Error(codes.InvalidArgument, err.Error())
 			}
-			return modelAttributes(fields[0], fields[1]), nil
+			return attributes, nil
 		}}
 	}
-	return relay.GRPCCall{First: func(message []byte) ([]attribute.KeyValue, error) {
-		fields := leadingStrings(message, 2)
-		return modelAttributes(fields[0], fields[1]), nil
-	}}
+	return relay.GRPCCall{First: func(message []byte) ([]attribute.KeyValue, error) { return read(message), nil }}
+}
+
+// withoutSharedMemory returns the request with the inputs that can be
+// checked: not those whose data are in shared memory, which carry none. The
+// raw contents of a request are those of its other inputs, in their order.
+func withoutSharedMemory(request *pb.ModelInferRequest) *pb.ModelInferRequest {
+	shared := false
+	for _, input := range request.GetInputs() {
+		if _, is := input.GetParameters()[sharedMemory]; is {
+			shared = true
+		}
+	}
+	if !shared {
+		return request
+	}
+	checked := &pb.ModelInferRequest{
+		ModelName: request.GetModelName(), ModelVersion: request.GetModelVersion(), Id: request.GetId(),
+		Parameters: request.GetParameters(), Outputs: request.GetOutputs(), RawInputContents: request.GetRawInputContents(),
+	}
+	for _, input := range request.GetInputs() {
+		if _, is := input.GetParameters()[sharedMemory]; !is {
+			checked.Inputs = append(checked.Inputs, input)
+		}
+	}
+	return checked
 }
 
 // leadingStrings reads the string fields numbered 1 to count at the start

@@ -116,6 +116,11 @@ func (c *Capture) Write(p []byte) {
 func (c *Capture) Add(bytes int) {
 	c.mu.Lock()
 	c.size += int64(bytes)
+	// what is counted without being shown is not kept, whatever its content
+	// type says it could have been
+	if c.omitted == "" {
+		c.omitted = omittedBinary
+	}
 	c.mu.Unlock()
 }
 

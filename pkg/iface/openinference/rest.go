@@ -132,6 +132,24 @@ type RESTInferInputTensor struct {
 	Data       any            `json:"data"`
 }
 
+// MarshalJSON writes a tensor whose data follow the JSON as bytes (the
+// binary data extension) without a data field, as the extension has it.
+// Every other tensor is written with its data, null included.
+func (t RESTInferInputTensor) MarshalJSON() ([]byte, error) {
+	if t.Data == nil {
+		if _, binary := t.Parameters["binary_data_size"]; binary {
+			return json.Marshal(struct {
+				Name       string         `json:"name"`
+				Shape      []int64        `json:"shape"`
+				Datatype   string         `json:"datatype"`
+				Parameters map[string]any `json:"parameters"`
+			}{t.Name, t.Shape, t.Datatype, t.Parameters})
+		}
+	}
+	type plain RESTInferInputTensor
+	return json.Marshal(plain(t))
+}
+
 type RESTInferOutputTensor struct {
 	Name       string         `json:"name"`
 	Shape      []int64        `json:"shape,omitzero"`

@@ -138,10 +138,13 @@ func (p *Process) Signal(sig syscall.Signal) {
 }
 
 // Stop asks the process group to terminate, waits for the process up to
-// grace, then kills the group. It returns when the process has exited.
+// grace, then kills the group. It returns when the process has exited. A
+// process that has exited already may have left others in its group, which
+// are killed too.
 func (p *Process) Stop(grace time.Duration) {
 	select {
 	case <-p.done:
+		p.Signal(syscall.SIGKILL)
 		return
 	default:
 	}

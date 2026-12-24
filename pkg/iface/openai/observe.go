@@ -49,9 +49,13 @@ type requestObserver struct {
 	temperature *float64
 }
 
-// newRequestObserver returns nil for a body that is neither JSON nor a form.
-func newRequestObserver(contentType string) *requestObserver {
-	observer := &requestObserver{}
+// newRequestObserver returns nil for a body that is not read: one that is
+// neither JSON nor a form or, with skipped saying so, one that is compressed.
+func newRequestObserver(contentType, contentEncoding string) (observer *requestObserver, skipped string) {
+	if contentEncoding != "" && !strings.EqualFold(contentEncoding, "identity") {
+		return nil, skippedCompressed
+	}
+	observer = &requestObserver{}
 	mediaType, _, _ := mime.ParseMediaType(contentType)
 	switch {
 	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
@@ -59,13 +63,21 @@ func newRequestObserver(contentType string) *requestObserver {
 	case mediaType == "multipart/form-data":
 		observer.form = newFormScanner(contentType, "model", func(value string) { observer.model = value })
 		if observer.form == nil {
-			return nil
+			return nil, ""
 		}
 	default:
-		return nil
+		return nil, ""
 	}
-	return observer
+	return observer, ""
 }
+
+// Why a body, or a part of it, was not read: the values of the reason of
+// dh.gateway.observe.skipped.
+const (
+	skippedCompressed = "compressed"
+	// an event of a stream with several data lines, which are read one by one
+	skippedSplitEvent = "split_event"
+)
 
 // Write implements pipeline.BodyObserver. The body is read by the connection
 // to the workload, which is another goroutine than the one that asks for the
@@ -81,6 +93,10 @@ func (o *requestObserver) Write(p []byte) {
 }
 
 func (o *requestObserver) value(path string, raw []byte) {
+	// a null says nothing, and is not the zero of its type
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return
+	}
 	switch path {
 	case "model":
 		json.Unmarshal(raw, &o.model) // nolint: errcheck
@@ -160,8 +176,13 @@ type responseObserver struct {
 	// skipped is why the body is not read, or empty.
 	skipped string
 
-	firstByte    time.Duration
-	firstData    time.Duration // of a stream: its first event
+	firstByte time.Duration
+	// of a stream: its first event, and the first one that carries output.
+	// Before that one, an engine may send what says only that it has begun.
+	firstData   time.Duration
+	firstOutput time.Duration
+	// the scanner of a line of the stream that is too long to keep
+	long         *jsonScanner
 	events       int
 	id, model    string
 	reasons      []string
@@ -182,13 +203,13 @@ func newResponseObserver(began time.Time, response *http.Response) *responseObse
 	// A compressed body is relayed as it is, and reading it would mean
 	// decompressing a copy.
 	if encoding := response.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
-		observer.skipped = "compressed"
+		observer.skipped = skippedCompressed
 		return observer
 	}
 	mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	switch {
 	case mediaType == "text/event-stream":
-		observer.sse = &sseScanner{data: observer.event}
+		observer.sse = &sseScanner{data: observer.event, long: observer.longEvent}
 	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
 		observer.json = newJSONScanner(observer.value, "id", "model", "usage", "choices.[].finish_reason")
 	}
@@ -244,13 +265,86 @@ func containsAny(data []byte, marks [][]byte) bool {
 	return false
 }
 
+// What says that an event of a stream carries output: an event of the
+// responses API, or of another typed stream, whose type ends with "delta",
+// or a chunk of a chat or of a completion with a text that is not empty, a
+// call of a tool, or audio.
+var (
+	deltaEvent  = []byte(`.delta"`)
+	outputTexts = [][]byte{[]byte(`"content":"`), []byte(`"content": "`), []byte(`"text":"`), []byte(`"text": "`),
+		[]byte(`"reasoning_content":"`), []byte(`"reasoning_content": "`), []byte(`"reasoning":"`), []byte(`"reasoning": "`),
+		[]byte(`"refusal":"`), []byte(`"refusal": "`)}
+	outputOthers = [][]byte{[]byte(`"tool_calls":[{`), []byte(`"tool_calls": [{`), []byte(`"function_call":{`), []byte(`"audio":{`), []byte(`"audio": {`)}
+)
+
+// carriesOutput reports whether the data of an event has something the
+// model generated, as opposed to an event that only says the answer began.
+func carriesOutput(data []byte) bool {
+	if bytes.Contains(data, deltaEvent) || containsAny(data, outputOthers) {
+		return true
+	}
+	for _, mark := range outputTexts {
+		for rest := data; ; {
+			at := bytes.Index(rest, mark)
+			if at < 0 {
+				break
+			}
+			rest = rest[at+len(mark):]
+			// a text that is not the empty one
+			if len(rest) > 0 && rest[0] != '"' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// noteEvent takes the time of an event of a stream.
+func (o *responseObserver) noteEvent(data []byte) {
+	if o.firstData == 0 {
+		o.firstData = max(o.now().Sub(o.began), 1)
+	}
+	if o.firstOutput == 0 && carriesOutput(data) {
+		o.firstOutput = max(o.now().Sub(o.began), 1)
+	}
+}
+
+// longEvent takes, piece by piece, the data of an event that is too long to
+// keep: the last event of a response, which repeats the whole of it. Its
+// usage, its model and its id are read as the pieces pass.
+func (o *responseObserver) longEvent(piece []byte, first, last bool) {
+	if first {
+		o.noteEvent(piece)
+		o.events++
+		o.long = newJSONScanner(o.longValue, "id", "model", "usage", "response.id", "response.model", "response.usage")
+	}
+	if o.long != nil {
+		o.long.Write(piece)
+	}
+	if last {
+		o.long = nil
+	}
+}
+
+func (o *responseObserver) longValue(path string, raw []byte) {
+	switch strings.TrimPrefix(path, "response.") {
+	case "id":
+		json.Unmarshal(raw, &o.id) // nolint: errcheck
+	case "model":
+		json.Unmarshal(raw, &o.model) // nolint: errcheck
+	case "usage":
+		var counted usage
+		if json.Unmarshal(raw, &counted) == nil {
+			o.count(&counted)
+		}
+	}
+}
+
 // event takes the data of an event of a stream. The first one is decoded,
 // for the id and the model; after it only the events that carry a usage or
 // the reason a choice ended, which a search of the bytes finds.
 func (o *responseObserver) event(data []byte) {
-	if o.firstData == 0 {
-		o.firstData = max(o.now().Sub(o.began), 1)
-	}
+	o.noteEvent(data)
 	if len(data) == 0 || data[0] != '{' {
 		return // [DONE], or not JSON
 	}
@@ -321,8 +415,8 @@ func (o *responseObserver) Attributes() []attribute.KeyValue {
 	// when the answer began: the first event of a stream, or the first byte
 	// of a body that is neither a stream nor JSON, as generated audio is
 	switch {
-	case o.sse != nil && o.firstData > 0:
-		attributes = append(attributes, attribute.Float64(attrFirstChunk, o.firstData.Seconds()))
+	case o.sse != nil && o.first() > 0:
+		attributes = append(attributes, attribute.Float64(attrFirstChunk, o.first().Seconds()))
 	case o.sse == nil && o.json == nil && o.skipped == "" && o.firstByte > 0 && o.answered:
 		attributes = append(attributes, attribute.Float64(attrFirstChunk, o.firstByte.Seconds()))
 	}
@@ -340,11 +434,34 @@ type summary struct {
 	hasOutput bool
 }
 
+// first is when the answer of a stream began: at its first event with
+// output or, for a stream in which none was recognised, at its first event.
+func (o *responseObserver) first() time.Duration {
+	if o.firstOutput > 0 {
+		return o.firstOutput
+	}
+	return o.firstData
+}
+
+// skips returns why parts of the body were not read.
+func (o *responseObserver) skips() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var reasons []string
+	if o.skipped != "" {
+		reasons = append(reasons, o.skipped)
+	}
+	if o.sse != nil && o.sse.split {
+		reasons = append(reasons, skippedSplitEvent)
+	}
+	return reasons
+}
+
 func (o *responseObserver) summary() summary {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return summary{
-		model: o.model, streamed: o.sse != nil, firstData: o.firstData,
+		model: o.model, streamed: o.sse != nil, firstData: o.first(),
 		input: o.input, output: o.output, hasInput: o.hasInput, hasOutput: o.hasOutput,
 	}
 }
