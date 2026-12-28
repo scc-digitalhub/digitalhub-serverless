@@ -91,3 +91,10 @@ def test_tasks_left_running_are_unwound_at_the_end(tmp_path):
     job = run_job("sample:job_leaves_a_task", tmp_path)
     assert job.wait(timeout=30) == 0, job.stdout.read().decode()
     assert (tmp_path / "output").read_text() == "background task unwound"
+
+
+def test_a_job_runs_what_the_function_sets_up_for_each_worker(tmp_path):
+    job = run_job("preloaded:job", tmp_path)
+    assert job.wait(timeout=30) == 0
+    assert (tmp_path / "output").read_text() == "1 1 %d %d" % (job.pid, job.pid)
+    assert run_job("preloaded:job", tmp_path, PRELOAD_AFTER_FORK_FAILS="1").wait(timeout=30) == 2

@@ -113,6 +113,12 @@ it an `http` interface in front of the server at that address.
 ## Python handler API
 
 - `init_context(context)` is optional and runs once in each worker process.
+- `after_fork(context)` is optional and runs once in each worker, after `init_context`
+  and before the worker takes its first event. It may be `async`. It is where a function
+  sets up what belongs to one worker; with `preload`, below, that is a different process
+  from the one `init_context` ran in. Without `preload` it follows `init_context` in the
+  same process, and a job runs it too: a function that has one works the same whatever
+  the setting.
 - `handler(context, event)` can be `def` or `async def`.
 - An `async def` handler must not block its event loop: no `time.sleep`, no long
   computation or inference called directly, no blocking client. While such code runs
@@ -141,6 +147,7 @@ def init_context(context):              # once, before the workers exist
 
 def after_fork(context):                # optional: in each worker, before it is ready
     context.session = open_connection() # what a fork does not carry over
+    numpy.random.seed()                 # each worker its own random numbers
 
 def handler(context, event):
     return context.model.predict(event.body)
@@ -163,8 +170,30 @@ What to know before turning it on:
   objects that are touched are copied little by little, since reading one updates its
   reference count. Large buffers, tensors and arrays stay shared; a model made of
   millions of small Python objects shares less.
+- Random numbers repeat across workers unless they are seeded in `after_fork`. A fork
+  copies the state of a generator with everything else: Python's `random` seeds itself
+  again in the copy, NumPy's global generator and those of most libraries do not. Two
+  workers then draw the same numbers, and a worker that replaces another starts the
+  sequence again. Seed in `after_fork`, as above.
+- What the function registers to run at exit (`atexit`), at import or in
+  `init_context`, runs once, in the process that loaded the function, when the gateway
+  stops. It does not run in the workers: what it releases, a temporary directory for
+  one, is shared by all of them, and the exit of one worker must not take it from the
+  others. A worker runs at its exit what it registered in `after_fork` or later. A
+  telemetry library that flushes at exit is therefore set up in `after_fork`, for each
+  worker.
+- A worker that ends is replaced, and what it was doing fails with 502, also when a
+  process that the worker started lives on. Such processes are ended when the gateway
+  stops, or when the process that holds the function does.
 - If the process that holds the function ends, its workers are ended with it and the
-  gateway starts over: the function is loaded again.
+  gateway starts over: the function is loaded again. A worker that cannot be forked,
+  for want of memory or of process ids, is asked for again after a while, and costs
+  neither the workers that run nor the loaded function.
+- The gateway needs a directory it can write to, for the socket on which it asks for
+  workers: the one `TMPDIR` names, or `/tmp`. A pod whose root file system is read-only
+  mounts an `emptyDir` there.
+- `preload` does nothing for a job, which is one process: the gateway says so in a
+  warning.
 
 | Object | Members |
 |---|---|

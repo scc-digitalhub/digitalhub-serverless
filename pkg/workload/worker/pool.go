@@ -6,6 +6,7 @@ package worker
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -38,6 +40,13 @@ type Options struct {
 	// holds in memory when it is loaded, a model as a rule, is then shared
 	// by the workers and not copied for each. Command does not apply; Env,
 	// Dir, Workers and Restart do.
+	//
+	// The process has a pipe as file descriptor 3, on which it says, in
+	// frames without a body, which worker it forked for which connection and
+	// how each ended: "forked" and "exited", with the "link" that the hello
+	// of the connection carried, the "pid", and the "status" or the "signal"
+	// the worker ended with. The connection alone does not say that a worker
+	// is gone: a process the worker started holds it open.
 	Preload func(socket string) []string
 	// Address is where an external worker listens: unix:///path or
 	// tcp://host:port. With it the pool starts no process: it connects, on
@@ -142,6 +151,10 @@ type Pool struct {
 	preloader   *supervisor.Process
 	preloadDir  string
 	preloadedAt string // the socket of the preloader that runs
+	// the workers asked of a preloader and not known to be gone, by the name
+	// of their connection; guarded by preloading
+	forks map[string]*forked
+	links atomic.Uint64 // what the names are made of
 
 	mu      sync.Mutex
 	procs   []*proc
@@ -182,24 +195,62 @@ func (c child) Ended() string { return fmt.Sprintf("exited with status %d", c.Ex
 
 // forked is a worker that the preloader forked for a connection. The gateway
 // did not start its process, and is not its parent: what it has of it is the
-// connection and, once the worker said it is ready, its process id.
+// connection, and what the preloader says of it, which is its process id and
+// how it ended.
 type forked struct {
 	conn net.Conn
-	// over is closed when the connection has been read to its end
-	over chan struct{}
-	pid  atomic.Int64
+	// name is what the gateway calls the connection in its hello: the
+	// preloader gives it back when it speaks of the worker made for it
+	name string
+	// from is the preloader that was asked for the worker
+	from *supervisor.Process
+	// over is closed when the worker is known to be gone: the preloader said
+	// so, or is gone itself, or nothing was heard for a while after the
+	// connection ended. The connection alone is not the sign of it: a
+	// process that the worker started holds it open.
+	over   chan struct{}
+	ending sync.Once
+	pid    atomic.Int64
+	// how the worker ended, set before over is closed
+	exitCode int
+	how      string
 }
 
 func (f *forked) Done() <-chan struct{} { return f.over }
 func (f *forked) Pid() int              { return int(f.pid.Load()) }
+func (f *forked) linkName() string      { return f.name }
 
-// ExitCode is not known: the worker is the preloader's child, which logs how
-// it ended. A worker that ended, and is not started again, ends the gateway
-// with this.
-func (f *forked) ExitCode() int { return 1 }
-func (f *forked) Ended() string { return "ended" }
+// end says that the worker is gone, and how. The first to say so is heard.
+func (f *forked) end(exitCode int, how string) {
+	f.ending.Do(func() {
+		f.exitCode, f.how = exitCode, how
+		close(f.over)
+	})
+}
 
-// announce takes the process id the worker gives when it is ready.
+// ExitCode is the status the preloader gave for the worker, as a shell has
+// it: 128 plus the signal for one that was killed. It is 1 when nothing was
+// said.
+func (f *forked) ExitCode() int {
+	select {
+	case <-f.over:
+		return f.exitCode
+	default:
+		return 1
+	}
+}
+
+func (f *forked) Ended() string {
+	select {
+	case <-f.over:
+		return f.how
+	default:
+		return "ended"
+	}
+}
+
+// announce takes the process id of the worker: from the preloader, as soon
+// as the worker is forked, and from the worker when it is ready.
 func (f *forked) announce(pid int) {
 	if pid > 1 && pid != os.Getpid() {
 		f.pid.Store(int64(pid))
@@ -216,6 +267,23 @@ func (f *forked) Kill() {
 }
 
 func (f *forked) Stop(time.Duration) { f.Kill() }
+
+// report is what a preloader says of one of its workers.
+type report struct {
+	T    string `json:"t"`
+	Link string `json:"link"`
+	PID  int    `json:"pid"`
+	// how the worker ended: one of the two, or neither when the preloader
+	// was not told
+	Status *int `json:"status"`
+	Signal *int `json:"signal"`
+}
+
+// The types of a report.
+const (
+	reportForked = "forked"
+	reportExited = "exited"
+)
 
 // connected is an external worker: all the gateway has of it is the
 // connection, and all it can end.
@@ -688,8 +756,11 @@ func (p *Pool) Start(ctx context.Context) error {
 		p.notify()
 		go p.reconnect(worker, 0)
 	} else {
-		for _, worker := range procs {
+		for index, worker := range procs {
 			if err := p.launch(worker); err != nil {
+				if initErr := p.initFailure(procs[:index]); initErr != nil {
+					return initErr
+				}
 				return fmt.Errorf("starting worker %d: %w", worker.id, err)
 			}
 		}
@@ -761,9 +832,43 @@ func (p *Pool) launch(worker *proc) error {
 	return nil
 }
 
+// initFailure looks for the reason why a worker could not be asked of the
+// preloader, among the workers that were. A function that cannot be loaded
+// ends the preloader, which tells the first worker why: the workers after it
+// find a process that is gone, and that is not what went wrong. The worker
+// that was told has a moment to hear it.
+func (p *Pool) initFailure(launched []*proc) *InitError {
+	if p.opts.Preload == nil {
+		return nil
+	}
+	patience := time.After(time.Second)
+	for _, worker := range launched {
+		p.mu.Lock()
+		initDone := worker.initDone
+		p.mu.Unlock()
+		select {
+		case <-initDone:
+			p.mu.Lock()
+			initErr := worker.initErr
+			p.mu.Unlock()
+			if initErr != nil {
+				return initErr
+			}
+		case <-patience:
+			return nil
+		}
+	}
+	return nil
+}
+
 // preloadDialTime bounds the wait for the preloader to listen: it does so
 // before it loads the function, as soon as its interpreter runs.
 const preloadDialTime = 30 * time.Second
+
+// exitReportGrace is how long the preloader has to say how a worker ended,
+// once the connection of the worker has: it is told of the exit at once, and
+// asks every second besides.
+const exitReportGrace = 2 * time.Second
 
 // fork asks the preloader for a worker: a connection to its socket, for
 // which it forks a copy of itself. The preloader is started when it does
@@ -781,7 +886,7 @@ func (p *Pool) fork(worker *proc) error {
 		select {
 		case <-process.Done():
 			exitCode, _ := process.ExitCode()
-			return fmt.Errorf("the process that loads the function exited with status %d before it listened", exitCode)
+			return fmt.Errorf("the process that loads the function exited with status %d", exitCode)
 		case <-p.stopped:
 			return errClosed
 		case <-time.After(10 * time.Millisecond):
@@ -790,12 +895,59 @@ func (p *Pool) fork(worker *proc) error {
 			return fmt.Errorf("the process that loads the function does not listen: %w", err)
 		}
 	}
-	other := &forked{conn: conn, over: make(chan struct{})}
-	if err := p.attach(worker, conn, other, other.over); err != nil {
+	other := &forked{
+		conn: conn, from: process, over: make(chan struct{}),
+		name: strconv.FormatUint(p.links.Add(1), 10),
+	}
+	// Known before the preloader hears its name: what is said of it finds
+	// it. And known before the preloader is looked at: one that exits from
+	// here on takes this worker along, in watchPreloader.
+	p.preloading.Lock()
+	if p.forks == nil {
+		p.forks = map[string]*forked{}
+	}
+	p.forks[other.name] = other
+	p.preloading.Unlock()
+	select {
+	case <-process.Done():
+		p.forget(other)
+		conn.Close()
+		exitCode, _ := process.ExitCode()
+		return fmt.Errorf("the process that loads the function exited with status %d", exitCode)
+	default:
+	}
+	readDone := make(chan struct{})
+	if err := p.attach(worker, conn, other, readDone); err != nil {
+		p.forget(other)
 		return err
 	}
+	go p.follow(other, readDone)
 	p.opts.Logger.Debug("worker asked of the preloader", "worker_id", worker.id)
 	return nil
+}
+
+// follow waits for a forked worker to be gone. The preloader says so. When
+// the connection ends first, which is what the exit of a worker brings about
+// as a rule, the preloader has a moment to say how the worker ended; a
+// worker of which nothing is said then is taken for gone, and made so.
+func (p *Pool) follow(other *forked, readDone <-chan struct{}) {
+	select {
+	case <-other.over:
+	case <-readDone:
+		select {
+		case <-other.over:
+		case <-time.After(exitReportGrace):
+			other.Kill()
+			other.end(1, "closed its connection")
+		}
+	}
+	p.forget(other)
+}
+
+func (p *Pool) forget(other *forked) {
+	p.preloading.Lock()
+	delete(p.forks, other.name)
+	p.preloading.Unlock()
 }
 
 // preload returns the preloader that runs, with its socket, and starts one
@@ -824,37 +976,97 @@ func (p *Pool) preload() (*supervisor.Process, string, error) {
 				os.Remove(dir)
 			}
 			if dir, err = os.MkdirTemp("/tmp", "dhgateway-"); err != nil {
-				return nil, "", err
+				return nil, "", fmt.Errorf("preload needs a directory it can write to, for the socket the workers are "+
+					"asked for on: the one TMPDIR names, or /tmp: %w", err)
 			}
 		}
 		p.preloadDir = dir
 	}
 	socket := filepath.Join(p.preloadDir, "preload.sock")
 	os.Remove(socket) // nolint: errcheck
-	process, err := supervisor.Start(supervisor.Spec{Argv: p.opts.Preload(socket), Env: p.opts.Env, Dir: p.opts.Dir})
+	reports, theirs, err := os.Pipe()
 	if err != nil {
+		return nil, "", err
+	}
+	process, err := supervisor.Start(supervisor.Spec{
+		Argv: p.opts.Preload(socket), Env: p.opts.Env, Dir: p.opts.Dir, ExtraFiles: []*os.File{theirs},
+	})
+	theirs.Close()
+	if err != nil {
+		reports.Close()
 		return nil, "", err
 	}
 	p.preloader, p.preloadedAt = process, socket
 	p.opts.Logger.Debug("preloader started", "pid", process.Pid())
-	go p.watchPreloader(process)
+	go p.hear(reports)
+	go p.watchPreloader(process, reports)
 	return process, socket, nil
+}
+
+// hear takes what a preloader says of its workers, until its pipe ends.
+func (p *Pool) hear(reports *os.File) {
+	reader := bufio.NewReader(reports)
+	for {
+		raw, _, err := readFrame(reader, MaxHeaderSize)
+		if err != nil {
+			return
+		}
+		said := report{}
+		if err := json.Unmarshal(raw, &said); err != nil {
+			continue
+		}
+		p.preloading.Lock()
+		other := p.forks[said.Link]
+		p.preloading.Unlock()
+		if other == nil {
+			continue // of a worker the gateway has given up already
+		}
+		switch said.T {
+		case reportForked:
+			other.announce(said.PID)
+		case reportExited:
+			switch {
+			case said.Signal != nil:
+				other.end(128+*said.Signal, fmt.Sprintf("was ended by signal %d", *said.Signal))
+			case said.Status != nil:
+				other.end(*said.Status, fmt.Sprintf("exited with status %d", *said.Status))
+			case said.PID == 0:
+				other.end(1, "could not be forked")
+			default:
+				other.end(1, "ended")
+			}
+		}
+	}
 }
 
 // watchPreloader waits for the preloader to exit. The workers it forked are
 // not its to take along, and would go on without anything to replace them:
 // they are ended with it, and the pool starts over, with a preloader that
 // loads the function again.
-func (p *Pool) watchPreloader(process *supervisor.Process) {
+func (p *Pool) watchPreloader(process *supervisor.Process, reports *os.File) {
 	<-process.Done()
 	select {
 	case <-p.stopped:
-		return
 	default:
+		exitCode, _ := process.ExitCode()
+		p.opts.Logger.Error("the process that holds the function for its workers exited", "exit_code", exitCode)
+		process.Stop(0) // what is left of its group: the workers
 	}
-	exitCode, _ := process.ExitCode()
-	p.opts.Logger.Error("the process that holds the function for its workers exited", "exit_code", exitCode)
-	process.Stop(0) // what is left of its group: the workers
+	// Nothing more is said of its workers: a process one of them left
+	// behind may hold the pipe open, as it may hold a connection. They are
+	// gone with the preloader, and none of them is waited for.
+	reports.Close()
+	p.preloading.Lock()
+	var left []*forked
+	for _, other := range p.forks {
+		if other.from == process {
+			left = append(left, other)
+		}
+	}
+	p.preloading.Unlock()
+	for _, other := range left {
+		other.end(1, "ended with the process it was forked from")
+	}
 }
 
 func (p *Pool) onStarted() {
@@ -871,6 +1083,9 @@ func (p *Pool) attach(worker *proc, conn net.Conn, other peer, readDone chan str
 	connection := &link{conn: conn, writing: make(chan struct{}, 1), kill: other.Kill, stall: p.opts.StallTimeout}
 	workerID := worker.id
 	hello := outFrame{T: frameHello, V: ProtocolVersion, WorkerID: &workerID, MaxFrame: p.opts.MaxFrameSize}
+	if named, is := other.(interface{ linkName() string }); is {
+		hello.Link = named.linkName()
+	}
 	greeting, greeted := context.WithTimeout(context.Background(), controlTimeout)
 	err := connection.send(greeting, hello, nil, nil)
 	greeted()
@@ -1641,8 +1856,11 @@ func (p *Pool) Close(ctx context.Context) error {
 	preloader, dir := p.preloader, p.preloadDir
 	p.preloading.Unlock()
 	if preloader != nil {
-		// its workers are gone, or go with its group
-		grace := time.Second
+		// Its workers are gone, or go with its group. It is asked to stop,
+		// and has the time of a worker to do so: what the function
+		// registered to run at the exit of the process that loaded it runs
+		// there, and nowhere else.
+		grace := p.opts.StopGrace
 		if deadline, bounded := ctx.Deadline(); bounded {
 			grace = min(grace, max(time.Until(deadline), 0))
 		}

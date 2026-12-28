@@ -46,10 +46,13 @@ var ErrFrame = errors.New("worker protocol: invalid frame")
 // outFrame is the header of the frames the gateway sends. A field left at its
 // zero value is omitted, except those of an event, which eventFrame sets.
 type outFrame struct {
-	T          string `json:"t"`
-	V          int    `json:"v,omitempty"`
-	WorkerID   *int   `json:"worker_id,omitempty"`
-	MaxFrame   int    `json:"max_frame,omitempty"`
+	T        string `json:"t"`
+	V        int    `json:"v,omitempty"`
+	WorkerID *int   `json:"worker_id,omitempty"`
+	MaxFrame int    `json:"max_frame,omitempty"`
+	// Link names the connection, in the hello of a worker that a preloader
+	// forks: the preloader gives the name back when it speaks of the worker
+	Link       string `json:"link,omitempty"`
 	ID         string `json:"id,omitempty"`
 	DeadlineMs *int64 `json:"deadline_ms,omitempty"`
 }

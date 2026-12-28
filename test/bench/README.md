@@ -370,7 +370,7 @@ Pass-through, against the server reached directly:
 | `openai-chat-image-5m-route` | – | 548 req/s, p50 7.23 ms, 1.81 CPU ms/req | reading the bodies: 0.10 CPU ms/req |
 | `pt-openinference-rest` | 7 745 req/s, p50 1.01 ms, p99 1.78 ms | 4 268 req/s, p50 1.87 ms, p99 2.73 ms, 0.74 CPU ms/req | p50 +0.86 ms |
 | `pt-openinference-grpc` | 6 946 req/s, p50 1.15 ms, p99 1.59 ms | 4 778 req/s, p50 1.66 ms, p99 2.66 ms, 0.58 CPU ms/req | p50 +0.51 ms |
-| `extproc-phases` | 29 023 exchanges/s, p50 0.26 ms, p99 0.61 ms | 12 479 exchanges/s, p50 0.60 ms, p99 1.07 ms, 0.23 CPU ms/exchange | p50 +0.34 ms for four phases |
+| `extproc-phases` | 28 094 exchanges/s, p50 0.26 ms, p99 0.65 ms | 12 479 exchanges/s, p50 0.60 ms, p99 1.07 ms, 0.23 CPU ms/exchange | p50 +0.34 ms for four phases |
 | `pt-websocket-echo` | 89 070 messages/s, p50 0.09 ms, p99 0.18 ms | 51 176 messages/s, p50 0.15 ms, p99 0.26 ms, 0.06 CPU ms/message | p50 +0.06 ms |
 
 - The two stream paths of phase 6 are new here. An `ext_proc` exchange is a stream that

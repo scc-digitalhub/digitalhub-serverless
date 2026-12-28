@@ -237,3 +237,24 @@ def test_exit_handlers_of_the_function_run_when_the_worker_stops(gateway, tmp_pa
         assert worker.stop()[0] == 0
         assert marker.read_text() == "exit handler ran"
         marker.unlink()
+
+
+@pytest.mark.parametrize("handler,concurrency", [("preloaded:handler", 1), ("preloaded:handler", 2), ("preloaded:async_handler", 1)])
+def test_after_fork_runs_in_a_worker_that_was_not_forked(gateway, handler, concurrency):
+    """A function is the same whether its workers are forked or not: what it
+    sets up for each worker is set up, after init_context."""
+    worker = gateway(handler, concurrency=concurrency)
+    worker.receive_until("ready")
+    worker.event("1")
+    seen = json.loads(worker.receive_until("response")[1])
+    assert (seen["init_context"], seen["after_fork"]) == (1, 1)
+    assert seen["forked_in"] == seen["loaded_in"] == worker.process.pid
+    assert worker.stop()[0] == 0
+
+
+@pytest.mark.parametrize("handler,concurrency", [("preloaded:handler", 1), ("preloaded:async_handler", 1)])
+def test_a_failing_after_fork_is_fatal(gateway, handler, concurrency):
+    worker = gateway(handler, concurrency=concurrency, PRELOAD_AFTER_FORK_FAILS="1")
+    header, _ = worker.receive_until("fatal")
+    assert "the worker could not be set up" in header["message"]
+    assert worker.process.wait(timeout=20) == 2

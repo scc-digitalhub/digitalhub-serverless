@@ -6,7 +6,10 @@ worker forked from it for each connection of the gateway."""
 
 import json
 import os
+import select
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -21,14 +24,52 @@ from test_worker_listen import Listening
 def preloading():
     started = []
 
-    def start(handler, concurrency=1, **environment):
-        instance = Listening(handler, concurrency=concurrency, arguments=["--preload"], **environment)
+    def start(handler, concurrency=1, report=False, **environment):
+        arguments, descriptors = ["--preload"], ()
+        if report:
+            # as the gateway starts it: with a pipe to say of its workers on
+            reports, theirs = os.pipe()
+            arguments, descriptors = arguments + ["--report-fd", str(theirs)], (theirs,)
+        instance = Listening(handler, concurrency=concurrency, arguments=arguments, pass_fds=descriptors, **environment)
+        if report:
+            os.close(theirs)
+            instance.reports = reports
         started.append(instance)
         return instance
 
     yield start
     for instance in started:
         instance.end()
+        if hasattr(instance, "reports"):
+            os.close(instance.reports)
+
+
+def said(holder, within=10):
+    """The next thing the process says of its workers."""
+    def read(count):
+        data = b""
+        while len(data) < count:
+            assert select.select([holder.reports], [], [], within)[0], "nothing was said in %s seconds" % within
+            chunk = os.read(holder.reports, count - len(data))
+            assert chunk, "the process closed its reports"
+            data += chunk
+        return data
+
+    header_length, body_length = struct.unpack(">II", read(8))
+    assert body_length == 0
+    return json.loads(read(header_length))
+
+
+def linked(holder, link, worker_id=0):
+    """A connection as the gateway makes it: with a name for the worker to
+    be spoken of by."""
+    connection = holder.connect(hello=False)
+    connection.send({"t": "hello", "v": 1, "worker_id": worker_id, "link": link})
+    return connection
+
+
+def gone(pid):
+    return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip() == ""
 
 
 def seen_by(connection, event_id="1"):
@@ -102,10 +143,131 @@ def test_a_worker_that_dies_is_reported_by_the_process_it_came_from(preloading):
     connection.event("1", "/exit")
     with pytest.raises(EOFError):
         connection.receive()
-    time.sleep(1.5)  # it asks after its workers once a second
+    time.sleep(1.5)  # it asks after its workers once a second, when it is not told
     holder.process.send_signal(signal.SIGTERM)
     output = holder.process.communicate(timeout=20)[0].decode()
     assert "exited with status 7" in output
+
+
+def test_the_process_says_which_workers_it_forked_and_how_each_ended(preloading):
+    holder = preloading("preloaded:handler", report=True)
+    first, second = linked(holder, "a"), linked(holder, "b", worker_id=1)
+    first.until_ready(), second.until_ready()
+    forked = [said(holder), said(holder)]
+    assert [(report["t"], report["link"]) for report in forked] == [("forked", "a"), ("forked", "b")]
+    assert [report["pid"] for report in forked] == [seen_by(first)["pid"], seen_by(second)["pid"]]
+
+    first.event("2", "/exit")
+    began = time.time()
+    assert said(holder) == {"t": "exited", "link": "a", "pid": forked[0]["pid"], "status": 7}
+    # told by the signal of the exit, not found at the next look, a second apart
+    assert time.time() - began < 0.9
+
+    os.kill(forked[1]["pid"], signal.SIGKILL)
+    assert said(holder) == {"t": "exited", "link": "b", "pid": forked[1]["pid"], "signal": 9}
+
+
+def test_a_worker_that_left_a_process_behind_is_said_to_be_gone(preloading):
+    """The connection does not say it: what the worker started has it open."""
+    holder = preloading("preloaded:handler", report=True)
+    connection = linked(holder, "a")
+    connection.until_ready()
+    forked = said(holder)
+    connection.event("1", "/leave-child")
+    assert said(holder) == {"t": "exited", "link": "a", "pid": forked["pid"], "status": 3}
+    connection.socket.settimeout(0.5)
+    with pytest.raises(socket.timeout):
+        connection.receive()  # not the end of the connection: nothing at all
+
+
+def test_a_worker_that_cannot_be_forked_costs_no_other(preloading):
+    holder = preloading("preloaded:handler", report=True, PRELOAD_FORK_FAILS_AT="2")
+    first = linked(holder, "a")
+    first.until_ready()
+    assert said(holder)["t"] == "forked"
+    refused = linked(holder, "b", worker_id=1)
+    header, _ = refused.receive()
+    assert header["t"] == "fatal" and "could not be forked: BlockingIOError" in header["message"]
+    with pytest.raises(EOFError):
+        refused.receive()
+    assert said(holder) == {"t": "exited", "link": "b"}
+    # the worker that runs goes on, the function stays loaded, and the next worker is made
+    assert seen_by(first)["init_context"] == 1
+    third = linked(holder, "c", worker_id=1)
+    assert third.until_ready() == []
+    assert said(holder)["link"] == "c"
+    assert seen_by(third)["loaded_in"] == holder.process.pid == seen_by(first)["loaded_in"]
+
+
+def test_a_worker_runs_at_its_exit_what_it_registered_and_not_what_the_process_did(preloading, tmp_path):
+    marker = tmp_path / "exits"
+    holder = preloading("preloaded:handler", report=True, PRELOAD_EXIT_MARKER=str(marker))
+    workers = []
+    for link in ("a", "b"):
+        connection = linked(holder, link)
+        connection.until_ready()
+        workers.append(said(holder)["pid"])
+        connection.send({"t": "stop"})
+        assert said(holder) == {"t": "exited", "link": link, "pid": workers[-1], "status": 0}
+    # each worker ran its own, and none what belongs to the process they share
+    assert marker.read_text().splitlines() == ["what after_fork registered ran in %d" % pid for pid in workers]
+    # the process runs its own when it is stopped
+    holder.process.send_signal(signal.SIGTERM)
+    assert holder.process.wait(timeout=20) == 0
+    assert marker.read_text().splitlines()[2:] == ["what init_context registered ran in %d" % holder.process.pid]
+
+
+def test_a_process_of_the_function_is_not_taken_for_a_worker(preloading, tmp_path):
+    marker = tmp_path / "exits"
+    holder = preloading("preloaded:handler", PRELOAD_CHILD="1", PRELOAD_EXIT_MARKER=str(marker))
+    connection = holder.connect()
+    connection.until_ready()
+    seen_by(connection)
+    connection.close()
+    time.sleep(1.3)  # the workers were asked after, at least once
+    holder.process.send_signal(signal.SIGTERM)
+    output = holder.process.communicate(timeout=20)[0].decode()
+    assert "exited with status 5" not in output
+    # how it ended is still there for the function to ask
+    assert "the child of init_context ended with 5 in %d" % holder.process.pid in marker.read_text()
+
+
+@pytest.mark.parametrize("handler,concurrency", [("preloaded:handler", 1), ("preloaded:handler", 2), ("preloaded:async_handler", 1)])
+def test_a_signal_stops_the_process_and_its_workers_after_what_they_have_in_flight(preloading, handler, concurrency):
+    holder = preloading(handler, concurrency=concurrency)
+    busy, idle = holder.connect(), holder.connect()
+    busy.until_ready(), idle.until_ready()
+    workers = [seen_by(busy)["pid"], seen_by(idle)["pid"]]
+    busy.event("2", "/slow")
+    time.sleep(0.2)
+    holder.process.send_signal(signal.SIGTERM)
+    # the event in flight is answered
+    header, _ = busy.receive()
+    assert (header["t"], header["id"], header["status"]) == ("response", "2", 200)
+    assert holder.process.wait(timeout=20) == 0
+    assert all(gone(pid) for pid in workers)
+    assert not os.path.exists(holder.path)  # the socket is removed
+    # nobody is made a worker any more
+    with pytest.raises(OSError):
+        socket.socket(socket.AF_UNIX).connect(holder.path)
+
+
+@pytest.mark.parametrize("loads", [False, True])
+def test_a_signal_stops_a_process_that_has_no_worker(preloading, loads):
+    """As the main process of a container it would otherwise not be stopped
+    by a signal at all: a signal without a handler is not delivered there."""
+    holder = preloading("slow_init:plain", SLOW_INIT_SECONDS="30")
+    # the socket is there, and with it what handles the signals
+    connection = holder.connect(hello=loads)
+    if loads:
+        while connection.receive()[0] != {"t": "status", "stage": "init_context"}:
+            pass
+        time.sleep(0.2)  # init_context runs, for half a minute
+    began = time.time()
+    holder.process.send_signal(signal.SIGTERM)
+    assert holder.process.wait(timeout=20) == 0
+    assert time.time() - began < 5
+    assert not os.path.exists(holder.path)
 
 
 @pytest.mark.parametrize("handler,environment,expected", [

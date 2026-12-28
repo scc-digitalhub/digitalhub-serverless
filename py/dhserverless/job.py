@@ -131,6 +131,13 @@ def _run(handler_reference, loop):
             result = init_context(context)
             if inspect.isawaitable(result):
                 loop.run(result)
+        # a job has one process and no fork: what the function sets up for
+        # each of its workers is set up for this one
+        after_fork = loader.load_hook(handler_reference, "after_fork")
+        if after_fork is not None:
+            result = after_fork(context)
+            if inspect.isawaitable(result):
+                loop.run(result)
         body = _read_input()
     except Terminated:
         logger.error("Stopped during initialisation")

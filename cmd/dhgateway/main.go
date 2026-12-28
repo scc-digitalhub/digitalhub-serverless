@@ -360,6 +360,11 @@ func runJob(ctx context.Context, cfg *config.Config, env []string, gates *obs.Ga
 		// the function logs at the level of the gateway
 		opts.Env = supervisor.SetEnv(worker.PythonEnv(env), "DH_LOG_LEVEL", cfg.Log.Level)
 		opts.Argv = worker.PythonJobCommand(opts.Env, cfg.Workload.Handler)
+		if cfg.Workload.Preload {
+			// said, and not refused: the same function may be configured
+			// once, for a job and for a service
+			logger.Warn("preload has no effect on a job: it runs in one process, which loads the function itself")
+		}
 	default:
 		opts.Env, opts.Argv = env, cfg.Workload.Command
 	}

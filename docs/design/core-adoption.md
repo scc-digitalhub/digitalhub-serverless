@@ -154,7 +154,17 @@ interfaces:
   - {kind: openai, port: 8000, provider: vllm}
 ```
 
-**MLServer (T1)**, for `sklearnserve` and `mlflowserve`.
+**MLServer (T1)**, for `sklearnserve` and `mlflowserve`. MLServer takes its address from
+its settings and not from arguments, so Core sets it in the environment of the
+container, which the gateway passes on to the engine it starts:
+
+```yaml
+env:
+  - {name: MLSERVER_HOST, value: "127.0.0.1"}
+  - {name: MLSERVER_HTTP_PORT, value: "8085"}
+  - {name: MLSERVER_GRPC_PORT, value: "8086"}
+  - {name: MLSERVER_METRICS_PORT, value: "8087"}
+```
 
 ```yaml
 version: 1
@@ -168,6 +178,12 @@ workload:
 interfaces:
   - {kind: openinference, rest_port: 8080, grpc_port: 8081}
 ```
+
+All four variables are needed. Left to its defaults, MLServer listens on every address,
+on 8080 and 8081, which are the gateway's here, and serves its metrics on 8082, which is
+the gateway's health port (MLServer 1.7.1). A `settings.json` in the model's folder sets
+the same things and takes the place of the variables when Core writes that folder;
+this repository's test does it that way.
 
 **A user's container (T2).** No command: the gateway connects to what the other
 container serves.
@@ -191,6 +207,7 @@ The rest of what changes in the pod:
 | Probes | `startupProbe`, `readinessProbe`, `livenessProbe` on `:8082` (`/startup`, `/ready`, `/live`); see T2 for the one exception |
 | Telemetry | the standard `OTEL_*` variables on the gateway's container. Off when none is set |
 | Resources (T2) | about 50 m CPU and 64 Mi for the sidecar at rest; CPU follows the traffic, at 0.13 ms for each small request |
+| A directory to write to | only for a Python function with `preload: true`, which is not one of the runtimes of this proposal but is a pod Core writes too: the gateway makes a socket under `TMPDIR`, or `/tmp`. With a read-only root file system, an `emptyDir` mounted there |
 | User arguments | unchanged. An argument that sets the engine's host or port would have to be refused, or rewritten, since Core now owns both |
 
 What does not change: the images, how the model is fetched, the user and group of the

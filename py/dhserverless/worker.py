@@ -20,7 +20,9 @@ first gateway says hello, once for the life of the process.
 With --preload the process is not a worker but what workers are made from:
 it loads the function, runs init_context, once, and forks a worker for each
 connection of the gateway. What init_context left in memory, a model as a
-rule, is shared by the workers for as long as they do not write to it.
+rule, is shared by the workers for as long as they do not write to it. The
+gateway adds --report-fd, where the process tells it of the workers it forked
+and of how each ended.
 
 There are two ways of serving. A plain function that handles one event at a
 time, the usual case, is served by a blocking loop: read an event, call the
@@ -36,11 +38,13 @@ import contextvars
 import gc
 import inspect
 import os
+import select
 import signal
 import socket
 import stat
 import sys
 import threading
+import time
 import traceback
 
 import dhserverless
@@ -109,9 +113,12 @@ class Worker(object):
         #: awaits for a plain handler, the threads of plain handlers.
         self.loop = None
         self.executor = None
-        #: after_fork of the handler module, for a worker that was forked from
-        #: a process that had loaded the function: it runs once in the worker,
-        #: before it is ready.
+        #: after_fork of the handler module, until it has run: once in each
+        #: worker, after init_context and before the worker is ready. In a
+        #: worker that was forked from a process that had loaded the function
+        #: that is after the fork, which gives it its name; in any other it
+        #: follows init_context at once, so that a function is the same
+        #: whether its workers are forked or not.
         self.after_fork = None
 
     def load(self, send):
@@ -120,6 +127,7 @@ class Worker(object):
         send({"t": "status", "stage": "importing"})
         self.handler, init_context = loader.load_handler(self.handler_reference)
         self.context = Context(self.logger, self.worker_id, TriggerInfo())
+        self.after_fork = loader.load_hook(self.handler_reference, "after_fork")
         if init_context is not None:
             send({"t": "status", "stage": "init_context"})
         return init_context
@@ -653,7 +661,20 @@ def serve(connection, handler_reference, worker_id, concurrency=1):
     return asyncio.run(run())
 
 
-def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=HELLO_TIMEOUT):
+def _forget_exit_handlers():
+    """Drop what was registered to run at the exit of the process this one
+    was forked from. Those handlers release what belongs to that process and
+    is shared by all its workers, a temporary directory for one: the exit of
+    one worker must not take it from the others. A worker runs at its exit
+    what it registered itself, in after_fork or later, and the flush of
+    logging, which the interpreter registers once and for the process."""
+    atexit._clear()
+    logging = sys.modules.get("logging")
+    if logging is not None:
+        atexit.register(logging.shutdown)
+
+
+def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=HELLO_TIMEOUT, report=None):
     """Load the function once, and fork a worker for each connection of the
     gateway. Returns the exit status of this process, which never serves an
     event itself; in a worker it does not return.
@@ -665,44 +686,120 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
     them for as long as they only read it. What does not survive a fork is
     for the function to make in after_fork(context), which runs in each
     worker: threads, an event loop and what belongs to one, connections, a
-    GPU context."""
+    GPU context.
+
+    report, when given, is a file descriptor on which the process says, in
+    frames without a body, which workers it forked and how each ended. The
+    connection of a worker does not say that: a process the worker started
+    holds it open after the worker is gone.
+
+    The process is stopped by SIGTERM or SIGINT. It then accepts nothing,
+    passes the stop on to its workers, which finish what they have in
+    flight, and waits for them."""
     worker = Worker(handler_reference, 0, concurrency)
     parent = os.getppid()
+    control = Control()
+    signal.signal(signal.SIGTERM, control.stop)
+    signal.signal(signal.SIGINT, control.stop)
+    #: The workers that run: process id, and what the gateway calls the
+    #: connection each was forked for.
+    workers = {}
+    #: The pipe a signal writes to, once the function is loaded.
+    waker = None
 
-    def reap():
+    def tell(header):
+        if report is None:
+            return
+        try:
+            os.write(report, protocol.encode_prefix(header, 0))
+        except OSError:
+            pass  # the gateway is gone: its workers end with their connections
+
+    def reap(wait=False):
         # The workers are this process's children: it is asked how they
-        # ended. This is called from the loop below and not from a handler
-        # of SIGCHLD: a handler runs in the middle of whatever the loop is
+        # ended, each by its number. Other children are the function's own,
+        # a process that init_context started for one, and theirs to wait
+        # for. This is called from the loop below and not from a handler of
+        # SIGCHLD: a handler runs in the middle of whatever the loop is
         # doing, and what it logs would wait for the lock of a logger that
         # the loop holds at that moment, for good.
-        while True:
+        for pid in list(workers):
             try:
-                pid, status = os.waitpid(-1, os.WNOHANG)
+                found, status = os.waitpid(pid, 0 if wait else os.WNOHANG)
             except ChildProcessError:
-                return
-            if pid == 0:
-                return
-            if os.WIFSIGNALED(status):
-                worker.logger.error("Worker process %d was ended by signal %d", pid, os.WTERMSIG(status))
-            elif os.WEXITSTATUS(status) != 0:
-                worker.logger.error("Worker process %d exited with status %d", pid, os.WEXITSTATUS(status))
+                found, status = pid, None  # it ended, and something else was told how
+            if found == 0:
+                continue
+            ended = {"t": "exited", "link": workers.pop(pid), "pid": pid}
+            if status is None:
+                pass
+            elif os.WIFSIGNALED(status):
+                ended["signal"] = os.WTERMSIG(status)
+                worker.logger.error("Worker process %d was ended by signal %d", pid, ended["signal"])
+            else:
+                ended["status"] = os.WEXITSTATUS(status)
+                if ended["status"] != 0:
+                    worker.logger.error("Worker process %d exited with status %d", pid, ended["status"])
+            tell(ended)
+
+    def wake_for_children():
+        # The end of a worker ends the wait for a connection: the gateway
+        # hears of it at once. A signal writes a byte to a pipe, and the
+        # handler itself does nothing. When the function has its own
+        # arrangements for the signal they are left alone, and the workers
+        # are asked after once a second.
+        if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+            return None
+        ends = os.pipe()
+        for end in ends:
+            os.set_blocking(end, False)
+        before = signal.set_wakeup_fd(ends[1], warn_on_full_buffer=False)
+        if before != -1:
+            signal.set_wakeup_fd(before)
+            for end in ends:
+                os.close(end)
+            return None
+        signal.signal(signal.SIGCHLD, lambda *_: None)
+        return ends
 
     listener.settimeout(1.0)
     loaded = False
     while True:
-        if loaded:
-            reap()
+        if os.getppid() != parent:
+            break  # the gateway is gone: nobody will ask for a worker
+        try:
+            with control:
+                waited = [listener] if waker is None else [listener, waker[0]]
+                readable = select.select(waited, [], [], 1.0)[0]
+        except Stopped:
+            break
+        if waker is not None and waker[0] in readable:
+            try:
+                os.read(waker[0], 4096)
+            except OSError:
+                pass
+        reap()
+        if listener not in readable:
+            continue
         try:
             connection, _ = listener.accept()
         except socket.timeout:
-            if os.getppid() != parent:
-                return EXIT_OK  # the gateway is gone: nobody will ask for a worker
             continue
+        except OSError as error:
+            # out of file descriptors, as a rule: said, and not in a loop
+            worker.logger.error("A connection could not be accepted: %s", _describe(error))
+            time.sleep(0.1)
+            continue
+        keep_alive(connection)
         connection.settimeout(hello_timeout)
         channel = Channel(connection)
         try:
-            header, _ = channel.read_frame()
+            with control:
+                header, _ = channel.read_frame()
             connection.settimeout(None)
+        except Stopped:
+            channel.close()
+            break
         except (EOFError, OSError, protocol.ProtocolError) as error:
             worker.logger.error("No hello from the gateway: %s", _describe(error))
             channel.close()
@@ -719,17 +816,22 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
 
         if not loaded:
             try:
-                init_context = worker.load(channel.send)
-                if init_context is not None:
-                    if inspect.iscoroutinefunction(init_context):
-                        raise TypeError(
-                            "with preload, init_context runs before the workers are forked and must be a plain function: "
-                            "what an async one makes belongs to an event loop, which a fork does not carry over. "
-                            "Make such things in after_fork(context), which may be async and runs in each worker"
-                        )
-                    result = init_context(worker.context)
-                    if inspect.isawaitable(result):
-                        raise TypeError("with preload, init_context must not return something to await")
+                with control:  # the code of the function: a signal ends it
+                    init_context = worker.load(channel.send)
+                    if init_context is not None:
+                        if inspect.iscoroutinefunction(init_context):
+                            raise TypeError(
+                                "with preload, init_context runs before the workers are forked and must be a plain "
+                                "function: what an async one makes belongs to an event loop, which a fork does not "
+                                "carry over. Make such things in after_fork(context), which may be async and runs "
+                                "in each worker"
+                            )
+                        result = init_context(worker.context)
+                        if inspect.isawaitable(result):
+                            raise TypeError("with preload, init_context must not return something to await")
+            except Stopped:
+                channel.close()
+                break
             except BaseException as error:  # the function cannot be served
                 try:
                     channel.send(worker.fatal(error))
@@ -737,7 +839,6 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
                     pass
                 return EXIT_INIT_FAILED
             worker.initialised = True
-            worker.after_fork = loader.load_hook(handler_reference, "after_fork")
             threads = threading.active_count() - 1
             if threads > 0:
                 worker.logger.warn(
@@ -748,41 +849,97 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
             # pages stay as they are, and shared, in the workers.
             gc.collect()
             gc.freeze()
-            loaded = True  # from here on the children of this process are its workers
+            waker = wake_for_children()
+            loaded = True
 
-        pid = os.fork()
+        # what the gateway calls this connection, when it wants to be told
+        # of the worker made for it
+        link = header.get("link")
+        try:
+            pid = os.fork()
+        except OSError as error:
+            # No more processes, or no more memory: this worker is not made.
+            # Those that run go on, and so does what holds the function,
+            # which was loaded once and would have to be loaded again. The
+            # gateway asks again, after a while.
+            worker.logger.error("A worker could not be forked: %s", _describe(error))
+            try:
+                channel.send({"t": "fatal", "message": "the worker could not be forked: %s" % _describe(error),
+                              "traceback": ""})
+            except OSError:
+                pass
+            channel.close()
+            tell({"t": "exited", "link": link})
+            continue
         if pid == 0:
             # the worker: this connection, and nothing of the process it came from
             status = EXIT_PROTOCOL
             try:
                 listener.close()
+                if waker is not None:
+                    signal.set_wakeup_fd(-1)
+                    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+                    for end in waker:
+                        os.close(end)
+                if report is not None:
+                    os.close(report)
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
+                _forget_exit_handlers()
                 worker.context.worker_id = str(worker.worker_id)
                 worker.context.logger = worker.logger
-                status = _serve_forked(worker, connection, channel)
+                status = _serve_forked(worker, connection, channel, control)
             except BaseException:  # nothing of a worker returns into the loop of its parent
                 traceback.print_exc()
             finally:
                 leave(status)
+        workers[pid] = link
+        tell({"t": "forked", "link": link, "pid": pid})
         channel.close()  # the worker has its own
 
+    # Stopped: no worker is made any more, and those that run are told. They
+    # finish what they have, as long as it takes: who stops this process
+    # bounds the time.
+    listener.close()
+    for pid in workers:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    reap(wait=True)
+    return EXIT_OK
 
-def _serve_forked(worker, connection, channel):
+
+def _serve_forked(worker, connection, channel, control):
     """Serve the connection in a worker that was forked: the function is
-    loaded, the gateway has said hello."""
+    loaded, the gateway has said hello. control is the one of the process the
+    worker was forked from, and with it what handles SIGTERM: a stop that
+    fell since the fork is known to it. The worker stops as one that listens
+    does, after what it has in flight."""
     if not inspect.iscoroutinefunction(worker.handler) and worker.concurrency == 1:
         try:
-            return BlockingServer(worker, channel).serve(None)
+            return BlockingServer(worker, channel, control).serve(None)
+        except Stopped:
+            return EXIT_OK
         except OSError:
             return EXIT_OK  # the gateway is gone, in the middle of a frame
 
     async def run():
+        loop = asyncio.get_running_loop()
+        stopping = loop.create_future()
+
+        def stop():
+            if not stopping.done():
+                stopping.set_result(None)
+
+        loop.add_signal_handler(signal.SIGTERM, stop)
+        if control.stopping:
+            stop()
         ahead = channel.buffered()
         reader, writer = await asyncio.open_connection(sock=connection, limit=worker.max_frame)
         if ahead:
             reader.feed_data(ahead)
         try:
-            return await AsyncServer(worker).serve(reader, writer, None)
+            return await AsyncServer(worker).serve(reader, writer, None, stopping=stopping)
         finally:
             writer.close()
 
@@ -1022,11 +1179,20 @@ def main(argv=None):
         action="store_true",
         help="with --listen: load the function once, and fork a worker for each connection of the gateway",
     )
+    parser.add_argument(
+        "--report-fd",
+        metavar="FD",
+        type=int,
+        help="with --preload: a file descriptor on which the process says which workers it forked and how each "
+        "ended, for the gateway that started it",
+    )
     parser.add_argument("--worker-id", type=int, default=0)
     parser.add_argument("--concurrency", type=int, default=1, help="events handled at the same time")
     arguments = parser.parse_args(argv)
     if arguments.preload and not arguments.listen:
         parser.error("--preload needs --listen: the workers are forked for the connections of the gateway")
+    if arguments.report_fd is not None and not arguments.preload:
+        parser.error("--report-fd needs --preload: only a process that forks workers has something to report")
 
     # the home directory holds the handler, as the current directory does
     if "" not in sys.path:
@@ -1052,7 +1218,12 @@ def main(argv=None):
             )
         try:
             if arguments.preload:
-                status = serve_preloading(listener, arguments.handler, arguments.concurrency, arguments.hello_timeout)
+                if arguments.report_fd is not None:
+                    # for the gateway, and for nothing the function starts
+                    os.set_inheritable(arguments.report_fd, False)
+                status = serve_preloading(
+                    listener, arguments.handler, arguments.concurrency, arguments.hello_timeout, arguments.report_fd
+                )
             else:
                 status = serve_listening(listener, arguments.handler, arguments.concurrency, arguments.hello_timeout)
         finally:

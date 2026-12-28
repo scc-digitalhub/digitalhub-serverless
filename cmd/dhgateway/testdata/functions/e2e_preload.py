@@ -4,6 +4,7 @@
 """A function that holds a model, for the end-to-end test of preload."""
 
 import os
+import time
 
 runs = {"init_context": 0}
 
@@ -23,6 +24,15 @@ def after_fork(context):
 def handler(context, event):
     if event.path == "/exit":
         os._exit(9)
+    if event.path == "/leave-child":
+        # the worker ends, and what it started lives on, with all the worker
+        # had open: its connection to the gateway for one
+        if os.fork() == 0:
+            try:
+                time.sleep(60)
+            finally:
+                os._exit(0)
+        os._exit(3)
     return {
         "pid": os.getpid(),
         "worker_id": context.worker_id,

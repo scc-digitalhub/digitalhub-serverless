@@ -570,12 +570,100 @@ func TestWorkersAreForkedFromAProcessThatLoadedTheFunction(t *testing.T) {
 	pool.Close(ctx) // nolint: errcheck
 	eventually(t, "every process is gone", func() bool {
 		for _, pid := range last {
-			if syscall.Kill(pid, 0) == nil {
+			if !gone(pid) {
 				return false
 			}
 		}
 		return true
 	})
+}
+
+// gone reports whether a process is no more: there is none with its number,
+// or only what is left of one that exited until its parent asks how. Whether
+// anybody asks is not the pool's to say when the test runs as the first
+// process of a container, with nothing above it that collects what others
+// leave: the gateway itself does collect them.
+func gone(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return true
+	}
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return false // no such file system: the process is there
+	}
+	// "pid (name) state ...", and the name may have brackets of its own
+	end := strings.LastIndexByte(string(stat), ')')
+	return end >= 0 && end+2 < len(stat) && stat[end+2] == 'Z'
+}
+
+func TestAForkedWorkerThatDiesAndLeavesAProcessBehind(t *testing.T) {
+	// What the worker started has its connection open: the end of the
+	// connection is not what tells of the end of the worker.
+	pool, marker, err := startPreloaded(t, "preloaded:handler", 1, func(o *Options) { o.Workers = 1 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// in the middle of a call
+	first := pool.Pids()[0]
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := pool.Invoke(ctx, event("/leave-child")); !errors.Is(err, core.ErrUpstream) || time.Since(began) > 5*time.Second {
+		t.Fatalf("A call to a worker that died: %v, after %s", err, time.Since(began))
+	}
+	replaced := func(before int) func() bool {
+		return func() bool {
+			pids := pool.Pids()
+			return pool.State().Ready == 1 && len(pids) == 1 && pids[0] != before
+		}
+	}
+	eventually(t, "the worker is replaced", replaced(first))
+
+	// and with nothing to do
+	var seen map[string]any
+	json.Unmarshal(invoke(t, pool, event("/child")).Body, &seen) // nolint: errcheck
+	second := int(seen["pid"].(float64))
+	if gone(int(seen["child"].(float64))) {
+		t.Fatalf("The worker left no process: %v", seen)
+	}
+	syscall.Kill(second, syscall.SIGKILL) // nolint: errcheck
+	eventually(t, "the worker is replaced again", replaced(second))
+	json.Unmarshal(invoke(t, pool, event("/")).Body, &seen) // nolint: errcheck
+	if pid := int(seen["pid"].(float64)); pid == first || pid == second {
+		t.Errorf("A call after it was answered by %v", seen)
+	}
+	if count := inits(t, marker); count != 1 {
+		t.Errorf("init_context ran %d times", count)
+	}
+}
+
+func TestHowAForkedWorkerEndedIsKnown(t *testing.T) {
+	// the gateway is not the parent of the worker: it is told
+	for path, want := range map[string]int{"/exit": 7, "/kill": 128 + int(syscall.SIGKILL)} {
+		exited := make(chan int, 1)
+		pool, _, err := startPreloaded(t, "preloaded:handler", 1, func(o *Options) {
+			o.Workers, o.Restart = 1, false
+			o.OnExit = func(_, exitCode int) { exited <- exitCode }
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path == "/kill" {
+			syscall.Kill(pool.Pids()[0], syscall.SIGKILL) // nolint: errcheck
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			pool.Invoke(ctx, event(path)) // nolint: errcheck
+			cancel()
+		}
+		select {
+		case exitCode := <-exited:
+			if exitCode != want {
+				t.Errorf("%s: the worker is said to have ended with %d, not %d", path, exitCode, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the end of the worker was not heard of", path)
+		}
+	}
 }
 
 func slicesContain(values []int, wanted int) bool {
@@ -618,6 +706,19 @@ func TestAFunctionThatCannotBeLoadedBeforeAFork(t *testing.T) {
 		var initErr *InitError
 		if !errors.As(err, &initErr) || !strings.Contains(initErr.Message, c.want) {
 			t.Errorf("%s: the start ended with %v", name, err)
+		}
+	}
+}
+
+func TestAFunctionThatCannotBeLoadedForManyWorkers(t *testing.T) {
+	// The process that loads the function is gone before all the workers
+	// are asked of it. What the start says is why the function could not be
+	// loaded, and not that a worker found nobody to ask.
+	for range 5 {
+		_, _, err := startPreloaded(t, "preloaded:missing", 1, func(o *Options) { o.Workers = 48; o.Restart = false })
+		var initErr *InitError
+		if !errors.As(err, &initErr) || initErr.WorkerID != 0 || !strings.Contains(initErr.Message, "missing") {
+			t.Errorf("The start ended with %v", err)
 		}
 	}
 }

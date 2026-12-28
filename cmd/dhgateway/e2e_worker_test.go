@@ -678,3 +678,64 @@ health: {address: "127.0.0.1:HEALTH_PORT"}
 		t.Errorf("The process that held the function, %d, is still there", int(holder))
 	}
 }
+
+func TestAForkedWorkerThatEndsAndLeavesAProcessBehind(t *testing.T) {
+	// The process the worker started has its connection to the gateway
+	// open. The gateway is told that the worker is gone all the same: the
+	// call is answered, and the next one finds a new worker.
+	config := `
+version: 1
+workload: {kind: python, handler: "e2e_preload:handler", preload: true}
+interfaces:
+  - {kind: http, port: HTTP_PORT}
+health: {address: "127.0.0.1:HEALTH_PORT"}
+`
+	g := start(t, config, "E2E_PRELOAD_MARKER="+filepath.Join(t.TempDir(), "loaded"))
+	g.waitReady()
+	_, _, body := g.get("/")
+	var before map[string]any
+	if err := json.Unmarshal([]byte(body), &before); err != nil {
+		t.Fatalf("A worker says: %q", body)
+	}
+	began := time.Now()
+	status, headers, _ := g.get("/leave-child")
+	if status != 502 || headers.Get("X-DH-Gateway-Error") != "upstream" || time.Since(began) > 5*time.Second {
+		t.Fatalf("A call to a worker that ended: %d %q after %s", status, headers.Get("X-DH-Gateway-Error"), time.Since(began))
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status, _, body := g.get("/")
+		var after map[string]any
+		if status == 200 && json.Unmarshal([]byte(body), &after) == nil && after["pid"] != before["pid"] {
+			if after["loaded_in"] != before["loaded_in"] {
+				t.Errorf("The function was loaded again: %v, then %v", before, after)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("No new worker: %d %s", status, body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// how it ended is known, though the gateway is not its parent
+	if log := g.log.String(); !strings.Contains(log, `"exit_code":3`) {
+		t.Errorf("The log does not say how the worker ended:\n%s", log)
+	}
+}
+
+func TestAJobSaysThatPreloadDoesNotApplyToIt(t *testing.T) {
+	config := `
+version: 1
+workload: {kind: python, handler: "e2e:job_env", preload: true}
+interfaces:
+  - {kind: job}
+health: {address: "127.0.0.1:HEALTH_PORT"}
+`
+	g := start(t, config, "E2E_MARKER="+filepath.Join(t.TempDir(), "ran"))
+	if code := g.exit(30 * time.Second); code != 0 {
+		t.Errorf("The job ended with %d", code)
+	}
+	if log := g.log.String(); !strings.Contains(log, "preload has no effect on a job") {
+		t.Errorf("Nothing is said of a setting that does nothing:\n%s", log)
+	}
+}

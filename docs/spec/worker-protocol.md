@@ -109,6 +109,7 @@ The worker sends nothing before `hello`.
 | `v` | integer | protocol version of the gateway: `1` |
 | `worker_id` | integer | index of this worker in the pool, from 0 |
 | `max_frame` | integer | largest frame, header plus body, either side may send; 64 MiB when absent |
+| `link` | string | optional: a name for this connection, when the gateway is told of the worker by the process that forked it (section 9). A worker ignores it |
 
 ### `event`
 
@@ -342,7 +343,77 @@ The reference worker listens with
 `python -m dhserverless.worker --handler module:function --listen unix:///run/worker.sock`
 (or `tcp://127.0.0.1:7000`), in place of `--fd`.
 
-## 9. What a Python function sees
+## 9. Workers forked from one process
+
+`dhserverless` can make the workers of a function copies of one process that has loaded
+it (`preload: true` in the gateway's configuration). This is an arrangement between the
+gateway and the reference worker, and no part of what another worker has to implement:
+each forked worker speaks the protocol above, unchanged, on its own connection.
+
+```
+python -m dhserverless.worker --handler module:function --preload \
+       --listen unix:///path/of/socket [--report-fd 3]
+```
+
+**The process** is not a worker and never serves an event. It
+
+- listens, and for each connection that says `hello` forks a worker, which takes the
+  connection: the `worker_id` of the `hello` is the worker's. Connections wait in the
+  backlog while the function loads, and are all served.
+- loads the function at the first `hello`, with `status` frames on that connection, and
+  runs `init_context` there, once. A function that cannot be loaded is answered with
+  `fatal`, and the process exits with status 2. `init_context` must be a plain
+  function. `after_fork(context)` of the module runs in each worker before its `ready`,
+  and its failure is the `fatal` of that worker alone.
+- answers a `hello` for which it cannot fork, for want of memory or of process ids, with
+  `fatal` and closes that connection. The workers that run, and the process, go on.
+- collects the workers it forked when they end, and no other child: a process that the
+  function started is the function's to wait for.
+- is stopped by SIGTERM or SIGINT, as the main process of a container too. It then
+  accepts nothing, sends SIGTERM to its workers, each of which finishes what it has in
+  flight as an external worker does (section 8), waits for them, runs what the function
+  registered to run at exit, and exits with status 0. It also exits when the process
+  that started it is gone.
+- has its TCP connections probed as an external worker does.
+
+A forked worker does not run what was registered to run at exit before the fork: that
+belongs to the process, and is shared by all its workers. It runs what it registered
+itself.
+
+**Reports.** The connection of a forked worker does not tell the gateway that the worker
+is gone: a process the worker started inherits the connection and holds it open. The
+gateway is not the parent of the worker either, and cannot ask how it ended. So the
+process says it. With `--report-fd` it writes frames without a body to that descriptor,
+a pipe the gateway reads:
+
+| Member | Type | Meaning |
+|---|---|---|
+| `t` | `"forked"` or `"exited"` | a worker was made for a connection; a worker ended |
+| `link` | string | the `link` of the `hello` the worker was forked for |
+| `pid` | integer | process id of the worker; absent from an `exited` for a worker that could not be forked |
+| `status` | integer | in `exited`: the exit status, for a worker that exited |
+| `signal` | integer | in `exited`: the signal, for a worker that was killed |
+
+The process learns of the end of a worker from the signal for it, and asks once a second
+besides.
+
+**The gateway**
+
+- starts the process with a Unix socket in a directory of its own, which has to be
+  writable (`TMPDIR`, or `/tmp`), and with the pipe as descriptor 3; connects once for
+  each worker, with a `link` that is unique among its connections.
+- takes a worker for gone when the process says so, at once, whatever the state of the
+  connection: the calls in flight fail as "workload unreachable", the connection is
+  closed, and a new worker is asked for. The status or signal reported is the exit code
+  of the worker in the log, and that of the gateway with `restart: never`.
+- when a connection ends and nothing is said of its worker within two seconds, kills
+  the worker and takes it for gone.
+- when the process exits, ends every worker it forked, since nothing could replace
+  them, and starts another process, which loads the function again.
+- when it stops, stops the workers as in the managed mode, then sends SIGTERM to the
+  process, and gives it the time a worker has to exit.
+
+## 10. What a Python function sees
 
 `dhserverless` maps frames to the handler API as existing functions expect it; the rules
 were recorded from the processor the gateway replaced and are kept in

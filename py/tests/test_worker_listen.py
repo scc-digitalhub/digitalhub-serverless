@@ -86,7 +86,7 @@ class Connection(object):
 class Listening(object):
     """A worker process that listens on a Unix socket, or on a TCP port."""
 
-    def __init__(self, handler, concurrency=1, tcp=False, arguments=(), path=None, **environment_changes):
+    def __init__(self, handler, concurrency=1, tcp=False, arguments=(), path=None, pass_fds=(), **environment_changes):
         # a short path: the address of a Unix socket has about a hundred bytes
         self.directory = tempfile.mkdtemp(prefix="dhw", dir="/tmp")
         self.path = path or os.path.join(self.directory, "worker.sock")
@@ -104,7 +104,7 @@ class Listening(object):
         self.process = subprocess.Popen(
             [sys.executable, "-u", "-m", "dhserverless.worker", "--handler", handler, "--listen", address,
              "--concurrency", str(concurrency)] + list(arguments),
-            env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, pass_fds=pass_fds,
             # a group of its own: the workers that a preloading process forks
             # are ended with it, as the gateway ends them
             start_new_session=True,
@@ -501,3 +501,15 @@ def test_a_signal_just_before_a_wait_ends_the_wait():
         with control:
             control.stop()
     assert not control.idle
+
+
+@pytest.mark.parametrize("handler", ["preloaded:handler", "preloaded:async_handler"])
+def test_after_fork_runs_once_in_a_worker_that_listens(listening, handler):
+    worker = listening(handler)
+    for attempt in ("1", "2"):
+        connection = worker.connect()
+        connection.until_ready()
+        seen = json.loads(connection.answer(attempt)[1])
+        assert (seen["init_context"], seen["after_fork"]) == (1, 1)
+        assert seen["forked_in"] == worker.process.pid
+        connection.close()

@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 
 | | |
 |---|---|
-| Status | Phases 0 to 5 of the plan (section 9) are implemented: the gateway has replaced the Nuclio-based processor in this repository, and relays to servers that already speak a protocol (`http`, `openai`, `openinference`). Phases 6 and 7 are open. |
+| Status | Phases 0 to 7 of the plan (section 9) are implemented: the gateway has replaced the Nuclio-based processor in this repository, relays to servers that already speak a protocol (`http`, `openai`, `openinference`, `extproc`, `websocket`), runs workers that are not Python or not its own, and can fork the workers of a Python function from one process that loaded it. Phase 8, a refactoring, is open. Nothing has been run under Core yet. |
 | Scope | `digitalhub-serverless`: gateway, Python worker, images |
 | Changes elsewhere | DigitalHub Core runners, launcher script and handler templates are aligned to the new contract (sections 4 and 8) |
 
@@ -2278,11 +2278,17 @@ Not done:
   ancillary data on a Unix socket; connecting to a listener needs nothing, and is the
   code the external worker of phase 6 already uses. The conformance suite runs against
   the process as against any worker that listens.
-- **Whose child a worker is.** The loading process's, not the gateway's: the gateway has
-  its connection and, from `ready`, its process id, with which it ends a worker that
-  does not end by itself. The loading process reaps its workers and logs how each
-  ended; the gateway does not have the exit status of a worker, and with
-  `restart: never` exits with 1 when one ends.
+- **Whose child a worker is.** The loading process's, not the gateway's. The gateway has
+  the connection of a worker, and what the loading process tells it on a pipe it was
+  started with: the process id of each worker it forked, and how each ended (the frames
+  are in section 9 of the [worker protocol](../spec/worker-protocol.md)). The end of a
+  worker is what the loading process says, not the end of its connection: a process
+  that the worker started inherits the connection and holds it open, and the gateway
+  would go on sending calls to a worker that is gone. The first form had only the
+  connection, and did just that. With the report the gateway also has the exit status,
+  for its log and, with `restart: never`, for its own exit code. A connection that ends
+  with nothing said of its worker for two seconds is a worker that is killed and taken
+  for gone.
 - **Restart.** A worker that ends is forked again, at once the first time: the function
   is not loaded again. When the loading process itself ends, its workers are ended with
   it, since nothing could replace them, and the pool starts over with the usual backoff
@@ -2295,15 +2301,39 @@ Not done:
   W17). Threads that `init_context` leaves running are reported in a warning.
   `context.worker_id` is `"0"` in `init_context` and the worker's own from `after_fork`
   on, so Core's template still starts a run once (decision D4).
-- **How it learns that a worker ended** is by asking, once a second, and not by a
-  handler of the signal that says so. The first form used a handler, which logged how
-  the worker had ended: when the signal fell while the process was itself writing a
-  log line, the handler waited for the logger's lock, which the interrupted code held,
-  and the process stopped for good. The conformance suite found it on Linux, once in
-  three runs, in the check that makes the process log.
+- **How the loading process learns that a worker ended** is by asking, in its loop,
+  and not in a handler of the signal that says so. The first form used a handler, which
+  logged how the worker had ended: when the signal fell while the process was itself
+  writing a log line, the handler waited for the logger's lock, which the interrupted
+  code held, and the process stopped for good. The conformance suite found it on Linux,
+  once in three runs, in the check that makes the process log. The signal now only
+  writes a byte to a pipe, which ends the loop's wait for a connection: the gateway
+  hears of the end of a worker at once. The loop asks once a second besides, and that
+  is all it does when the function has its own arrangements for the signal. It asks
+  after the workers it forked, by number: a process that `init_context` started is the
+  function's to wait for.
+- **What one worker cannot do to the others.** A forked worker does not run what was
+  registered to run at exit before the fork: those handlers release what belongs to the
+  loading process and is shared by all workers, a temporary directory for one. It runs
+  what it registered itself, and the flush of `logging`. The loading process runs its
+  own when it is stopped. A fork that fails, for want of memory or of process ids, is
+  the `fatal` of that one connection: the workers that run and the loaded function
+  stay, and the gateway asks again with its usual backoff.
+- **Stopping.** The loading process handles SIGTERM and SIGINT: it accepts nothing more,
+  passes the stop to its workers, which finish what they have in flight, waits for
+  them and exits with 0. As the main process of a container it would otherwise not be
+  stopped by a signal at all.
+- **`after_fork` runs in every mode**, after `init_context`: without `preload` in the
+  same process, and in a job too. A function that sets something up there does not
+  depend on the setting. `preload` on a job does nothing, and is said in a warning.
 - **Readiness** is as section 6.6.7 has it: the gate passes when every forked worker
   has said `ready`. A function that cannot be loaded ends the gateway with exit code 2,
-  as without `preload`.
+  as without `preload`, however many workers there are: the workers asked for after the
+  loading process has gone find nobody, and the start reports what the first worker was
+  told, not that.
+- **A directory to write to.** The socket is made in a directory under `TMPDIR`, or
+  `/tmp`. A pod with a read-only root file system needs an `emptyDir` there; the
+  gateway says so when it cannot make the directory.
 - **What it saves.** Two workers that hold 500 MB each: 1 068 MB without, 554 MB with,
   on macOS. On Linux the resident sizes add up to more with `preload` (1 578 MB against
   1 065 MB), because each process is charged the pages it shares; counted once, as a
@@ -2325,7 +2355,7 @@ Against the acceptance of section 10:
 | `job` no-op at least 5 s shorter, under 1 s on the reference laptop | 0.10 s against 16.2 s |
 | 1 MB `http` Python response: p50 and CPU lower than the processor | 13.1 ms and 5.7 ms of CPU, against 44.3 ms and 13.7 ms |
 | `tvm` raw gRPC: CPU lower than the processor | not measured: there is no TVM scenario (the runtime needs its native libraries) |
-| No regression on any functional test; the conformance suites show no difference | they pass, on macOS and Linux |
+| No regression on any functional test; the conformance suites show no difference | they pass, on macOS and on Linux, there in a container with and without an init process |
 
 Not done in this phase:
 
