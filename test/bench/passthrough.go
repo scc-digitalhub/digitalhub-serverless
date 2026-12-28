@@ -22,6 +22,7 @@ import (
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/gorilla/websocket"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
@@ -343,6 +344,70 @@ func (mockExtProc) Process(stream extprocv3.ExternalProcessor_ProcessServer) err
 	}
 }
 
+// webSocketEcho keeps connections open to a WebSocket server that sends each
+// message back, and measures one message and its answer.
+func (r *runner) webSocketEcho() ScenarioResult {
+	result := ScenarioResult{
+		Name:        "pt-websocket-echo",
+		Description: "websocket pass-through: 8 connections that stay open to a server that returns each message; one 1 KB message and its answer",
+		Concurrency: 8, BodyBytes: 1024,
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	upgrader := websocket.Upgrader{}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		conn, err := upgrader.Upgrade(w, request, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			kind, message, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if conn.WriteMessage(kind, message) != nil {
+				return
+			}
+		}
+	})}
+	go server.Serve(listener) // nolint: errcheck
+	defer server.Close()
+
+	front, err := r.passthrough(result.Name, harness.Passthrough{Interface: "websocket", UpstreamHTTP: "http://" + listener.Addr().String()})
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	defer front.Stop()
+	// each connection is used by one exchange at a time
+	connections := make(chan *websocket.Conn, result.Concurrency)
+	for range result.Concurrency {
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(front.HTTP, "http")+"/ws", nil)
+		if err != nil {
+			result.Error = err.Error()
+			return result
+		}
+		defer conn.Close()
+		connections <- conn
+	}
+	message := bytes.Repeat([]byte{'a'}, 1024)
+	pgid, hasGroup := front.ProcessGroup()
+	r.closedLoop(&result, result.Concurrency, pgid, hasGroup, func() bool {
+		conn := <-connections
+		defer func() { connections <- conn }()
+		if conn.WriteMessage(websocket.TextMessage, message) != nil {
+			return false
+		}
+		_, answer, err := conn.ReadMessage()
+		return err == nil && len(answer) == len(message)
+	})
+	return result
+}
+
 // extProc plays Envoy: for each HTTP exchange it opens a processing stream and
 // sends the four phases, waiting for the answer to each.
 func (r *runner) extProc() ScenarioResult {
@@ -361,8 +426,7 @@ func (r *runner) extProc() ScenarioResult {
 	go server.Serve(listener) // nolint: errcheck
 	defer server.Stop()
 
-	front, err := harness.StartPassthrough(harness.Options{Target: r.target},
-		harness.Passthrough{Interface: "extproc", UpstreamGRPC: listener.Addr().String()})
+	front, err := r.passthrough(result.Name, harness.Passthrough{Interface: "extproc", UpstreamGRPC: listener.Addr().String()})
 	if err != nil {
 		result.Error = err.Error()
 		return result

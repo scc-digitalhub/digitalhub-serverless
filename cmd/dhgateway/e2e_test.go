@@ -470,11 +470,9 @@ func TestValidateCommand(t *testing.T) {
 	if code, out := runCommand(t, "validate", "--config", invalid); code != 125 || !strings.Contains(out, "maxWorkers") {
 		t.Errorf("Expected 125 naming the unknown key, got %d: %s", code, out)
 	}
-	// valid by the schema, but not in this version yet
-	later := filepath.Join(t.TempDir(), "preload.yaml")
-	os.WriteFile(later, []byte("version: 1\nworkload: {kind: python, handler: \"h:h\", preload: true}\ninterfaces: [{kind: http}]\n"), 0o644) // nolint: errcheck
-	if code, out := runCommand(t, "validate", "--config", later); code != 125 || !strings.Contains(out, "not implemented yet") {
-		t.Errorf("Expected 125 for what a later phase brings, got %d: %s", code, out)
+	// every key of a Python workload, preload among them
+	if code, out := runCommand(t, "validate", "--config", filepath.Join(valid, "python-full.yaml")); code != 0 {
+		t.Errorf("Expected a valid configuration, got %d: %s", code, out)
 	}
 	if code, _ := runCommand(t, "validate", "--config", "/no/such/file.yaml"); code != 125 {
 		t.Errorf("Expected 125 for a missing file, got %d", code)

@@ -15,6 +15,13 @@ or on tcp://host:port, and the gateway connects to it: one connection at a
 time, and another when that one has ended. The handler is loaded when the
 first gateway says hello, once for the life of the process.
 
+    python -m dhserverless.worker --handler module:function --preload --listen unix:///path
+
+With --preload the process is not a worker but what workers are made from:
+it loads the function, runs init_context, once, and forks a worker for each
+connection of the gateway. What init_context left in memory, a model as a
+rule, is shared by the workers for as long as they do not write to it.
+
 There are two ways of serving. A plain function that handles one event at a
 time, the usual case, is served by a blocking loop: read an event, call the
 handler, write the answer. An ``async def`` handler, or a concurrency above
@@ -26,12 +33,14 @@ import asyncio
 import atexit
 import concurrent.futures
 import contextvars
+import gc
 import inspect
 import os
 import signal
 import socket
 import stat
 import sys
+import threading
 import traceback
 
 import dhserverless
@@ -100,6 +109,10 @@ class Worker(object):
         #: awaits for a plain handler, the threads of plain handlers.
         self.loop = None
         self.executor = None
+        #: after_fork of the handler module, for a worker that was forked from
+        #: a process that had loaded the function: it runs once in the worker,
+        #: before it is ready.
+        self.after_fork = None
 
     def load(self, send):
         """Import the handler and build the context. send(header) reports progress.
@@ -307,6 +320,18 @@ class BlockingServer(object):
                     pass  # the gateway is gone: the log has what failed
                 return EXIT_INIT_FAILED
             worker.initialised = True
+        if worker.after_fork is not None:
+            try:
+                result = worker.after_fork(worker.context)
+                if inspect.isawaitable(result):
+                    self._await(result)
+            except BaseException as error:  # the worker cannot serve
+                try:
+                    self._send(worker.fatal(error))
+                except OSError:
+                    pass
+                return EXIT_INIT_FAILED
+            worker.after_fork = None
         self._send(worker.ready())
 
         while True:
@@ -447,6 +472,19 @@ class AsyncServer(object):
                     pass  # the gateway is gone: the log has what failed
                 return EXIT_INIT_FAILED
             worker.initialised = True
+        if worker.after_fork is not None:
+            # on the loop that serves: what it makes there, the handler finds
+            try:
+                result = worker.after_fork(worker.context)
+                if inspect.isawaitable(result):
+                    await result
+            except BaseException as error:  # the worker cannot serve
+                try:
+                    await self._send(worker.fatal(error))
+                except (ConnectionError, OSError):
+                    pass
+                return EXIT_INIT_FAILED
+            worker.after_fork = None
         await self._send(worker.ready())
 
         while True:
@@ -615,6 +653,142 @@ def serve(connection, handler_reference, worker_id, concurrency=1):
     return asyncio.run(run())
 
 
+def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=HELLO_TIMEOUT):
+    """Load the function once, and fork a worker for each connection of the
+    gateway. Returns the exit status of this process, which never serves an
+    event itself; in a worker it does not return.
+
+    The function is loaded when the first connection says hello, so that the
+    gateway sees the progress, and init_context runs here, once. The workers
+    are copies of this process as it is then: what init_context loaded is in
+    their memory without having been loaded again, and stays shared between
+    them for as long as they only read it. What does not survive a fork is
+    for the function to make in after_fork(context), which runs in each
+    worker: threads, an event loop and what belongs to one, connections, a
+    GPU context."""
+    worker = Worker(handler_reference, 0, concurrency)
+    parent = os.getppid()
+
+    def reap():
+        # The workers are this process's children: it is asked how they
+        # ended. This is called from the loop below and not from a handler
+        # of SIGCHLD: a handler runs in the middle of whatever the loop is
+        # doing, and what it logs would wait for the lock of a logger that
+        # the loop holds at that moment, for good.
+        while True:
+            try:
+                pid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid == 0:
+                return
+            if os.WIFSIGNALED(status):
+                worker.logger.error("Worker process %d was ended by signal %d", pid, os.WTERMSIG(status))
+            elif os.WEXITSTATUS(status) != 0:
+                worker.logger.error("Worker process %d exited with status %d", pid, os.WEXITSTATUS(status))
+
+    listener.settimeout(1.0)
+    loaded = False
+    while True:
+        if loaded:
+            reap()
+        try:
+            connection, _ = listener.accept()
+        except socket.timeout:
+            if os.getppid() != parent:
+                return EXIT_OK  # the gateway is gone: nobody will ask for a worker
+            continue
+        connection.settimeout(hello_timeout)
+        channel = Channel(connection)
+        try:
+            header, _ = channel.read_frame()
+            connection.settimeout(None)
+        except (EOFError, OSError, protocol.ProtocolError) as error:
+            worker.logger.error("No hello from the gateway: %s", _describe(error))
+            channel.close()
+            continue
+        refusal = worker.check_hello(header)
+        if refusal:
+            try:
+                channel.send(refusal)
+            except OSError:
+                pass
+            channel.close()
+            continue
+        channel.max_frame = worker.max_frame
+
+        if not loaded:
+            try:
+                init_context = worker.load(channel.send)
+                if init_context is not None:
+                    if inspect.iscoroutinefunction(init_context):
+                        raise TypeError(
+                            "with preload, init_context runs before the workers are forked and must be a plain function: "
+                            "what an async one makes belongs to an event loop, which a fork does not carry over. "
+                            "Make such things in after_fork(context), which may be async and runs in each worker"
+                        )
+                    result = init_context(worker.context)
+                    if inspect.isawaitable(result):
+                        raise TypeError("with preload, init_context must not return something to await")
+            except BaseException as error:  # the function cannot be served
+                try:
+                    channel.send(worker.fatal(error))
+                except OSError:
+                    pass
+                return EXIT_INIT_FAILED
+            worker.initialised = True
+            worker.after_fork = loader.load_hook(handler_reference, "after_fork")
+            threads = threading.active_count() - 1
+            if threads > 0:
+                worker.logger.warn(
+                    "init_context left %d thread(s) running. The workers are forked from this process and do not "
+                    "have them: start threads in after_fork(context)", threads
+                )
+            # What was loaded is not looked at by the collector again: its
+            # pages stay as they are, and shared, in the workers.
+            gc.collect()
+            gc.freeze()
+            loaded = True  # from here on the children of this process are its workers
+
+        pid = os.fork()
+        if pid == 0:
+            # the worker: this connection, and nothing of the process it came from
+            status = EXIT_PROTOCOL
+            try:
+                listener.close()
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+                worker.context.worker_id = str(worker.worker_id)
+                worker.context.logger = worker.logger
+                status = _serve_forked(worker, connection, channel)
+            except BaseException:  # nothing of a worker returns into the loop of its parent
+                traceback.print_exc()
+            finally:
+                leave(status)
+        channel.close()  # the worker has its own
+
+
+def _serve_forked(worker, connection, channel):
+    """Serve the connection in a worker that was forked: the function is
+    loaded, the gateway has said hello."""
+    if not inspect.iscoroutinefunction(worker.handler) and worker.concurrency == 1:
+        try:
+            return BlockingServer(worker, channel).serve(None)
+        except OSError:
+            return EXIT_OK  # the gateway is gone, in the middle of a frame
+
+    async def run():
+        ahead = channel.buffered()
+        reader, writer = await asyncio.open_connection(sock=connection, limit=worker.max_frame)
+        if ahead:
+            reader.feed_data(ahead)
+        try:
+            return await AsyncServer(worker).serve(reader, writer, None)
+        finally:
+            writer.close()
+
+    return asyncio.run(run())
+
+
 def is_loopback(host):
     """Whether a host a worker listens on is reached from its own machine, or
     pod, only."""
@@ -643,7 +817,9 @@ def open_listener(address, mode=None):
         listener.bind(path)
         if mode is not None:
             os.chmod(path, mode)
-        listener.listen(1)
+        # one connection is served at a time, or one worker forked at a time:
+        # those that come meanwhile wait here, and are not refused
+        listener.listen(128)
         made = os.lstat(path)
         return listener, path, (made.st_dev, made.st_ino)
     if address.startswith("tcp://"):
@@ -841,9 +1017,16 @@ def main(argv=None):
         default=HELLO_TIMEOUT,
         help="with --listen: how long what connected has to say hello before the connection is closed",
     )
+    parser.add_argument(
+        "--preload",
+        action="store_true",
+        help="with --listen: load the function once, and fork a worker for each connection of the gateway",
+    )
     parser.add_argument("--worker-id", type=int, default=0)
     parser.add_argument("--concurrency", type=int, default=1, help="events handled at the same time")
     arguments = parser.parse_args(argv)
+    if arguments.preload and not arguments.listen:
+        parser.error("--preload needs --listen: the workers are forked for the connections of the gateway")
 
     # the home directory holds the handler, as the current directory does
     if "" not in sys.path:
@@ -855,7 +1038,10 @@ def main(argv=None):
             sys.stderr.write("dhserverless.worker: cannot listen on %s: %s\n" % (arguments.listen, error))
             leave(EXIT_PROTOCOL)
         logger = Logger(worker_id="0")
-        logger.info("Worker listening on %s", arguments.listen)
+        if arguments.preload:
+            logger.info("Loading the function for its workers, which are asked for on %s", arguments.listen)
+        else:
+            logger.info("Worker listening on %s", arguments.listen)
         if path is None and not is_loopback(arguments.listen[len("tcp://") :].rpartition(":")[0]):
             # the protocol has no authentication: whoever reaches the port
             # can send events to the function
@@ -865,7 +1051,10 @@ def main(argv=None):
                 arguments.listen,
             )
         try:
-            status = serve_listening(listener, arguments.handler, arguments.concurrency, arguments.hello_timeout)
+            if arguments.preload:
+                status = serve_preloading(listener, arguments.handler, arguments.concurrency, arguments.hello_timeout)
+            else:
+                status = serve_listening(listener, arguments.handler, arguments.concurrency, arguments.hello_timeout)
         finally:
             listener.close()
             if path:

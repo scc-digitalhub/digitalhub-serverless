@@ -77,7 +77,8 @@ workload:
   kind: python                    # python, worker, server, command (jobs) or tvm
   handler: handler:handler        # module:function
   workers: 1                      # Python processes
-  concurrency: 1                  # calls in flight in each process (async handlers)
+  concurrency: 1                  # calls in flight in each process: threads for def, the event loop for async def
+  preload: false                  # true: init_context runs once, and the workers are forked from that process
   queueTimeout: 10s               # how long a call waits for a free worker; then 503
   timeout: 0s                     # per call; 0 for none
   initTimeout: 0s                 # for init_context; 0 for none
@@ -125,6 +126,45 @@ it an `http` interface in front of the server at that address.
   never; a worker that is truly frozen is then found only by the deadline of its calls.
 - The worker package, `dhserverless`, uses only the standard library: nothing is
   installed for it.
+
+**Several workers and one model: `preload`.** Each worker is a process, and by default
+each runs `init_context`: with a model of 500 MB and `workers: 2`, a gigabyte. With
+`preload: true` one process loads the function and runs `init_context`, once, and the
+workers are forked from it. What `init_context` left in memory is in every worker
+without having been loaded again, and stays shared between them for as long as they only
+read it: the same two workers hold 550 MB together. A worker that ends is replaced by
+another copy, in milliseconds, without loading anything.
+
+```python
+def init_context(context):              # once, before the workers exist
+    context.model = load_model("/shared/model")
+
+def after_fork(context):                # optional: in each worker, before it is ready
+    context.session = open_connection() # what a fork does not carry over
+
+def handler(context, event):
+    return context.model.predict(event.body)
+```
+
+What to know before turning it on:
+
+- A fork copies the memory of a process, and nothing else of it. Threads that
+  `init_context` started do not exist in the workers (the gateway logs a warning when it
+  leaves any running); connections and file descriptors are shared in ways that break
+  them; a GPU context made before the fork does not work after it. Make those in
+  `after_fork(context)`. Load onto the GPU there too: a model in GPU memory is not shared
+  by forking.
+- `init_context` must be a plain `def`: an `async` one would make its objects on an
+  event loop that the workers do not have. `after_fork` may be `async`, and then runs on
+  the loop that serves the worker; the handler may be either.
+- `context.worker_id` is `"0"` in `init_context`, which runs once whatever the number of
+  workers, and the worker's own number from `after_fork` on.
+- Memory is shared until it is written. A model that is only read stays shared; Python
+  objects that are touched are copied little by little, since reading one updates its
+  reference count. Large buffers, tensors and arrays stay shared; a model made of
+  millions of small Python objects shares less.
+- If the process that holds the function ends, its workers are ended with it and the
+  gateway starts over: the function is loaded again.
 
 | Object | Members |
 |---|---|

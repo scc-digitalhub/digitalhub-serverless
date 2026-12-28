@@ -1,0 +1,152 @@
+{
+  "target": "direct",
+  "label": "phase7-direct-darwin-arm64",
+  "started": "2026-12-28T13:40:55Z",
+  "machine": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go": "go1.27.1"
+  },
+  "settings": {
+    "duration": "10s",
+    "warmup": "2s",
+    "log_level": "info",
+    "model_mb": 500,
+    "job_runs": 3
+  },
+  "scenarios": [
+    {
+      "name": "pt-http-echo-1k",
+      "description": "http pass-through: POST 1024 bytes to a server that returns them",
+      "concurrency": 8,
+      "body_bytes": 1024,
+      "requests": 727656,
+      "requests_per_sec": 72765.6,
+      "p50_ms": 0.099,
+      "p90_ms": 0.154,
+      "p99_ms": 0.315,
+      "max_ms": 2.923
+    },
+    {
+      "name": "pt-http-echo-1m",
+      "description": "http pass-through: POST 1048576 bytes to a server that returns them",
+      "concurrency": 8,
+      "body_bytes": 1048576,
+      "requests": 35245,
+      "requests_per_sec": 3524.5,
+      "p50_ms": 2.223,
+      "p90_ms": 2.723,
+      "p99_ms": 3.42,
+      "max_ms": 7.833
+    },
+    {
+      "name": "pt-http-stream",
+      "description": "http pass-through: a stream of 50 server-sent events, the first after 20ms, then one every 10ms",
+      "concurrency": 8,
+      "requests": 160,
+      "requests_per_sec": 16,
+      "p50_ms": 512.192,
+      "p90_ms": 512.594,
+      "p99_ms": 513.787,
+      "max_ms": 513.836,
+      "ttfb_p50_ms": 21.902,
+      "ttfb_p99_ms": 22.512,
+      "chunk_interval_ms": 10,
+      "chunk_gap_p50_ms": 9.991,
+      "chunk_gap_p99_ms": 12.116
+    },
+    {
+      "name": "openai-chat-stream-1",
+      "description": "openai pass-through: 1 concurrent streamed chat completions of 100 tokens, the first after 50ms, then one every 20ms",
+      "concurrency": 1,
+      "requests": 5,
+      "requests_per_sec": 0.5,
+      "p50_ms": 2031.12,
+      "p90_ms": 2032.34,
+      "p99_ms": 2032.34,
+      "max_ms": 2032.34,
+      "ttfb_p50_ms": 52.331,
+      "ttfb_p99_ms": 52.606,
+      "chunk_interval_ms": 20,
+      "chunk_gap_p50_ms": 19.999,
+      "chunk_gap_p99_ms": 21.924
+    },
+    {
+      "name": "openai-chat-stream-200",
+      "description": "openai pass-through: 200 concurrent streamed chat completions of 100 tokens, the first after 50ms, then one every 20ms",
+      "concurrency": 200,
+      "requests": 1000,
+      "requests_per_sec": 100,
+      "p50_ms": 2030.64,
+      "p90_ms": 2038.041,
+      "p99_ms": 2069.203,
+      "max_ms": 2069.815,
+      "ttfb_p50_ms": 50.806,
+      "ttfb_p99_ms": 89.814,
+      "chunk_interval_ms": 20,
+      "chunk_gap_p50_ms": 19.999,
+      "chunk_gap_p99_ms": 21.736
+    },
+    {
+      "name": "openai-chat-image-5m",
+      "description": "openai pass-through: chat completion whose prompt carries a 5 MB inline image, not streamed",
+      "concurrency": 4,
+      "body_bytes": 5243049,
+      "requests": 5961,
+      "requests_per_sec": 596.1,
+      "p50_ms": 6.633,
+      "p90_ms": 7.107,
+      "p99_ms": 7.996,
+      "max_ms": 26.794
+    },
+    {
+      "name": "pt-openinference-rest",
+      "description": "openinference pass-through: FP32 1\u00d73\u00d7224\u00d7224 to a model server that answers 1000 scores without inference; REST, tensor as JSON",
+      "concurrency": 8,
+      "body_bytes": 886398,
+      "requests": 77452,
+      "requests_per_sec": 7745.2,
+      "p50_ms": 1.006,
+      "p90_ms": 1.352,
+      "p99_ms": 1.784,
+      "max_ms": 4.959
+    },
+    {
+      "name": "pt-openinference-grpc",
+      "description": "openinference pass-through: FP32 1\u00d73\u00d7224\u00d7224 to a model server that answers 1000 scores without inference; gRPC, tensor as raw bytes",
+      "concurrency": 8,
+      "body_bytes": 602112,
+      "requests": 69463,
+      "requests_per_sec": 6946.3,
+      "p50_ms": 1.153,
+      "p90_ms": 1.381,
+      "p99_ms": 1.595,
+      "max_ms": 4.314
+    },
+    {
+      "name": "extproc-phases",
+      "description": "extproc pass-through: one processing stream per exchange with four phases (request headers, 1 KB request body, response headers, 1 KB response body), each answered before the next",
+      "concurrency": 8,
+      "body_bytes": 1024,
+      "requests": 280936,
+      "requests_per_sec": 28093.6,
+      "p50_ms": 0.262,
+      "p90_ms": 0.369,
+      "p99_ms": 0.654,
+      "max_ms": 1.761
+    },
+    {
+      "name": "pt-websocket-echo",
+      "description": "websocket pass-through: 8 connections that stay open to a server that returns each message; one 1 KB message and its answer",
+      "concurrency": 8,
+      "body_bytes": 1024,
+      "requests": 890701,
+      "requests_per_sec": 89070.1,
+      "p50_ms": 0.086,
+      "p90_ms": 0.125,
+      "p99_ms": 0.184,
+      "max_ms": 0.508
+    }
+  ]
+}

@@ -54,6 +54,9 @@ type Function struct {
 	// Concurrency is the number of calls a process handles at the same time.
 	// Default 1.
 	Concurrency int
+	// Preload loads the function once and forks the workers from the process
+	// that holds it.
+	Preload bool
 	// QueueTimeout is how long a request waits for a free worker before it is
 	// rejected. Zero keeps the target's default (10 s).
 	QueueTimeout time.Duration
@@ -220,6 +223,9 @@ func startGateway(opts Options, fn Function) (*Instance, error) {
 		if fn.Concurrency > 1 {
 			workload["concurrency"] = fn.Concurrency
 		}
+		if fn.Preload {
+			workload["preload"] = true
+		}
 		if fn.QueueTimeout > 0 {
 			workload["queueTimeout"] = fn.QueueTimeout.String()
 		}
@@ -366,7 +372,7 @@ func (i *Instance) Stop() {
 // Passthrough describes a workload that already serves the protocol of an
 // interface, and the interface to put in front of it.
 type Passthrough struct {
-	// Interface is "http", "openai", "openinference" or "extproc".
+	// Interface is "http", "openai", "openinference", "extproc" or "websocket".
 	Interface string
 	// UpstreamHTTP is the base URL of the workload, UpstreamGRPC its gRPC
 	// address (host:port). One of them or both, depending on the interface.
@@ -454,8 +460,14 @@ func startPassthroughGateway(opts Options, p Passthrough) (*Front, error) {
 		if iface["enable_grpc"] == true {
 			front.GRPC = fmt.Sprintf("127.0.0.1:%d", grpcPort)
 		}
+	case "extproc":
+		iface["port"] = grpcPort
+		front.GRPC = fmt.Sprintf("127.0.0.1:%d", grpcPort)
+	case "websocket":
+		iface["websocket_addr"] = fmt.Sprintf("127.0.0.1:%d", httpPort)
+		front.HTTP = fmt.Sprintf("http://127.0.0.1:%d", httpPort)
 	default:
-		return nil, fmt.Errorf("the gateway has no pass-through for the %s interface yet", p.Interface)
+		return nil, fmt.Errorf("the gateway has no pass-through for the %s interface", p.Interface)
 	}
 	config := map[string]any{
 		"version":    1,

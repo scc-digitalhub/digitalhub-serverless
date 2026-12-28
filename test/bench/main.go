@@ -97,7 +97,9 @@ type ScenarioResult struct {
 	WallSeconds    []float64 `json:"wall_seconds,omitempty"`
 	MedianWallSecs float64   `json:"median_wall_seconds,omitempty"`
 
-	RSSMB     float64 `json:"rss_mb,omitempty"`
+	RSSMB float64 `json:"rss_mb,omitempty"`
+	// PSSMB is the memory with shared pages counted once (Linux).
+	PSSMB     float64 `json:"pss_mb,omitempty"`
 	Processes int     `json:"processes,omitempty"`
 
 	SizeMB           float64 `json:"size_mb,omitempty"`
@@ -192,8 +194,6 @@ func main() {
 	// scenarios put the target in front of a mock server of this command
 	function := []harness.Target{harness.TargetGateway}
 	passthrough := []harness.Target{harness.TargetDirect, harness.TargetGateway}
-	// the gateway joins this one when it relays ext_proc (phase 6 of the design)
-	reference := []harness.Target{harness.TargetDirect}
 	scenarios := []struct {
 		name    string
 		targets []harness.Target
@@ -238,7 +238,8 @@ func main() {
 		{"rtsp-audio", function, r.rtspAudio},
 		{"rtsp-video", function, r.rtspVideo},
 		{"job-noop", function, r.jobNoop},
-		{"idle-rss", function, r.idleRSS},
+		{"idle-rss", function, func() ScenarioResult { return r.idleRSS(false) }},
+		{"idle-rss-preload", function, func() ScenarioResult { return r.idleRSS(true) }},
 		{"binary-size", function, r.binarySize},
 		{"image-size-layer", function, func() ScenarioResult { return r.imageSize("layer") }},
 		{"image-size-handler", function, func() ScenarioResult { return r.imageSize("handler") }},
@@ -253,7 +254,8 @@ func main() {
 		{"openai-chat-image-5m-route", function, func() ScenarioResult { return r.openAIImage(false) }},
 		{"pt-openinference-rest", passthrough, func() ScenarioResult { return r.passthroughInference(false) }},
 		{"pt-openinference-grpc", passthrough, func() ScenarioResult { return r.passthroughInference(true) }},
-		{"extproc-phases", reference, r.extProc},
+		{"extproc-phases", passthrough, r.extProc},
+		{"pt-websocket-echo", passthrough, r.webSocketEcho},
 	}
 
 	selected := map[string]bool{}
@@ -500,14 +502,18 @@ func (r *runner) jobNoop() ScenarioResult {
 
 // idleRSS measures the memory of an idle service whose workers each hold a
 // model allocated in init_context.
-func (r *runner) idleRSS() ScenarioResult {
+func (r *runner) idleRSS(preload bool) ScenarioResult {
 	result := ScenarioResult{
 		Name:        "idle-rss",
 		Description: fmt.Sprintf("resident memory of an idle service, each worker holding %d MB allocated in init_context", r.modelMB),
 		Workers:     2,
 	}
-	instance, err := r.start("idle-rss", harness.Function{
-		Handler: "bench_model:handler", Kind: harness.KindHTTP, Workers: 2,
+	if preload {
+		result.Name = "idle-rss-preload"
+		result.Description = fmt.Sprintf("the same with preload: %d MB allocated once, in the process the workers are forked from", r.modelMB)
+	}
+	instance, err := r.start(result.Name, harness.Function{
+		Handler: "bench_model:handler", Kind: harness.KindHTTP, Workers: 2, Preload: preload,
 		Env: []string{fmt.Sprintf("BENCH_MODEL_MB=%d", r.modelMB)},
 	})
 	if err != nil {
@@ -526,6 +532,7 @@ func (r *runner) idleRSS() ScenarioResult {
 		return result
 	}
 	result.RSSMB = round(float64(stats.rssBytes)/(1024*1024), 1)
+	result.PSSMB = round(float64(stats.pssBytes)/(1024*1024), 1)
 	result.Processes = stats.processes
 	return result
 }
@@ -591,6 +598,9 @@ func printTable(report Report) {
 			cell = fmt.Sprintf("median %.2f s over %d runs", s.MedianWallSecs, len(s.WallSeconds))
 		case s.RSSMB > 0:
 			cell = fmt.Sprintf("%.0f MB in %d processes", s.RSSMB, s.Processes)
+			if s.PSSMB > 0 {
+				cell += fmt.Sprintf(" (%.0f MB with shared pages counted once)", s.PSSMB)
+			}
 		case s.CompressedSizeMB > 0:
 			cell = fmt.Sprintf("%.1f MB, %.1f MB compressed, %d layers", s.SizeMB, s.CompressedSizeMB, s.Layers)
 		case s.SizeMB > 0:

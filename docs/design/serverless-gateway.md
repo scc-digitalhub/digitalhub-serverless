@@ -645,7 +645,8 @@ every user image. The frame codec is about a hundred lines on each side.
   always run on the process' asyncio loop.
 - `preload` (default `false`): run `init_context` once, `gc.freeze()`, then `fork` the
   workers so the model is shared copy-on-write. Opt-in: CUDA contexts and threads started
-  during init do not survive a fork.
+  during init do not survive a fork. How it is done is in the notes of phase 7
+  (section 9).
 - `context.worker_id` is set, as a string as today. Core's serve template calls
   `start_execution()` on worker 0 only (decision D4), so a run is started once whatever
   the number of workers.
@@ -718,7 +719,7 @@ As implemented in phase 6 (`pkg/workload/worker`, `kind: worker`):
   Writing it found a defect of the reference worker's new mode: a connection that it
   meant to close after a malformed frame stayed open, held by a buffered reader.
 
-After the review of the phase ([phase6-review.md](phase6-review.md)), which found the
+After the review of the phase (2026-12-28; the review documents are in the history of the repository), which found the
 connection to a worker wanting when one side is slow, silent or leaves early:
 
 - **A call is not held by the write of its event.** The call returns at its deadline,
@@ -2198,7 +2199,7 @@ and 2 left them.
       custom container is the scripted engine of the sidecar test. **Open: vLLM**, which
       needs a GPU host, and the run under Core on a cluster.
 
-The phase was reviewed on 2026-12-24 ([phase5-review.md](phase5-review.md)), and what
+The phase was reviewed on 2026-12-24 (the review document is in the history of the repository), and what
 the review found is corrected: the stop and the restart of a managed server, what
 `initTimeout` bounds, the reconnection over gRPC, upgrades that fail and upgraded
 connections at a stop, `BYTES` tensors that are not text with `translate`, the pod
@@ -2246,17 +2247,96 @@ Not done:
   of a gRPC call is on its span and in `dh.gateway.upstream.duration`.
 - An external worker was run next to the gateway as a process, not in two containers:
   the sidecar test of phase 5 has a server in that place, not a worker.
-- No benchmark of the two new stream paths. The reader of WebSocket frames is on only
-  for `websocket` and `openai`; the `http` interface relays upgrades without it.
+- No benchmark of the two new stream paths at this phase; phase 7 has them. The reader
+  of WebSocket frames is on only for `websocket` and `openai`; the `http` interface
+  relays upgrades without it.
 - A worker of a third language. The suite and the sample worker are what such a worker
   is written against.
 
 ### Phase 7: efficiency and adoption (about 2 weeks)
 
-- [ ] `concurrency` for sync and async Python handlers; `preload`.
-- [ ] Re-run all benchmarks against the baseline.
-- [ ] Proposal for Core: using the gateway in the `container` and model-serving runtimes,
-      as a managed child (T1) or as a sidecar (T2).
+- [x] `concurrency` for sync and async Python handlers; `preload`. `concurrency` came
+      with phase 1 and is measured again below. `preload` is new: see the notes under
+      this list.
+- [x] Re-run all benchmarks against the baseline:
+      [test/bench](../../test/bench/README.md), "The gateway after phase 7". Two
+      scenarios were added for the stream paths of phase 6, which had none.
+- [x] Proposal for Core: using the gateway in the `container` and model-serving runtimes,
+      as a managed child (T1) or as a sidecar (T2): [core-adoption.md](core-adoption.md).
+
+**`preload`, as implemented** (`pkg/workload/worker`, `py/dhserverless/worker.py`):
+
+- **One process holds the function.** With `preload: true` the gateway starts one Python
+  process, which listens on a Unix socket in a directory of the gateway's own, and
+  connects to it once for each worker. The process loads the function at the first
+  connection, so the gateway sees the stages, runs `init_context` once, freezes what the
+  collector tracks (`gc.freeze()`), and forks a worker for each connection. A worker is
+  the connection it was forked for: to the pool it is a worker like any other, on the
+  worker protocol unchanged.
+- **Why a socket and not inherited descriptors.** A worker that ends has to be replaced
+  by a new fork, on a new connection. Passing a descriptor to a process that runs needs
+  ancillary data on a Unix socket; connecting to a listener needs nothing, and is the
+  code the external worker of phase 6 already uses. The conformance suite runs against
+  the process as against any worker that listens.
+- **Whose child a worker is.** The loading process's, not the gateway's: the gateway has
+  its connection and, from `ready`, its process id, with which it ends a worker that
+  does not end by itself. The loading process reaps its workers and logs how each
+  ended; the gateway does not have the exit status of a worker, and with
+  `restart: never` exits with 1 when one ends.
+- **Restart.** A worker that ends is forked again, at once the first time: the function
+  is not loaded again. When the loading process itself ends, its workers are ended with
+  it, since nothing could replace them, and the pool starts over with the usual backoff
+  and the usual limit of five restarts in a row before the gateway is not live.
+- **What a fork does not carry.** `init_context` must be a plain function: an `async`
+  one is refused with a message that says why, since what it makes belongs to an event
+  loop that the workers do not have. `after_fork(context)`, optional, runs in each
+  worker before it is ready, on the loop that serves it when it is `async`: it is where
+  threads, connections, an event loop's objects and a GPU context are made (weak point
+  W17). Threads that `init_context` leaves running are reported in a warning.
+  `context.worker_id` is `"0"` in `init_context` and the worker's own from `after_fork`
+  on, so Core's template still starts a run once (decision D4).
+- **How it learns that a worker ended** is by asking, once a second, and not by a
+  handler of the signal that says so. The first form used a handler, which logged how
+  the worker had ended: when the signal fell while the process was itself writing a
+  log line, the handler waited for the logger's lock, which the interrupted code held,
+  and the process stopped for good. The conformance suite found it on Linux, once in
+  three runs, in the check that makes the process log.
+- **Readiness** is as section 6.6.7 has it: the gate passes when every forked worker
+  has said `ready`. A function that cannot be loaded ends the gateway with exit code 2,
+  as without `preload`.
+- **What it saves.** Two workers that hold 500 MB each: 1 068 MB without, 554 MB with,
+  on macOS. On Linux the resident sizes add up to more with `preload` (1 578 MB against
+  1 065 MB), because each process is charged the pages it shares; counted once, as a
+  container's memory is, it is 549 MB against 1 057 MB. The saving lasts as long as the
+  workers only read what was loaded: a buffer, an array or a tensor stays shared, while
+  small Python objects are copied little by little as their reference counts change.
+
+**Benchmarks.** No function scenario moved from where its phase measured it. The
+replacement holds what phase 1 set out to do: small requests at 25 400 requests/s against
+17 300, a megabyte echoed with 5.7 ms of CPU against 13.7, a job that starts and ends in
+0.10 s against 16.2 s, a binary of 25 MB against 71. The two stream paths of phase 6 are
+measured for the first time: 0.34 ms added to an `ext_proc` exchange of four phases,
+0.06 ms to a WebSocket message and its answer.
+
+Against the acceptance of section 10:
+
+| Acceptance | Result |
+|---|---|
+| `job` no-op at least 5 s shorter, under 1 s on the reference laptop | 0.10 s against 16.2 s |
+| 1 MB `http` Python response: p50 and CPU lower than the processor | 13.1 ms and 5.7 ms of CPU, against 44.3 ms and 13.7 ms |
+| `tvm` raw gRPC: CPU lower than the processor | not measured: there is no TVM scenario (the runtime needs its native libraries) |
+| No regression on any functional test; the conformance suites show no difference | they pass, on macOS and Linux |
+
+Not done in this phase:
+
+- The opt-in `abandonTimeout` of weak point W18, which would recycle a process whose
+  plain handler ignores a cancellation: it is not in the plan of this phase and is not
+  implemented. A call that is given up keeps its place until the handler returns.
+- `preload` was not run with a real model, nor on a GPU: the test function holds a
+  buffer. What frameworks do across a fork is theirs to say.
+- The proposal for Core is a proposal: nothing of it was run under Core, and vLLM was
+  not run at all (section 7 of the proposal).
+- The image sizes were not measured again.
 
 ### Phase 8: one description for each interface kind (about 1 week)
 

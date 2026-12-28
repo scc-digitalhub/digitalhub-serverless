@@ -66,6 +66,7 @@ is `<target>-<os>-<arch>`.
 | `rtsp-video` | the synthetic H.264 video, 1280×720 at 30 frames/s, over RTSP; every 100 ms the handler gets the latest frame as a JPEG, decodes it and reads its frame index; results to a webhook sink | frames processed per second, CPU per frame, age of a frame when its result arrives |
 | `job-noop` | a job whose handler does nothing | wall time from start to exit |
 | `idle-rss` | idle service, 2 workers, each holding `-model-mb` allocated in `init_context` | resident memory of the target and its workers |
+| `idle-rss-preload` | the same with `preload: true`: the memory is allocated once, in the process the workers are forked from | the same; on Linux also the memory with shared pages counted once |
 | `binary-size` | | size of the stripped executable |
 | `image-size-layer`, `image-size-handler` | a local container image, given by flag | size on disk, gzip-compressed size of its export, layers |
 
@@ -110,6 +111,7 @@ code, which the full image of the gateway gets with `--build-arg WITH_OPENH264=t
 | `openai-chat-image-5m-route` | the same with `observe: route`: the gateway does not read the bodies. Gateway only; the difference from the scenario above is what reading costs | requests/s, latency percentiles, CPU |
 | `pt-openinference-rest`, `pt-openinference-grpc` | FP32 1×3×224×224 to a model server that answers 1000 scores without inference, as JSON over REST (0.9 MB) and as raw bytes over gRPC (0.6 MB); 8 connections | requests/s, latency percentiles |
 | `extproc-phases` | one ext_proc stream per exchange with four phases, each answered before the next; 8 connections | exchanges/s, latency of the four phases together |
+| `pt-websocket-echo` | 8 WebSocket connections that stay open to a server that returns each message; one 1 KB message and its answer | messages/s, latency of a message and its answer |
 
 With a gateway in front, CPU per request is also reported: it is the CPU time of the
 gateway only, since the mock server and the client are this command.
@@ -312,7 +314,77 @@ answered while it still read the request, which an HTTP/1.1 server of Go does on
 told to; and the relay had the same limit on its own side. Both were corrected, the
 relay with a test of its own, and the figures above are from after.
 
-`extproc-phases` is still measured directly only: the relay of `ext_proc` is phase 6.
+`extproc-phases` was measured directly only at this phase: the relay of `ext_proc` came
+with phase 6, and its figures are in the next section.
+
+## The gateway after phase 7: everything again
+
+[results/phase7-gateway-darwin-arm64.json](results/phase7-gateway-darwin-arm64.json) and
+[results/phase7-direct-darwin-arm64.json](results/phase7-direct-darwin-arm64.json): every
+scenario, run again on the reference laptop when the plan was complete, against the
+baselines of the first section. No function scenario moved from the phase that first
+measured it by more than runs differ. Two pass-through figures are higher than in phase
+5, and are noted under their table. The images were not built and measured again.
+
+Functions, against the processor the gateway replaced:
+
+| Scenario | Processor (baseline) | Gateway, phase 7 |
+|---|---|---|
+| `http-echo-1k` | 17 303 req/s, p50 0.45 ms, 0.165 CPU ms/req | 25 446 req/s, p50 0.29 ms, 0.143 CPU ms/req |
+| `http-echo-1m` | 179 req/s, p50 44.3 ms, 13.7 CPU ms/req | 588 req/s, p50 13.1 ms, 5.7 CPU ms/req |
+| `http-json-1k` | 16 837 req/s, p50 0.47 ms, 0.164 CPU ms/req | 24 646 req/s, p50 0.31 ms, 0.146 CPU ms/req |
+| `http-async-io` | 19.6 req/s, p50 3 258 ms | 19.8 req/s, p50 3 247 ms |
+| `http-async-io-c32` | no such setting | 627 req/s, p50 102 ms, 0.161 CPU ms/req |
+| `openinference-rest` | 159 req/s, p50 50.1 ms, 57.7 CPU ms/req | 148 req/s, p50 53.1 ms, 57.1 CPU ms/req |
+| `openinference-grpc` | 201 req/s, p50 39.9 ms, 15.8 CPU ms/req | 198 req/s, p50 40.2 ms, 17.1 CPU ms/req |
+| `mjpeg-720p30` | 30.1 of 30 frames/s, 20.6 CPU ms per frame | 30.0 of 30 frames/s, 17.8 CPU ms per frame |
+| `rtsp-audio` | 5.0 of 5 windows/s, 3.4 CPU ms per window | 5.0 of 5 windows/s, 2.8 CPU ms per window |
+| `rtsp-video` | 10.1 of 10 frames/s, 31.7 CPU ms per frame, frame age 33 ms | 10.0 of 10 frames/s, 25.6 CPU ms per frame, frame age 33 ms |
+| `job-noop` | 16.2 s | 0.10 s |
+| `idle-rss` | 1 096 MB in 3 processes | 1 068 MB in 3 processes |
+| `idle-rss-preload` | no such setting | 554 MB in 4 processes |
+| `binary-size` | 70.8 MB | 25.3 MB |
+
+- The two `openinference` scenarios are the ones whose time is Python decoding a tensor
+  from JSON, on either side: they are equal within the variation between runs (the
+  gateway measured 160 and 214 requests/s in phase 2, on a machine that had been awake
+  longer).
+- **`preload` halves the memory of two workers that hold a model.** The model is in the
+  process the workers are forked from, and in each worker without being copied. macOS
+  counts a page that processes share once, so the resident sizes add up to what is
+  held. Linux counts it in every process: there the same run reads 1 578 MB of resident
+  memory in 4 processes with `preload`, against 1 065 MB in 3 without, and the memory
+  with shared pages counted once, which is what a container is charged, is 549 MB
+  against 1 057 MB (golang:1.27 container, Python 3.13, `-model-mb 500`).
+
+Pass-through, against the server reached directly:
+
+| Scenario | Direct | Through the gateway | Added |
+|---|---|---|---|
+| `pt-http-echo-1k` | 72 766 req/s, p50 0.10 ms, p99 0.32 ms | 34 898 req/s, p50 0.21 ms, p99 0.53 ms, 0.13 CPU ms/req | p50 +0.11 ms |
+| `pt-http-echo-1m` | 3 525 req/s, p50 2.22 ms, p99 3.42 ms | 1 821 req/s, p50 4.31 ms, p99 5.96 ms, 1.19 CPU ms/req | p50 +2.1 ms |
+| `pt-http-stream` | first event p50 21.90 ms; gap p50 9.99 ms, p99 12.12 ms | first event p50 22.70 ms; gap p50 9.98 ms, p99 12.29 ms | first event +0.80 ms; gap none |
+| `openai-chat-stream-1` | first token p50 52.33 ms; gap p50 20.00 ms, p99 21.92 ms | first token p50 52.84 ms; gap p50 20.00 ms, p99 21.95 ms | first token +0.51 ms; gap none |
+| `openai-chat-stream-200` | first token p50 50.81 ms, p99 89.81 ms; gap p50 20.00 ms | first token p50 51.56 ms, p99 103.47 ms; gap p50 20.00 ms | first token +0.75 ms; gap none |
+| `openai-chat-image-5m` | 596 req/s, p50 6.63 ms, p99 8.00 ms | 546 req/s, p50 7.24 ms, p99 8.92 ms, 1.90 CPU ms/req | p50 +0.61 ms |
+| `openai-chat-image-5m-route` | – | 548 req/s, p50 7.23 ms, 1.81 CPU ms/req | reading the bodies: 0.10 CPU ms/req |
+| `pt-openinference-rest` | 7 745 req/s, p50 1.01 ms, p99 1.78 ms | 4 268 req/s, p50 1.87 ms, p99 2.73 ms, 0.74 CPU ms/req | p50 +0.86 ms |
+| `pt-openinference-grpc` | 6 946 req/s, p50 1.15 ms, p99 1.59 ms | 4 778 req/s, p50 1.66 ms, p99 2.66 ms, 0.58 CPU ms/req | p50 +0.51 ms |
+| `extproc-phases` | 29 023 exchanges/s, p50 0.26 ms, p99 0.61 ms | 12 479 exchanges/s, p50 0.60 ms, p99 1.07 ms, 0.23 CPU ms/exchange | p50 +0.34 ms for four phases |
+| `pt-websocket-echo` | 89 070 messages/s, p50 0.09 ms, p99 0.18 ms | 51 176 messages/s, p50 0.15 ms, p99 0.26 ms, 0.06 CPU ms/message | p50 +0.06 ms |
+
+- The two stream paths of phase 6 are new here. An `ext_proc` exchange is a stream that
+  is opened, four messages each way, and closed: the gateway adds 0.34 ms to the four
+  phases together, which is what Envoy would wait longer for one request, and 0.23 ms
+  of CPU. A WebSocket message and its answer on a connection that is open cost 0.06 ms
+  more and 0.06 ms of CPU, with the heads of the frames read to count them.
+- The 5 MB prompt and the first event of a stream measured higher than in phase 5
+  (+0.61 against +0.27 ms, +0.80 against +0.58 ms), with the direct figures unchanged.
+  The relay of bodies and of streams was not changed between the two phases. The
+  difference was not investigated: it is reported as measured, and a second run would
+  say whether it is the variation between runs.
+- The last two rows were taken a few minutes after the others, in the same session, and
+  added to the files.
 
 ## Not covered
 

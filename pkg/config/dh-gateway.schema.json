@@ -563,7 +563,7 @@
         },
         "preload": {
           "type": "boolean",
-          "description": "Run init_context once and fork the workers. Default false."
+          "description": "Load the function and run init_context once, in one process, and fork the workers from it: what init_context holds in memory is shared by the workers and not loaded for each. init_context must be a plain function; what does not survive a fork (threads, event loops, connections, GPU contexts) is made in after_fork(context), which runs in each worker. Default false."
         },
         "maxInFlight": {
           "type": "integer",

@@ -17,7 +17,13 @@ import (
 type procStats struct {
 	cpuSeconds float64
 	rssBytes   int64
-	processes  int
+	// pssBytes is the memory of the processes with each page that several
+	// of them share counted once, in parts: what the group really holds.
+	// It is read on Linux, where the resident size of every process that
+	// was forked from another counts the pages they share again; zero where
+	// it cannot be read.
+	pssBytes  int64
+	processes int
 }
 
 // procInfo is one process of the system.
@@ -54,6 +60,7 @@ func groupStats(pid int) (procStats, error) {
 	if stats.processes == 0 {
 		return stats, fmt.Errorf("no process %d", pid)
 	}
+	members := []int{pid}
 	pending := []int{pid}
 	for len(pending) > 0 {
 		parent := pending[0]
@@ -63,9 +70,37 @@ func groupStats(pid int) (procStats, error) {
 			stats.rssBytes += child.rssBytes
 			stats.processes++
 			pending = append(pending, child.pid)
+			members = append(members, child.pid)
 		}
 	}
+	for _, member := range members {
+		shared, known := proportionalBytes(member)
+		if !known {
+			stats.pssBytes = 0
+			break
+		}
+		stats.pssBytes += shared
+	}
 	return stats, nil
+}
+
+// proportionalBytes reads the proportional set size of a process: its own
+// pages, and its part of those it shares. Linux has it.
+func proportionalBytes(pid int) (int64, bool) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/smaps_rollup", pid))
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if rest, found := strings.CutPrefix(line, "Pss:"); found {
+			kilobytes, err := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), "kB")), 10, 64)
+			if err != nil {
+				return 0, false
+			}
+			return kilobytes * 1024, true
+		}
+	}
+	return 0, false
 }
 
 // linuxClockTicks is USER_HZ, which is 100 on every Linux architecture Go supports.

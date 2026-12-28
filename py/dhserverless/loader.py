@@ -29,6 +29,14 @@ def load_handler(reference):
     return handler, getattr(module, "init_context", None)
 
 
+def load_hook(reference, name):
+    """Return the function called name of the handler's module, or None. The
+    module is one that load_handler has imported."""
+    module = importlib.import_module(reference.partition(":")[0])
+    hook = getattr(module, name, None)
+    return hook if callable(hook) else None
+
+
 def build_event(header, body):
     """Build the Event of an "event" frame."""
     content_type = header.get("content_type") or ""

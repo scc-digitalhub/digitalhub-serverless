@@ -51,6 +51,20 @@ func PythonWorkerCommand(env []string, handler string, concurrency int) func(wor
 	}
 }
 
+// PythonPreloadCommand returns the command line of the process that loads a
+// Python function once and forks its workers: it listens on the socket it
+// is given, and forks a worker for each connection of the gateway.
+func PythonPreloadCommand(env []string, handler string, concurrency int) func(socket string) []string {
+	python := PythonInterpreter(env)
+	return func(socket string) []string {
+		return []string{
+			python, "-u", "-m", "dhserverless.worker",
+			"--handler", handler, "--preload", "--listen", "unix://" + socket,
+			"--concurrency", strconv.Itoa(max(concurrency, 1)),
+		}
+	}
+}
+
 // PythonJobCommand returns the command line that runs a Python function as a
 // job.
 func PythonJobCommand(env []string, handler string) []string {

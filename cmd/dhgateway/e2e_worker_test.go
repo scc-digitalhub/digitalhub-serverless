@@ -580,7 +580,12 @@ health: {address: "127.0.0.1:HEALTH_PORT"}
 			}
 			cancel()
 			code := <-busy
-			restarted := strings.Contains(g.log.String(), `"msg":"worker exited"`)
+			// the call is answered a moment before the gateway logs why:
+			// the line is waited for, and its absence given a second
+			restarted := false
+			for wait := time.Now().Add(time.Second); !restarted && time.Now().Before(wait); time.Sleep(10 * time.Millisecond) {
+				restarted = strings.Contains(g.log.String(), `"msg":"worker exited"`)
+			}
 			if c.survives && (code != 200 || restarted) {
 				t.Errorf("The call in flight was answered %d; worker restarted: %v", code, restarted)
 			}
@@ -588,5 +593,88 @@ health: {address: "127.0.0.1:HEALTH_PORT"}
 				t.Errorf("With a stall timeout shorter than the function blocks, the call in flight was answered %d; worker restarted: %v", code, restarted)
 			}
 		})
+	}
+}
+
+func TestAPythonFunctionLoadedOnceForItsWorkers(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "loaded")
+	config := `
+version: 1
+workload: {kind: python, handler: "e2e_preload:handler", workers: 3, preload: true}
+interfaces:
+  - {kind: http, port: HTTP_PORT}
+health: {address: "127.0.0.1:HEALTH_PORT"}
+`
+	g := start(t, config, "E2E_PRELOAD_MARKER="+marker)
+	g.waitReady()
+	loads := func() int {
+		data, _ := os.ReadFile(marker)
+		return strings.Count(string(data), "loaded in")
+	}
+	if loads() != 1 {
+		t.Errorf("The function was loaded %d times for three workers", loads())
+	}
+	// three workers answer, each a process of its own that did not load the
+	// function itself
+	pids, ids := map[float64]bool{}, map[any]bool{}
+	var holder float64
+	deadline := time.Now().Add(10 * time.Second)
+	for len(pids) < 3 && time.Now().Before(deadline) {
+		done := make(chan string, 6)
+		for range 6 {
+			go func() {
+				_, _, body := g.get("/")
+				done <- body
+			}()
+		}
+		for range 6 {
+			var seen map[string]any
+			if err := json.Unmarshal([]byte(<-done), &seen); err != nil {
+				continue
+			}
+			pid, _ := seen["pid"].(float64)
+			holder, _ = seen["loaded_in"].(float64)
+			if pid == holder || seen["forked_in"] != seen["pid"] || seen["model_bytes"] != float64(8<<20) {
+				t.Fatalf("A worker says: %v", seen)
+			}
+			pids[pid], ids[seen["worker_id"]] = true, true
+		}
+	}
+	if len(pids) != 3 || len(ids) != 3 {
+		t.Fatalf("Workers seen: pids %v, ids %v", pids, ids)
+	}
+
+	// a worker that ends is replaced by a copy: the gateway stays ready with
+	// the two others, and the function is not loaded again
+	g.get("/exit")
+	deadline = time.Now().Add(10 * time.Second)
+	replaced := false
+	for !replaced && time.Now().Before(deadline) {
+		_, _, body := g.get("/")
+		var seen map[string]any
+		if json.Unmarshal([]byte(body), &seen) == nil {
+			if pid, _ := seen["pid"].(float64); pid != 0 && !pids[pid] {
+				replaced = true
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !replaced || loads() != 1 {
+		t.Errorf("After a worker ended: replaced %v, the function loaded %d times", replaced, loads())
+	}
+
+	g.cmd.Process.Signal(syscall.SIGTERM) // nolint: errcheck
+	if code := g.exit(15 * time.Second); code != 0 {
+		t.Errorf("Exit code %d after SIGTERM", code)
+	}
+	// nothing is left: not the workers, not the process they came from
+	time.Sleep(200 * time.Millisecond)
+	for pid := range pids {
+		if syscall.Kill(int(pid), 0) == nil {
+			t.Errorf("Worker %d is still there", int(pid))
+		}
+	}
+	if syscall.Kill(int(holder), 0) == nil {
+		t.Errorf("The process that held the function, %d, is still there", int(holder))
 	}
 }

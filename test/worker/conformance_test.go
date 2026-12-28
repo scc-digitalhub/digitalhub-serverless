@@ -474,6 +474,7 @@ func targets(t *testing.T) []target {
 		return append([]string{python, "-u", "-m", "dhserverless.worker", "--handler", "conformance:handler"}, arguments...)
 	}
 	pythonSocket, pythonTCP := shortSocket(t), freeTCP(t)
+	preloadSocket, preloadConcurrent := shortSocket(t), shortSocket(t)
 	return append(all,
 		target{name: "python", command: reference("--fd", "3"), env: []string{env}},
 		target{name: "python-concurrent", command: reference("--fd", "3", "--concurrency", "4"), env: []string{env}},
@@ -481,6 +482,12 @@ func targets(t *testing.T) []target {
 			listen: listening(pythonSocket, reference("--listen", pythonSocket, "--hello-timeout", "1"), env)},
 		target{name: "python-listening-concurrent", address: pythonTCP,
 			listen: listening(pythonTCP, reference("--listen", pythonTCP, "--concurrency", "4", "--hello-timeout", "1"), env)},
+		// the process that loads the function once and forks a worker for
+		// each connection: to the gateway, a worker that listens
+		target{name: "python-preloaded", address: preloadSocket,
+			listen: listening(preloadSocket, reference("--preload", "--listen", preloadSocket, "--hello-timeout", "1"), env)},
+		target{name: "python-preloaded-concurrent", address: preloadConcurrent,
+			listen: listening(preloadConcurrent, reference("--preload", "--listen", preloadConcurrent, "--concurrency", "4", "--hello-timeout", "1"), env)},
 	)
 }
 

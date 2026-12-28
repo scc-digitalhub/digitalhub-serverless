@@ -5,6 +5,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -419,5 +420,204 @@ func TestPoolReportsWhenItsProcessesAreStarted(t *testing.T) {
 	defer mu.Unlock()
 	if len(order) < 2 || order[0] != "started" {
 		t.Errorf("Expected started before ready, got %v", order)
+	}
+}
+
+// startPreloaded starts a pool whose workers are forked from one process
+// that has loaded a handler of py/tests/handlers. It returns the pool and
+// the file in which init_context notes each of its runs.
+func startPreloaded(t *testing.T, handler string, concurrency int, change func(*Options), env ...string) (*Pool, string, error) {
+	t.Helper()
+	python := testPython(t)
+	packages := pythonPackageDir(t)
+	marker := filepath.Join(t.TempDir(), "inits")
+	environment := append(append(os.Environ(),
+		"DH_PYTHON="+python, "PRELOAD_MARKER="+marker,
+		"PYTHONPATH="+packages+string(os.PathListSeparator)+filepath.Join(packages, "tests", "handlers")), env...)
+	opts := Options{
+		Env: environment, Workers: 3, Restart: true, InitTimeout: 30 * time.Second, StopGrace: 2 * time.Second,
+		Preload: PythonPreloadCommand(environment, handler, concurrency),
+	}
+	if change != nil {
+		change(&opts)
+	}
+	pool := NewPool(opts)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		pool.Close(ctx) // nolint: errcheck
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return pool, marker, pool.Start(ctx)
+}
+
+// inits is how many times init_context ran, by the file it writes to.
+func inits(t *testing.T, marker string) int {
+	t.Helper()
+	data, _ := os.ReadFile(marker)
+	return strings.Count(string(data), "init_context in")
+}
+
+// seenBy asks every worker of the pool what it is: a call at a time goes to
+// the worker with the fewest in flight, so calls held together reach all.
+func seenBy(t *testing.T, pool *Pool, path string, workers int) []map[string]any {
+	t.Helper()
+	var mu sync.Mutex
+	var all []map[string]any
+	var wg sync.WaitGroup
+	hold := make(chan struct{})
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			response, err := pool.Invoke(ctx, event(path))
+			<-hold
+			if err != nil {
+				t.Errorf("Invoke: %v", err)
+				return
+			}
+			var seen map[string]any
+			if err := json.Unmarshal(response.Body, &seen); err != nil {
+				t.Errorf("Not what a worker says of itself: %q", response.Body)
+				return
+			}
+			mu.Lock()
+			all = append(all, seen)
+			mu.Unlock()
+		}()
+	}
+	close(hold)
+	wg.Wait()
+	return all
+}
+
+func TestWorkersAreForkedFromAProcessThatLoadedTheFunction(t *testing.T) {
+	pool, marker, err := startPreloaded(t, "preloaded:handler", 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// init_context ran once, for three workers
+	if count := inits(t, marker); count != 1 {
+		t.Errorf("init_context ran %d times", count)
+	}
+	if state := pool.State(); state.Ready != 3 || pool.Capacity() != 3 {
+		t.Errorf("State %+v, capacity %d", state, pool.Capacity())
+	}
+	pids := pool.Pids()
+	if len(pids) != 3 {
+		t.Fatalf("Pids: %v", pids)
+	}
+	// each worker is a process of its own, with what was loaded elsewhere,
+	// and its own number
+	loaded, ids := map[any]bool{}, map[any]bool{}
+	var holder int
+	for attempt := 0; attempt < 20 && len(ids) < 3; attempt++ {
+		for _, seen := range seenBy(t, pool, "/", 3) {
+			pid := int(seen["pid"].(float64))
+			holder = int(seen["loaded_in"].(float64))
+			if pid == holder || seen["forked_in"] != seen["pid"] || seen["init_context"] != float64(1) || seen["after_fork"] != float64(1) ||
+				int(seen["parent"].(float64)) != holder {
+				t.Fatalf("A worker says: %v", seen)
+			}
+			loaded[seen["loaded_in"]], ids[seen["worker_id"]] = true, true
+		}
+	}
+	if len(loaded) != 1 || len(ids) != 3 {
+		t.Errorf("Loaded in %v, worker ids %v", loaded, ids)
+	}
+
+	// A worker that ends is forked again: the function is not loaded again.
+	syscall.Kill(pids[0], syscall.SIGKILL) // nolint: errcheck
+	eventually(t, "the worker is replaced", func() bool {
+		after := pool.Pids()
+		return len(after) == 3 && pool.State().Ready == 3 && !slicesContain(after, pids[0])
+	})
+	if count := inits(t, marker); count != 1 {
+		t.Errorf("init_context ran %d times after a worker was replaced", count)
+	}
+
+	// The process they are forked from ends: its workers go with it, and
+	// the pool starts over, loading the function again.
+	before := pool.Pids()
+	syscall.Kill(holder, syscall.SIGKILL) // nolint: errcheck
+	eventually(t, "the function is loaded again", func() bool { return inits(t, marker) == 2 })
+	eventually(t, "three new workers are ready", func() bool {
+		after := pool.Pids()
+		if len(after) != 3 || pool.State().Ready != 3 {
+			return false
+		}
+		for _, pid := range before {
+			if slicesContain(after, pid) {
+				return false
+			}
+		}
+		return true
+	})
+	if response := invoke(t, pool, event("/")); response.StatusCode != 200 {
+		t.Errorf("A call after it: %d", response.StatusCode)
+	}
+
+	// at the end nothing is left: not the workers, not what they came from
+	last := pool.Pids()
+	var again map[string]any
+	json.Unmarshal(invoke(t, pool, event("/")).Body, &again) // nolint: errcheck
+	last = append(last, int(again["loaded_in"].(float64)))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool.Close(ctx) // nolint: errcheck
+	eventually(t, "every process is gone", func() bool {
+		for _, pid := range last {
+			if syscall.Kill(pid, 0) == nil {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+func slicesContain(values []int, wanted int) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+func TestForkedWorkersOfAnAsyncFunction(t *testing.T) {
+	// what belongs to an event loop is made in after_fork, in each worker
+	pool, _, err := startPreloaded(t, "preloaded_async:handler", 4, func(o *Options) { o.Workers = 2 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pool.Capacity() != 8 {
+		t.Errorf("Capacity %d of two workers that take four events each", pool.Capacity())
+	}
+	for range 6 {
+		if body := string(invoke(t, pool, event("/")).Body); body != "made in after_fork|same loop: True|loaded elsewhere: True" {
+			t.Errorf("A worker says %q", body)
+		}
+	}
+}
+
+func TestAFunctionThatCannotBeLoadedBeforeAFork(t *testing.T) {
+	for name, c := range map[string]struct {
+		handler string
+		env     string
+		want    string
+	}{
+		"init_context fails":       {"preloaded:handler", "PRELOAD_FAILS=1", "the model could not be loaded"},
+		"init_context is async":    {"preloaded_async_init:handler", "X=1", "with preload, init_context runs before the workers are forked"},
+		"after_fork fails":         {"preloaded:handler", "PRELOAD_AFTER_FORK_FAILS=1", "the worker could not be set up"},
+		"the handler is not there": {"preloaded:missing", "X=1", "missing"},
+	} {
+		_, _, err := startPreloaded(t, c.handler, 1, func(o *Options) { o.Workers = 2; o.Restart = false }, c.env)
+		var initErr *InitError
+		if !errors.As(err, &initErr) || !strings.Contains(initErr.Message, c.want) {
+			t.Errorf("%s: the start ended with %v", name, err)
+		}
 	}
 }

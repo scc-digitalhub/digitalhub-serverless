@@ -137,9 +137,6 @@ func supported(cfg *config.Config) error {
 	workload := cfg.Workload
 	switch workload.Kind {
 	case config.KindPython:
-		if workload.Preload {
-			return errors.New("workload.preload is not implemented yet (phase 7 of the plan)")
-		}
 	case config.KindCommand:
 	case config.KindTVM:
 		if !tvm.Available {
@@ -877,11 +874,17 @@ func startWorkers(ctx context.Context, cfg *config.Config, env []string, gates *
 	// the workers log at the level of the gateway
 	env = supervisor.SetEnv(env, "DH_LOG_LEVEL", cfg.Log.Level)
 	var command func(workerID int) []string
+	var preload func(socket string) []string
 	external := false
 	switch {
 	case workload.Kind == config.KindPython:
 		env = supervisor.SetEnv(worker.PythonEnv(env), "DH_LOG_LEVEL", cfg.Log.Level)
 		command = worker.PythonWorkerCommand(env, workload.Handler, workload.Concurrency)
+		if workload.Preload {
+			// the function is loaded once, and the workers are forked from
+			// the process that holds it
+			preload = worker.PythonPreloadCommand(env, workload.Handler, workload.Concurrency)
+		}
 	case workload.Address != "":
 		external = true
 	default:
@@ -899,6 +902,7 @@ func startWorkers(ctx context.Context, cfg *config.Config, env []string, gates *
 	}
 	pool := worker.NewPool(worker.Options{
 		Command:      command,
+		Preload:      preload,
 		Address:      workload.Address,
 		Env:          env,
 		Workers:      workload.Workers,
