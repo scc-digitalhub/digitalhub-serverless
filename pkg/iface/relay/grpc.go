@@ -77,14 +77,21 @@ type GRPCCall struct {
 	// first bytes of the message it is not shown whole, for the attributes
 	// of the span alone: what it returns as an error is not looked at.
 	Limit int
-	// Each is shown the first bytes of every message of the call as it is
-	// relayed, the first one included: fromClient says which way it goes.
-	// It is for a call that is a long stream, whose messages say what
-	// happens on it. The two directions call it at the same time, and it
-	// must not keep the bytes.
-	Each func(fromClient bool, head []byte)
-	// Done is called once when the call is over, however it ended. What it
-	// returns is added to the span.
+	// Each is shown every message of the call as it is relayed, the first
+	// one included: its first bytes or, with EachWhole, all of it. fromClient
+	// says which way it goes. It is for a call that is a long stream, whose
+	// messages say what happens on it. The two directions call it at the
+	// same time, and it must not keep the bytes.
+	//
+	// A message shown whole is not copied when it came in one piece, as an
+	// uncompressed one does; it is for an interface that reads the tags of
+	// a message and passes over its values, wherever they are.
+	Each      func(fromClient bool, message []byte)
+	EachWhole bool
+	// Done is called once for every call, when it is over, however it
+	// ended: also for one the gateway refused before it relayed anything,
+	// for lack of capacity or because it is stopping. What it returns is
+	// added to the span of a call that was relayed.
 	Done func() []attribute.KeyValue
 }
 
@@ -287,7 +294,9 @@ func (g *GRPC) handle(_ any, downstream grpc.ServerStream) error {
 	// answer is what the client gets when the call ends: the status of the
 	// workload, as it gave it, or the gateway's own
 	var answer error
+	relayed := false
 	err := g.opts.Pipeline.Stream(downstream.Context(), call, func(ctx context.Context) (int, error) {
+		relayed = true
 		code, relayErr := g.relay(ctx, method, incoming, outgoing, downstream, described, &answer, sent, received)
 		span := trace.SpanFromContext(ctx)
 		span.SetAttributes(attribute.Int("rpc.grpc.status_code", int(code)))
@@ -304,6 +313,10 @@ func (g *GRPC) handle(_ any, downstream grpc.ServerStream) error {
 		// the code is the status of the call in the access log
 		return int(code), relayErr
 	})
+	if !relayed && described.Done != nil {
+		// refused before it was relayed: the interface still hears of it
+		described.Done()
+	}
 	if err == nil {
 		return answer
 	}
@@ -393,7 +406,7 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 				return status.Code(err), nil
 			}
 			if described.Each != nil {
-				described.Each(true, shown(message.payload, false))
+				described.Each(true, shown(message.payload, described.EachWhole))
 			}
 			pending = message
 		}
@@ -427,7 +440,7 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 					sent.Add(message.payload.Len())
 				}
 				if described.Each != nil {
-					described.Each(true, shown(message.payload, false))
+					described.Each(true, shown(message.payload, described.EachWhole))
 				}
 			}
 			if err := upstream.SendMsg(message); err != nil {
@@ -474,7 +487,7 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 				received.Add(message.payload.Len())
 			}
 			if described.Each != nil {
-				described.Each(false, shown(message.payload, false))
+				described.Each(false, shown(message.payload, described.EachWhole))
 			}
 			if err := downstream.SendMsg(message); err != nil {
 				if message.payload != nil {

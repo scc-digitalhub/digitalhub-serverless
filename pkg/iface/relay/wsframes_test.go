@@ -4,10 +4,13 @@
 package relay
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -230,5 +233,50 @@ func TestWithoutBeingAskedTheRelayDoesNotReadAnUpgradedConnection(t *testing.T) 
 	conn.Close()
 	if span := attributesOf(t, s.spans); span["dh.websocket.messages.received"] != "" {
 		t.Errorf("Span: %v", span)
+	}
+}
+
+func TestAClientThatHasSentAllItHadStillGetsTheAnswer(t *testing.T) {
+	// A server that answers when the client has ended its side: the end of
+	// what the client sends is passed on as that, and not as the end of
+	// the connection, whether the frames are read on the way or not.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buffered, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n") // nolint: errcheck
+		buffered.Flush()                                                                                              // nolint: errcheck
+		received, _ := io.ReadAll(buffered)                                                                           // until the client ends its side
+		conn.Write(wsFrame(true, wsText, fmt.Appendf(nil, "got %d bytes", len(received)), nil))                       // nolint: errcheck
+	})
+	for _, observed := range []bool{false, true} {
+		s := relayTo(t, handler, func(options *HTTPOptions, _ *pipeline.Options) { options.ObserveWebSocket = observed })
+		conn, err := net.Dial("tcp", strings.TrimPrefix(s.URL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(5 * time.Second)) // nolint: errcheck
+		fmt.Fprintf(conn, "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+		reader := bufio.NewReader(conn)
+		response, err := http.ReadResponse(reader, nil)
+		if err != nil || response.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("observed=%v: the upgrade: %v, %v", observed, response, err)
+		}
+		message := wsFrame(true, wsText, []byte("the last words"), []byte{1, 2, 3, 4})
+		conn.Write(message)               // nolint: errcheck
+		conn.(*net.TCPConn).CloseWrite()  // nolint: errcheck
+		answer, err := io.ReadAll(reader) // what the server says after it
+		want := wsFrame(true, wsText, fmt.Appendf(nil, "got %d bytes", len(message)), nil)
+		if err != nil || !bytes.Equal(answer, want) {
+			t.Errorf("observed=%v: after its last words the client got %q, %v", observed, answer, err)
+		}
+		conn.Close()
+		if observed {
+			if span := attributesOf(t, s.spans); span["dh.websocket.messages.received"] != "1" || span["dh.websocket.messages.sent"] != "1" {
+				t.Errorf("Span: %v", span)
+			}
+		}
 	}
 }

@@ -86,10 +86,10 @@ class Connection(object):
 class Listening(object):
     """A worker process that listens on a Unix socket, or on a TCP port."""
 
-    def __init__(self, handler, concurrency=1, tcp=False, **environment_changes):
+    def __init__(self, handler, concurrency=1, tcp=False, arguments=(), path=None, **environment_changes):
         # a short path: the address of a Unix socket has about a hundred bytes
         self.directory = tempfile.mkdtemp(prefix="dhw", dir="/tmp")
-        self.path = os.path.join(self.directory, "worker.sock")
+        self.path = path or os.path.join(self.directory, "worker.sock")
         if tcp:
             probe = socket.socket()
             probe.bind(("127.0.0.1", 0))
@@ -103,9 +103,10 @@ class Listening(object):
         environment.update(environment_changes)
         self.process = subprocess.Popen(
             [sys.executable, "-u", "-m", "dhserverless.worker", "--handler", handler, "--listen", address,
-             "--concurrency", str(concurrency)],
+             "--concurrency", str(concurrency)] + list(arguments),
             env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
+        self.address = address
 
     def connect(self, **options):
         return Connection(*self.target, **options)
@@ -270,3 +271,208 @@ def test_a_malformed_frame_costs_the_connection_and_not_the_worker(listening, co
     again = worker.connect()
     again.until_ready()
     assert again.answer("1")[0]["t"] == "response"
+
+
+@pytest.mark.parametrize("handler,concurrency,tcp", [
+    ("slow_init:plain", 1, False),
+    ("slow_init:handler", 1, False),
+    ("slow_init:handler", 1, True),
+    ("slow_init:plain", 2, False),
+    ("slow_init:plain", 2, True),
+])
+def test_a_gateway_that_leaves_while_the_function_loads_does_not_end_the_worker(listening, handler, concurrency, tcp):
+    worker = listening(handler, concurrency=concurrency, tcp=tcp, SLOW_INIT_SECONDS="0.6")
+    first = worker.connect()
+    while True:
+        header, _ = first.receive()
+        if header["t"] == "status" and header["stage"] == "init_context":
+            break
+    # its time to wait is over: it leaves, without reading what was sent
+    first.close()
+    # the function goes on loading, and is there for the gateway that comes
+    # next: loaded once
+    second = worker.connect()
+    second.until_ready()
+    assert second.answer("1")[1] == b"initialised 1 times"
+    second.close()
+    third = worker.connect()
+    assert third.until_ready() == []
+    assert third.answer("2")[1] == b"initialised 1 times"
+    assert worker.process.poll() is None
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_a_peer_that_says_nothing_does_not_keep_the_gateway_waiting(listening, concurrency):
+    worker = listening("sample:handler", concurrency=concurrency, arguments=["--hello-timeout", "0.5"])
+    # from the first connection on, and when the function is loaded
+    for _ in range(2):
+        silent = worker.connect(hello=False)
+        began = time.time()
+        gateway = worker.connect()
+        gateway.until_ready()
+        assert time.time() - began < 3
+        assert gateway.answer("1")[0]["t"] == "response"
+        gateway.close()
+        # the silent one was shown the door
+        silent.socket.settimeout(5)
+        assert silent.socket.recv(1) == b""
+        silent.close()
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_a_signal_stops_a_worker_that_waits_for_a_hello(listening, concurrency):
+    # a long time for the hello: it is the signal that ends the wait
+    worker = listening("sample:handler", concurrency=concurrency, arguments=["--hello-timeout", "60"])
+    gateway = worker.connect()
+    gateway.until_ready()
+    gateway.close()
+    silent = worker.connect(hello=False)
+    time.sleep(0.3)
+    worker.process.send_signal(signal.SIGTERM)
+    assert worker.process.wait(timeout=5) == 0
+    silent.close()
+
+
+def test_a_first_frame_that_is_not_a_hello_costs_the_connection(listening):
+    worker = listening("sample:handler")
+    for concurrency_of_first in (False, True):
+        early = worker.connect(hello=False)
+        early.event("1")
+        assert early.receive()[0]["t"] == "fatal"
+        early.socket.settimeout(5)
+        with pytest.raises(EOFError):
+            early.receive()
+        gateway = worker.connect()
+        gateway.until_ready()
+        assert gateway.answer("2")[0]["t"] == "response"
+        gateway.close()
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_the_frame_limit_is_that_of_each_gateway(listening, concurrency):
+    worker = listening("sample:handler", concurrency=concurrency)
+    small = Connection(*worker.target, hello=False)
+    small.send({"t": "hello", "v": 1, "worker_id": 0, "max_frame": (1 << 20) + 4096})
+    small.until_ready()
+    assert small.answer("big", "/big", fields={"n": 10000})[0]["t"] == "error"
+    small.close()
+    # a gateway that names no limit has the default one, not the last one
+    default = worker.connect()
+    default.until_ready()
+    header, body = default.answer("big", "/big", fields={"n": 10000})
+    assert header["t"] == "response" and len(body) == 10000
+
+
+def test_a_file_that_is_not_a_socket_is_not_removed(listening, tmp_path):
+    directory = tempfile.mkdtemp(prefix="dhw", dir="/tmp")
+    precious = os.path.join(directory, "data")
+    with open(precious, "w") as output:
+        output.write("not a socket")
+    worker = listening("sample:handler", path=precious)
+    assert worker.process.wait(timeout=20) == 1
+    assert b"is not a socket" in worker.process.stdout.read()
+    with open(precious) as kept:
+        assert kept.read() == "not a socket"
+    shutil.rmtree(directory)
+
+
+def test_a_worker_that_stops_leaves_the_socket_of_the_one_that_replaced_it(listening):
+    old = listening("sample:handler")
+    gateway = old.connect()
+    gateway.until_ready()
+    # the old one is still finishing an event when the new one starts there
+    gateway.event("slow", "/sleep", fields={"seconds": 0.8})
+    time.sleep(0.1)
+    new = listening("sample:handler", path=old.path)
+    deadline = time.time() + 10
+    inode = os.stat(old.path).st_ino
+    while os.stat(old.path).st_ino == inode and time.time() < deadline:
+        time.sleep(0.02)
+    old.process.send_signal(signal.SIGTERM)
+    assert gateway.receive()[0]["t"] == "response"
+    assert old.process.wait(timeout=20) == 0
+    # the new one is still reached where it listens
+    assert os.path.exists(old.path)
+    again = new.connect()
+    again.until_ready()
+    assert again.answer("1")[0]["t"] == "response"
+
+
+def test_the_socket_takes_the_mode_it_is_given(listening):
+    worker = listening("sample:handler", arguments=["--socket-mode", "660"])
+    gateway = worker.connect()
+    gateway.until_ready()
+    assert os.stat(worker.path).st_mode & 0o777 == 0o660
+
+
+def test_listening_beyond_the_loopback_is_said(listening):
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    environment = dict(os.environ, PYTHONPATH=os.pathsep.join([PACKAGE_ROOT, HANDLERS]))
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-m", "dhserverless.worker", "--handler", "sample:handler", "--listen", "tcp://0.0.0.0:%d" % port],
+        env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    try:
+        gateway = Connection(socket.AF_INET, ("127.0.0.1", port))
+        gateway.until_ready()
+        process.send_signal(signal.SIGTERM)
+        output = process.communicate(timeout=20)[0].decode()
+    finally:
+        if process.poll() is None:
+            process.kill()
+    assert "not authenticated" in output and process.returncode == 0
+
+
+def test_an_event_that_comes_with_the_signal_is_not_dropped():
+    """The signal may fall between the wait for a frame and its reading: the
+    event that is there is answered, and the worker stops after it."""
+    from dhserverless import worker as worker_module
+
+    if HANDLERS not in sys.path:
+        sys.path.insert(0, HANDLERS)
+    ours, theirs = socket.socketpair()
+    ours.settimeout(20)
+    served = worker_module.Worker("sample:handler", 0)
+    served.init_context = served.load(lambda header: None)
+    control = worker_module.Control()
+    channel = worker_module.Channel(theirs)
+    wait = channel.await_frame
+
+    def interrupted():
+        wait()  # the frame is there
+        control.stopping = True
+        raise worker_module.Stopped()
+
+    channel.await_frame = interrupted
+    header = {"t": "event", "id": "last", "kind": "http", "name": "http", "method": "GET", "path": "/", "url": "/",
+              "headers": {}, "fields": {}, "content_type": "", "ts": 1767225600000, "has_body": False}
+    ours.sendall(protocol.encode(header))
+    assert worker_module.BlockingServer(served, channel, control).serve(served.init_context) == worker_module.EXIT_OK
+    received = b""
+    ours.settimeout(1)
+    try:
+        while True:
+            piece = ours.recv(65536)
+            if not piece:
+                break
+            received += piece
+    except socket.timeout:
+        pass
+    assert b'"ready"' in received and b'"response"' in received and b'"last"' in received
+
+    # with nothing there, the signal ends the wait
+    control = worker_module.Control()
+    channel = worker_module.Channel(theirs)
+
+    def stopped():
+        control.stopping = True
+        raise worker_module.Stopped()
+
+    channel.await_frame = stopped
+    with pytest.raises(worker_module.Stopped):
+        worker_module.BlockingServer(served, channel, control).serve(served.init_context)
+    ours.close()
+    theirs.close()

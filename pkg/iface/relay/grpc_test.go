@@ -573,6 +573,54 @@ func TestEveryMessageOfAStreamIsShown(t *testing.T) {
 	}
 }
 
+func TestACallThatIsRefusedIsHeardOfToo(t *testing.T) {
+	var opened, done atomic.Int32
+	var whole atomic.Int64
+	s := relayGRPC(t, func(options *GRPCOptions, limits *pipeline.Options) {
+		limits.MaxInFlight, limits.QueueTimeout, limits.Timeout = 1, 50*time.Millisecond, 400*time.Millisecond
+		options.Describe = func(string) GRPCCall {
+			opened.Add(1)
+			return GRPCCall{
+				// a message shown whole, wherever in it what is looked for is
+				EachWhole: true,
+				Each: func(fromClient bool, message []byte) {
+					if fromClient {
+						whole.Store(int64(len(message)))
+					}
+				},
+				Done: func() []attribute.KeyValue {
+					done.Add(1)
+					return nil
+				},
+			}
+		}
+	})
+	slow := make(chan error, 1)
+	go func() {
+		_, _, _, err := invoke(s.conn, context.Background(), "/test.Echo/Slow", make([]byte, 5000))
+		slow <- err
+	}()
+	for s.echo.calls.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// no room for a second call: the gateway refuses it, and the interface
+	// that described it is told that it is over, as for any other
+	if _, _, _, err := invoke(s.conn, context.Background(), "/test.Echo/Unary", []byte("x")); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("The second call: %v", err)
+	}
+	if opened.Load() != 2 || done.Load() != 1 {
+		t.Errorf("After the refusal: %d calls described, %d ended", opened.Load(), done.Load())
+	}
+	<-slow
+	deadline := time.Now().Add(2 * time.Second)
+	for done.Load() != 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if done.Load() != 2 || whole.Load() != 5000 {
+		t.Errorf("%d calls ended; the interface was shown %d bytes of a message of 5000", done.Load(), whole.Load())
+	}
+}
+
 func TestTheWaitForTheFirstMessageIsPartOfTheCall(t *testing.T) {
 	s := relayGRPC(t, func(options *GRPCOptions, limits *pipeline.Options) {
 		limits.Timeout = 200 * time.Millisecond

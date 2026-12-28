@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 )
 
@@ -42,6 +43,9 @@ func parseAddress(text string) (endpoint, error) {
 		if !strings.HasPrefix(path, "/") {
 			return endpoint{}, fmt.Errorf("workload.address: the path of a Unix socket must be absolute, as in unix:///run/worker.sock; got %q", text)
 		}
+		if strings.HasSuffix(path, "/") {
+			return endpoint{}, fmt.Errorf("workload.address: the path of a Unix socket names a file, as in unix:///run/worker.sock; got %q", text)
+		}
 		return endpoint{network: "unix", address: path}, nil
 	}
 	address, found := strings.CutPrefix(text, "tcp://")
@@ -51,6 +55,9 @@ func parseAddress(text string) (endpoint, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil || host == "" || port == "" {
 		return endpoint{}, fmt.Errorf("workload.address must be unix:///path or tcp://host:port; got %q", text)
+	}
+	if number, err := strconv.Atoi(port); err != nil || number < 1 || number > 65535 {
+		return endpoint{}, fmt.Errorf("workload.address: the port of tcp://host:port is a number from 1 to 65535; got %q", text)
 	}
 	return endpoint{network: "tcp", address: address}, nil
 }

@@ -25,6 +25,7 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/extproc/extproctest"
@@ -275,18 +276,32 @@ func TestThePhaseOfAMessageIsReadFromWhereItBegins(t *testing.T) {
 		ObservabilityMode: true,
 		Request:           &epb.ProcessingRequest_ResponseBody{ResponseBody: &epb.HttpBody{Body: make([]byte, 5000)}},
 	})
+	// Metadata of megabytes, written before the member that names the phase:
+	// the member is found by passing over what comes before it.
+	values := map[string]*structpb.Value{}
+	for index := range 200 {
+		values[fmt.Sprint("key-", index)] = structpb.NewStringValue(strings.Repeat("v", 10000))
+	}
+	large := encoded(&epb.ProcessingResponse{
+		DynamicMetadata: &structpb.Struct{Fields: values},
+		Response:        &epb.ProcessingResponse_StreamedImmediateResponse{StreamedImmediateResponse: &epb.StreamedImmediateResponse{}},
+	})
+	if len(large) < 1<<20 {
+		t.Fatalf("the message of the test has %d bytes", len(large))
+	}
 	for name, c := range map[string]struct {
 		head   []byte
 		phases map[int32]string
 		want   string
 	}{
-		"request headers":      {encoded(headersOf("/")), nil, "request_headers"},
-		"a body, cut":          {observed[:1024], nil, "response_body"},
-		"an immediate answer":  {encoded(&epb.ProcessingResponse{Response: &epb.ProcessingResponse_ImmediateResponse{ImmediateResponse: &epb.ImmediateResponse{}}}), map[int32]string{}, "immediate_response"},
-		"an answer to a phase": {encoded(&epb.ProcessingResponse{Response: &epb.ProcessingResponse_ResponseTrailers{ResponseTrailers: &epb.TrailersResponse{}}}), map[int32]string{}, "response_trailers"},
-		"an empty message":     {nil, nil, ""},
-		"not a message":        {[]byte{0xff, 0xff, 0xff, 0xff}, nil, ""},
-		"no phase":             {encoded(&epb.ProcessingRequest{ObservabilityMode: true}), nil, ""},
+		"request headers":              {encoded(headersOf("/")), nil, "request_headers"},
+		"a body, cut":                  {observed[:1024], nil, "response_body"},
+		"an immediate answer":          {encoded(&epb.ProcessingResponse{Response: &epb.ProcessingResponse_ImmediateResponse{ImmediateResponse: &epb.ImmediateResponse{}}}), map[int32]string{}, "immediate_response"},
+		"an answer to a phase":         {encoded(&epb.ProcessingResponse{Response: &epb.ProcessingResponse_ResponseTrailers{ResponseTrailers: &epb.TrailersResponse{}}}), map[int32]string{}, "response_trailers"},
+		"a phase after a large member": {large, map[int32]string{}, "immediate_response"},
+		"an empty message":             {nil, nil, ""},
+		"not a message":                {[]byte{0xff, 0xff, 0xff, 0xff}, nil, ""},
+		"no phase":                     {encoded(&epb.ProcessingRequest{ObservabilityMode: true}), nil, ""},
 	} {
 		phases := requestPhases
 		if c.phases != nil {

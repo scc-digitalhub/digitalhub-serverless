@@ -89,13 +89,15 @@ type inFrame struct {
 
 // writeFrame writes one frame. The prefix, the header and the body go out in
 // one call, which is one system call on a socket, without copying the body.
-func writeFrame(w io.Writer, header any, body []byte) error {
+// It returns how many bytes of the frame were written: after an error, a
+// frame of which some went out leaves the connection of no use.
+func writeFrame(w io.Writer, header any, body []byte) (int64, error) {
 	encoded, err := json.Marshal(header)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(encoded) > MaxHeaderSize {
-		return fmt.Errorf("%w: header of %d bytes", ErrFrame, len(encoded))
+		return 0, fmt.Errorf("%w: header of %d bytes", ErrFrame, len(encoded))
 	}
 	prefix := make([]byte, 8, 8+len(encoded))
 	binary.BigEndian.PutUint32(prefix[0:4], uint32(len(encoded)))
@@ -104,8 +106,7 @@ func writeFrame(w io.Writer, header any, body []byte) error {
 	if len(body) > 0 {
 		buffers = append(buffers, body)
 	}
-	_, err = buffers.WriteTo(w)
-	return err
+	return buffers.WriteTo(w)
 }
 
 // readFrame reads one frame and returns its raw header and its body.

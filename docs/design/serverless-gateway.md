@@ -454,6 +454,11 @@ Interfaces are registered by kind with a factory that receives its configuration
 workload and the pipeline. The per-trigger `event.go` implementations of the SDK's event interface
 are replaced by building a `core.Event` directly.
 
+As implemented through phase 6, there is no such registration: `cmd/dhgateway/main.go`
+names every kind in two switches, one that validates and one that starts. The packages
+of the interfaces and of the workloads do not name each other's kinds, and meet through
+the types above. Phase 8 of the plan brings the code to what this section says.
+
 ### 6.5 Pipeline: the common functions
 
 The pipeline is the only place that implements the common functions. Both paths go through
@@ -706,12 +711,61 @@ As implemented in phase 6 (`pkg/workload/worker`, `kind: worker`):
   a worker sends nothing before `hello`, and does not answer a `hello` of another
   version with `ready`.
 - **Conformance.** `test/worker` drives a worker as the gateway does, with a codec of
-  its own, and checks it section by section of the specification: 17 checks, against
+  its own, and checks it section by section of the specification: 17 checks at first, against
   the reference worker and against a second one in Go written from the document alone
   (`test/worker/sampleworker`), each managed and listening, each with one event at a time
   and with four. `DH_WORKER_COMMAND` and `DH_WORKER_ADDRESS` point it at another worker.
   Writing it found a defect of the reference worker's new mode: a connection that it
   meant to close after a malformed frame stayed open, held by a buffered reader.
+
+After the review of the phase ([phase6-review.md](phase6-review.md)), which found the
+connection to a worker wanting when one side is slow, silent or leaves early:
+
+- **A write to a worker ends with its call.** The sending of an event is bounded by
+  the deadline of the call and ends when its client leaves; the calls that wait to
+  write after it stop waiting at their own deadlines. A frame cut in the middle leaves
+  the link of no use: it is given up, which for an external worker means a new
+  connection and for a managed one a new process. At a stop, what the gateway says to
+  a worker is given two seconds, and a write that is blocked then is ended. This is
+  code that managed workers share and that phase 1 wrote.
+- **Streams, on a shared connection.** The reader of the connection used to wait for
+  the reader of one stream, and every other answer behind it. A worker that takes one
+  event at a time keeps that pacing, which is flow control from the client to the
+  handler at no cost in memory. One that takes several has a queue for each stream,
+  bounded at 8 MiB (`StreamBacklog`, not in the configuration): a stream that passes
+  it is ended with an error, its client is cut, and the worker is sent `cancel`. The
+  protocol has no flow control for one event, so the choice is between this bound
+  and blocking; the specification states it.
+- **The calls in flight are not bounded at the first start** for an external worker:
+  the pool holds each call to what the worker takes now, and the pipeline has no bound
+  of its own unless `maxInFlight` is set. The wait for a place is then inside the
+  workload, and counted in `dh.gateway.upstream.duration` and not in
+  `dh.gateway.wait.duration`.
+- **States are reported in order**, under one lock, and the one that ends the wait of
+  the start is reported before the start returns.
+- **Why a connection was of no use is kept** until the worker is ready: a `fatal`, a
+  frame that is not one (which the gateway says it closed for), are in the detail
+  after the "connection refused" that follows them.
+- **TCP connections are probed** from both sides after 10 s of silence, every 5 s, 3
+  times.
+- **The reference worker that listens** gives what connected 5 s to say `hello`; is not
+  ended by a gateway that leaves while `init_context` runs, which for an async function
+  it was; stops on a signal also while it waits for a `hello`; answers an event that
+  arrived with the signal before it stops; takes the frame limit of each gateway;
+  removes only a socket at its path, and at its end only its own; takes a mode for the
+  socket; and warns when it listens beyond the loopback.
+- **Refused by `validate`:** a port that is not one, a socket path that names a
+  directory, and `restart` with `address`.
+- **`extproc`** is shown each message whole, without a copy when it came in one piece:
+  the member that names the phase is found also after a larger one.
+- **A WebSocket connection whose frames are read** keeps its half-close: a client that
+  ended its side still gets what the server answers.
+- The conformance suite has three more checks, 20 in all: a first frame that is not
+  `hello`, a gateway that leaves before `ready`, a peer that says nothing.
+
+Left as it is, and said in the specification: with a `concurrency` above 1, a plain
+handler that a closed connection left running keeps its thread until it returns, while
+the next `ready` announces the full concurrency.
 
 #### 6.6.2 Events to a `server` workload: not supported
 
@@ -2156,8 +2210,63 @@ Not done:
 - [ ] Proposal for Core: using the gateway in the `container` and model-serving runtimes,
       as a managed child (T1) or as a sidecar (T2).
 
-Rough total: about 9 weeks for phases 0–4, 7 more for phases 5–7, for one engineer, not
-counting the Core changes. These are estimates, not measurements.
+### Phase 8: one description for each interface kind (about 1 week)
+
+Today a new interface is written in its package and then named in several places of
+`cmd/dhgateway/main.go` and in the schema, which have to agree. This phase gives each
+kind one description, without changing what the gateway does.
+
+What it removes:
+
+| Today | Where |
+|---|---|
+| Two switches over the interface kinds, one that validates and one that starts | `supported()`, `startInterface()` |
+| The support matrix of section 6.2 written three times | the schema, `supported()`, type assertions when an interface starts |
+| Two ways to choose the stream path: by what the workload can do (`http`, `extproc`, `websocket`), and by its kind (`openinference`) | `startInterface()` |
+| A workload that reads the kinds of the interfaces, to choose its readiness check | `serverOptions()` |
+| Defaults that depend on an interface kind | `queueTimeout` of 60 s with `openinference`, in `runService()` |
+
+Tasks:
+
+- [ ] **A table of interface descriptions**, one for each kind: its name, a function
+      that validates its attributes, a function that starts it. The table is a list
+      written out in one place. Kinds do not register themselves at program start: what
+      a gateway is built with stays readable in one file, and there is no order of
+      initialisation to depend on.
+- [ ] **What a workload can do, from its configuration**: events, HTTP upstream, gRPC
+      upstream, typed tensors, run to completion. `dhgateway validate` starts nothing,
+      and a `server` has an HTTP upstream only when `workload.http` is set, so this is
+      computed from the configuration and not asked of a running workload. Validation
+      and start both use it, and `openinference` chooses its path as the others do.
+- [ ] **A test that the schema and the table agree**, for every pair of workload kind
+      and interface kind. The schema stays written by hand and normative: Core tests
+      against it. It is checked against the code, not generated from it.
+- [ ] **Defaults of a protocol declared by its interface**: the readiness check a
+      server is held to when the configuration names none (`openai`, `openinference`),
+      and the default `queueTimeout`. `serverOptions()` and `runService()` stop reading
+      interface kinds.
+- [ ] **One way for a workload to report its gates.** The three ways to start a
+      workload stay three: their gates and their exit codes differ for reasons that
+      section 6.6 gives. They are handed the same reporter in place of each wiring its
+      own.
+
+Not part of it:
+
+- Kinds that register themselves, or are added from outside this repository. There are
+  eight interface kinds and five workload kinds, in one repository, and few new ones in
+  sight. This is to be looked at again if kinds are written elsewhere, or if several
+  become optional at build time as `tvm` is.
+- A single shape for every kind. `job` is a lifecycle without a listener, `rtsp` and
+  `mjpeg` read a source, a sink is a third thing: a description may say so, and is not
+  bent to hide it.
+- Any change of behaviour, of the configuration or of the schema.
+
+How it is checked: the end-to-end, conformance, worker conformance and behaviour suites
+pass unchanged, and so do the valid and invalid configurations of `pkg/config/testdata`,
+with the same messages.
+
+Rough total: about 9 weeks for phases 0–4, 7 more for phases 5–7 and 1 for phase 8, for
+one engineer, not counting the Core changes. These are estimates, not measurements.
 
 ## 10. Validation
 

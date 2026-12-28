@@ -611,8 +611,14 @@ workload:
   initTimeout: 2m                 # how long the gateway waits for it at its start
 ```
 
-- **How many calls at a time** is the worker's to say, when it is ready: `maxInFlight`
-  defaults to what the workers announce together.
+- **How many calls at a time** is the worker's to say, when it is ready. For workers the
+  gateway starts, `maxInFlight` defaults to what they announce together. An external
+  worker may come back taking more, or fewer: the calls are held to what it takes now,
+  and `maxInFlight` has no default.
+- **Streams.** A worker that takes one event at a time writes a streamed answer as fast
+  as its client reads it. One that takes several shares its connection among them: a
+  stream whose client falls more than 8 MiB behind is cut, so that the other calls do
+  not wait for it.
 - **An external worker** listens, and the gateway connects to it: one connection, on
   which the calls in flight are told apart by their ids. The gateway may start first and
   waits, with what it waits for in `GET /ready`. When the worker goes away the gateway
@@ -625,7 +631,10 @@ workload:
   listening instead of being started:
   `python -m dhserverless.worker --handler handler:handler --listen unix:///run/dh/worker.sock`.
   It loads the function once, serves one gateway after another, and on SIGTERM finishes
-  the event it is handling before it exits.
+  the event it is handling before it exits. The socket has the permissions the umask
+  of the worker leaves: run the two containers as the same user, or give the worker
+  `--socket-mode 660` and a group they share. On a TCP address, listen on the loopback:
+  the worker warns when it does not.
 - **Writing a worker.** The protocol is frames of a JSON header and a raw body over one
   socket; the specification has test vectors. [test/worker](test/worker/README.md) has a
   conformance suite to run against a worker, and a second implementation in Go,

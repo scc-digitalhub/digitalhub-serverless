@@ -246,3 +246,24 @@ func (c *observedConn) Write(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+// halfClosing is an observedConn whose connection can be closed for
+// writing alone. The reverse proxy looks for the method: with it, a client
+// that has sent all it had and goes on reading still gets what the workload
+// answers; without it, the end of what the client sends closes both ways.
+type halfClosing struct {
+	*observedConn
+	closeWrite func() error
+}
+
+func (c halfClosing) CloseWrite() error { return c.closeWrite() }
+
+// observe returns the connection to the workload with its frames read as
+// they pass, and with what the connection itself can do.
+func observe(backend io.ReadWriteCloser, session *wsSession) io.ReadWriteCloser {
+	observed := &observedConn{ReadWriteCloser: backend, session: session}
+	if closer, can := backend.(interface{ CloseWrite() error }); can {
+		return halfClosing{observedConn: observed, closeWrite: closer.CloseWrite}
+	}
+	return observed
+}

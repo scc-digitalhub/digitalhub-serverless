@@ -4,10 +4,12 @@
 package worker
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -435,6 +437,11 @@ func TestTheAddressOfAnExternalWorker(t *testing.T) {
 		"http://127.0.0.1:7000":   "unix:///path or tcp://host:port",
 		"/run/worker.sock":        "unix:///path or tcp://host:port",
 		"tcp://:7000":             "unix:///path or tcp://host:port",
+		"tcp://127.0.0.1:abc":     "a number from 1 to 65535",
+		"tcp://127.0.0.1:99999":   "a number from 1 to 65535",
+		"tcp://127.0.0.1:0":       "a number from 1 to 65535",
+		"unix:///":                "names a file",
+		"unix:///run/dh/":         "names a file",
 	} {
 		err := CheckAddress(address, false)
 		if (wrong == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), wrong)) {
@@ -448,5 +455,329 @@ func TestTheAddressOfAnExternalWorker(t *testing.T) {
 	pool := NewPool(Options{Address: "worker.sock"})
 	if err := pool.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "unix:///path or tcp://host:port") {
 		t.Errorf("Start: %v", err)
+	}
+}
+
+// scripted is a worker of the test's own making: it listens at address,
+// says it is ready for as many events as concurrency says, and then does
+// what serve says with each connection.
+func scripted(t *testing.T, address string, concurrency int, serve func(conn net.Conn, frames *bufio.Reader)) {
+	t.Helper()
+	network, where, _ := strings.Cut(address, "://")
+	listener, err := net.Listen(network, where)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				frames := bufio.NewReader(conn)
+				if _, _, err := readFrame(frames, DefaultMaxFrameSize); err != nil {
+					return
+				}
+				writeFrame(conn, map[string]any{"t": "ready", "v": ProtocolVersion, "pid": 1, "concurrency": concurrency}, nil) // nolint: errcheck
+				serve(conn, frames)
+			}()
+		}
+	}()
+}
+
+// idOf reads the id of the next event the gateway sends.
+func idOf(frames *bufio.Reader) (string, error) {
+	for {
+		raw, _, err := readFrame(frames, DefaultMaxFrameSize)
+		if err != nil {
+			return "", err
+		}
+		var header struct{ T, ID string }
+		json.Unmarshal(raw, &header) // nolint: errcheck
+		if header.T == frameEvent {
+			return header.ID, nil
+		}
+	}
+}
+
+func TestAWorkerThatStopsReadingHoldsNoCallPastItsDeadline(t *testing.T) {
+	address := socketAddress(t)
+	// ready, and then nothing: frozen, or on a host that is gone
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	scripted(t, address, 4, func(net.Conn, *bufio.Reader) { <-release })
+	pool, _, err := connect(t, address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// an event that does not fit what the connection holds: its write waits
+	// for a reader that never comes
+	large := event("/large")
+	large.Body = make([]byte, 32<<20)
+	first := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		_, err := pool.Invoke(ctx, large)
+		first <- err
+	}()
+	// a call that comes while that one writes waits for the connection, and
+	// no longer than its own time
+	time.Sleep(50 * time.Millisecond)
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := pool.Invoke(ctx, event("/small")); !errors.Is(err, core.ErrTimeout) {
+		t.Errorf("The call that waited to write: %v", err)
+	}
+	if elapsed := time.Since(began); elapsed > time.Second {
+		t.Errorf("A call with 200 ms waited %s for the connection", elapsed)
+	}
+	select {
+	case err := <-first:
+		if !errors.Is(err, core.ErrTimeout) {
+			t.Errorf("The call whose write was blocked: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("A call with 300 ms is still writing after 3 s")
+	}
+	// A frame was cut in the middle: nothing can follow it on that
+	// connection, which is given up and made anew.
+	eventually(t, "the gateway connected again", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		// the event is written whole to the new connection, and waits for
+		// an answer that this worker never gives
+		_, err := pool.Invoke(ctx, event("/small"))
+		return errors.Is(err, core.ErrTimeout) && pool.Ready(context.Background()) == nil
+	})
+}
+
+func TestAWorkerThatStopsReadingDoesNotKeepTheGatewayFromStopping(t *testing.T) {
+	address := socketAddress(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	scripted(t, address, 4, func(net.Conn, *bufio.Reader) { <-release })
+	pool, _, err := connect(t, address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a client without a deadline, whose event the worker does not take
+	large := event("/large")
+	large.Body = make([]byte, 32<<20)
+	blocked := make(chan error, 1)
+	go func() {
+		_, err := pool.Invoke(context.Background(), large)
+		blocked <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	pool.Close(ctx) // nolint: errcheck
+	if elapsed := time.Since(began); elapsed > 2*time.Second {
+		t.Errorf("Close, with a second, took %s", elapsed)
+	}
+	select {
+	case err := <-blocked:
+		if !errors.Is(err, core.ErrShutdown) && !errors.Is(err, core.ErrUpstream) {
+			t.Errorf("The call that was writing when the gateway stopped: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("The write is still blocked after the pool was closed")
+	}
+}
+
+func TestAStreamThatIsNotReadHoldsNoOtherCall(t *testing.T) {
+	address := socketAddress(t)
+	cancelled := make(chan string, 1)
+	// The first event is answered with a stream that never ends, as fast as
+	// it can be written; every other one at once. What the gateway says
+	// after the events is read too.
+	scripted(t, address, 2, func(conn net.Conn, frames *bufio.Reader) {
+		var writing sync.Mutex
+		send := func(header map[string]any, body []byte) error {
+			writing.Lock()
+			defer writing.Unlock()
+			_, err := writeFrame(conn, header, body)
+			return err
+		}
+		streaming := ""
+		for {
+			raw, _, err := readFrame(frames, DefaultMaxFrameSize)
+			if err != nil {
+				return
+			}
+			var header struct{ T, ID string }
+			json.Unmarshal(raw, &header) // nolint: errcheck
+			switch {
+			case header.T == frameCancel:
+				select {
+				case cancelled <- header.ID:
+				default:
+				}
+			case header.T != frameEvent:
+			case streaming == "":
+				streaming = header.ID
+				go func() {
+					chunk := make([]byte, 64<<10)
+					head := map[string]any{"t": "chunk", "id": streaming, "status": 200, "content_type": "application/octet-stream"}
+					for send(head, chunk) == nil {
+						head = map[string]any{"t": "chunk", "id": streaming}
+					}
+				}()
+			default:
+				send(map[string]any{"t": "response", "id": header.ID, "status": 200}, []byte("answered")) // nolint: errcheck
+			}
+		}
+	})
+	pool, _, err := connect(t, address, func(o *Options) { o.StreamBacklog = 1 << 20 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	slow, err := pool.Invoke(context.Background(), event("/stream"))
+	if err != nil || slow.Stream == nil {
+		t.Fatalf("The stream: %v, %v", slow, err)
+	}
+	// nobody reads it, and megabytes of it arrive: the other calls on the
+	// connection are answered all the same
+	for range 20 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		response, err := pool.Invoke(ctx, event("/other"))
+		cancel()
+		if err != nil || string(response.Body) != "answered" {
+			t.Fatalf("A call next to a stream that is not read: %v, %v", response, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// the stream that fell behind is ended, with what says why, and the
+	// worker is told to stop producing it
+	select {
+	case id := <-cancelled:
+		if id == "" {
+			t.Error("A cancel without an id")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("The worker was not told to stop a stream that nobody reads")
+	}
+	read := 0
+	deadline := time.After(5 * time.Second)
+reading:
+	for {
+		select {
+		case chunk, more := <-slow.Stream:
+			if !more {
+				break reading
+			}
+			read += len(chunk)
+		case <-deadline:
+			t.Fatal("The stream that was ended is still open")
+		}
+	}
+	if err := slow.StreamErr(); !errors.Is(err, ErrSlowReader) {
+		t.Errorf("The stream ended with %v after %d bytes", err, read)
+	}
+	if read > 2<<20 {
+		t.Errorf("%d bytes of the stream were kept for a reader that was not there, with a bound of 1 MiB", read)
+	}
+}
+
+func TestAStreamThatIsReadInTimeIsWhole(t *testing.T) {
+	// on a worker that takes several events, through the queue of the stream
+	address := socketAddress(t)
+	listening(t, address, "DH_SAMPLE_WORKER_CONCURRENCY=4")
+	pool, _, err := connect(t, address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ev := event("/stream")
+			ev.Fields = map[string]any{"count": 2000}
+			response, err := pool.Invoke(context.Background(), ev)
+			if err != nil {
+				t.Errorf("Invoke: %v", err)
+				return
+			}
+			var streamed strings.Builder
+			for chunk := range response.Stream {
+				streamed.Write(chunk)
+			}
+			lines := strings.Split(strings.TrimSuffix(streamed.String(), "\n"), "\n")
+			if len(lines) != 2000 || lines[0] != "chunk-0" || lines[1999] != "chunk-1999" || response.StreamErr() != nil {
+				t.Errorf("%d chunks, from %q to %q, %v", len(lines), lines[0], lines[len(lines)-1], response.StreamErr())
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestTheLastStateReportedIsTheLastState(t *testing.T) {
+	// a worker that is loaded answers hello at once: "ready" follows
+	// "starting" closely, from another goroutine
+	address := socketAddress(t)
+	listening(t, address)
+	var mu sync.Mutex
+	var last State
+	pool, _, err := connect(t, address, func(o *Options) {
+		o.OnState = func(state State) {
+			if state.Connected == 1 && state.Ready == 0 {
+				time.Sleep(100 * time.Millisecond) // the report of the older state is slow
+			}
+			mu.Lock()
+			last = state
+			mu.Unlock()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if last.Ready != 1 || pool.Ready(context.Background()) != nil {
+		t.Errorf("The pool is ready, and the last state reported is %+v", last)
+	}
+}
+
+func TestWhyAConnectionWasOfNoUseIsKept(t *testing.T) {
+	// a worker that sends what is not a frame: it is the gateway that
+	// closes, and says so
+	address := socketAddress(t)
+	scripted(t, address, 1, func(conn net.Conn, frames *bufio.Reader) {
+		conn.Write([]byte{0, 0, 0, 0, 0, 0, 0, 0}) // nolint: errcheck
+		io.Copy(io.Discard, frames)                // nolint: errcheck
+	})
+	pool, seen, err := connect(t, address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the invalid frame is in the readiness", func() bool {
+		return strings.Contains(seen.details(), "the worker sent an invalid frame, and the gateway closed the connection")
+	})
+	pool.Close(context.Background()) // nolint: errcheck
+
+	// a worker that says why it cannot serve, and is then gone: what the
+	// gateway waits for next does not hide it
+	address = socketAddress(t)
+	command := exec.Command(self(t))
+	command.Env = append(os.Environ(), "DH_SAMPLE_WORKER="+address, "DH_SAMPLE_WORKER_INIT_FAILS=1")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer command.Wait() // nolint: errcheck
+	_, _, err = connect(t, address, func(o *Options) { o.InitTimeout = 800 * time.Millisecond })
+	var notReady *NotReadyError
+	if !errors.As(err, &notReady) || !strings.Contains(notReady.Detail, "connecting to "+address) ||
+		!strings.Contains(notReady.Detail, "(before that: the worker failed to initialise: the sample worker was told to fail)") {
+		t.Errorf("At the end of the wait: %v", err)
 	}
 }

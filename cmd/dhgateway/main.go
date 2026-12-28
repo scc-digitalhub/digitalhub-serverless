@@ -166,6 +166,9 @@ func supported(cfg *config.Config) error {
 		if workload.Workers > 1 {
 			return errors.New("invalid configuration:\n  at /workload/workers: it is the number of processes the gateway starts from workload.command; a worker at workload.address is reached on one connection, and says itself how many events it takes at a time")
 		}
+		if workload.Restart != "" {
+			return errors.New("invalid configuration:\n  at /workload/restart: it says what happens when a process the gateway started exits; a worker at workload.address is not the gateway's to restart: the gateway connects to it again for as long as it takes")
+		}
 	}
 	relayed := workload.Kind == config.KindServer
 	for index, iface := range cfg.Interfaces {
@@ -386,6 +389,10 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 		workload    core.Workload
 		maxInFlight int
 		exitCode    int
+		// lanes is how many items of a live source are kept with the
+		// workload: as many as it takes calls, when the calls in flight
+		// are not bounded by that number
+		lanes int
 	)
 	switch cfg.Workload.Kind {
 	case config.KindTVM:
@@ -404,6 +411,14 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 		pool, exitCode = startWorkers(ctx, cfg, env, gates, logger, fatal)
 		if pool != nil {
 			workload, maxInFlight = pool, pool.Capacity()
+			if cfg.Workload.Address != "" {
+				// An external worker says how many events it takes each
+				// time it is connected to, and may come back with another
+				// number. The pool holds each call to what the worker
+				// takes now; a bound fixed here, at the first start, would
+				// keep a worker that came back larger from being used.
+				lanes, maxInFlight = maxInFlight, 0
+			}
 		}
 	}
 	if workload == nil {
@@ -446,7 +461,10 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 	gates.Set(obs.GateListening, obs.GatePending, "")
 	// an interface that reads a live source keeps as many items with the
 	// workload as the workload takes calls
-	lanes := max(maxInFlight, 1)
+	if cfg.Workload.MaxInFlight != nil || lanes == 0 {
+		lanes = maxInFlight
+	}
+	lanes = max(lanes, 1)
 	var services []service
 	for _, iface := range cfg.Interfaces {
 		started, address, err := startInterface(cfg, iface, workload, gateway, lanes, logger)
@@ -879,7 +897,13 @@ func startWorkers(ctx context.Context, cfg *config.Config, env []string, gates *
 		InitTimeout: workload.InitTimeout.Or(0),
 		Restart:     workload.Restart != "never",
 		Logger:      logger,
-		OnStarted:   func() { gates.Set(obs.GateStarted, obs.GatePassed, "") },
+		OnStarted: func() {
+			if !external {
+				// for an external worker the gate is the connection,
+				// which the state below reports with its address
+				gates.Set(obs.GateStarted, obs.GatePassed, "")
+			}
+		},
 		OnState: func(state worker.State) {
 			if ctx.Err() != nil {
 				// the gateway is stopping: workers that leave are not a failure

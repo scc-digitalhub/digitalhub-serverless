@@ -51,6 +51,9 @@ type Options struct {
 	// Version is the protocol version the worker says it speaks, when not
 	// the one it does.
 	Version int
+	// HelloTimeout is how long a worker that listens waits for the hello of
+	// what connected. Default five seconds.
+	HelloTimeout time.Duration
 }
 
 // header is the header of a frame: the members the worker reads and writes.
@@ -157,6 +160,9 @@ func Run(opts Options) int {
 	if opts.Concurrency < 1 {
 		opts.Concurrency = 1
 	}
+	if opts.HelloTimeout <= 0 {
+		opts.HelloTimeout = 5 * time.Second
+	}
 	w := &worker{opts: opts}
 	if opts.Listen == "" {
 		conn, err := net.FileConn(os.NewFile(uintptr(opts.FD), "gateway"))
@@ -209,11 +215,17 @@ func (w *worker) serve(conn net.Conn) outcome {
 	s := &session{conn: conn, maxFrame: defaultMaxFrame, cancels: map[string]context.CancelFunc{}}
 	reader := bufio.NewReaderSize(conn, 64<<10)
 
-	// 1. the gateway says hello first
+	// 1. The gateway says hello first. A worker that listens serves one
+	// connection at a time: what connected and says nothing is not waited
+	// for, or the gateway would wait behind it.
+	if w.opts.Listen != "" {
+		conn.SetReadDeadline(time.Now().Add(w.opts.HelloTimeout)) // nolint: errcheck
+	}
 	hello, _, err := readFrame(reader, defaultMaxFrame)
 	if err != nil {
 		return broken
 	}
+	conn.SetReadDeadline(time.Time{}) // nolint: errcheck
 	if hello.T != "hello" || hello.V != protocolVersion {
 		s.send(header{T: "fatal", Message: fmt.Sprintf("unsupported protocol version %d", hello.V)}, nil) // nolint: errcheck
 		return broken
@@ -404,6 +416,7 @@ func orEmptyFields(values map[string]any) map[string]any {
 //	DH_SAMPLE_WORKER_INIT_DELAY   how long it takes to become ready, as "300ms"
 //	DH_SAMPLE_WORKER_INIT_FAILS   set: it fails to initialise
 //	DH_SAMPLE_WORKER_VERSION      the protocol version it says it speaks
+//	DH_SAMPLE_WORKER_HELLO        how long it waits for a hello, as "1s"
 //
 // It reports false when DH_SAMPLE_WORKER is not set.
 func FromEnvironment() (Options, bool) {
@@ -419,5 +432,6 @@ func FromEnvironment() (Options, bool) {
 	opts.InitDelay, _ = time.ParseDuration(os.Getenv("DH_SAMPLE_WORKER_INIT_DELAY"))
 	opts.InitFails = os.Getenv("DH_SAMPLE_WORKER_INIT_FAILS") != ""
 	opts.Version, _ = strconv.Atoi(os.Getenv("DH_SAMPLE_WORKER_VERSION"))
+	opts.HelloTimeout, _ = time.ParseDuration(os.Getenv("DH_SAMPLE_WORKER_HELLO"))
 	return opts, true
 }

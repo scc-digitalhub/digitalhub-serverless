@@ -197,10 +197,31 @@ health: {address: "127.0.0.1:HEALTH_PORT"}
 	if code, _ := g.status("/live"); code != http.StatusOK {
 		t.Errorf("/live answers %d: the gateway must not be restarted for its neighbour", code)
 	}
-	again := listeningWorker(t, address)
+	// it comes back taking four events at a time, where it took one
+	again := listeningWorker(t, address, "DH_SAMPLE_WORKER_CONCURRENCY=4")
 	g.waitReady()
 	if code, _, body := g.post("/echo", "after the restart"); code != 200 || body != "after the restart" {
 		t.Errorf("Echo after the restart: %d %q", code, body)
+	}
+	if gate := g.gate(obs.GateStarted); gate.State != obs.GatePassed || gate.Detail != "connected to "+address {
+		t.Errorf("The started gate after the restart: %+v", gate)
+	}
+	// and is used for what it takes now, not for what it took at the start
+	began := time.Now()
+	done := make(chan int, 4)
+	for range 4 {
+		go func() {
+			code, _, _ := g.get("/sleep?ms=500")
+			done <- code
+		}()
+	}
+	for range 4 {
+		if code := <-done; code != 200 {
+			t.Errorf("A concurrent call: %d", code)
+		}
+	}
+	if elapsed := time.Since(began); elapsed > 1200*time.Millisecond {
+		t.Errorf("Four calls of 500 ms took %s on a worker that takes four at a time", elapsed)
 	}
 
 	// the gateway stops, and leaves the worker to whoever runs it
@@ -250,6 +271,18 @@ func TestConfigurationsOfAWorkerWorkload(t *testing.T) {
 		"a relative socket": {
 			`workload: {kind: worker, address: "unix://worker.sock"}`,
 			"must be absolute",
+		},
+		"a socket that is a directory": {
+			`workload: {kind: worker, address: "unix:///run/dh/"}`,
+			"names a file",
+		},
+		"a port that is not one": {
+			`workload: {kind: worker, address: "tcp://127.0.0.1:99999"}`,
+			"a number from 1 to 65535",
+		},
+		"a restart policy for a worker the gateway does not start": {
+			`workload: {kind: worker, address: "unix:///run/worker.sock", restart: never}`,
+			"a worker at workload.address is not the gateway's to restart",
 		},
 		"neither a command nor an address": {
 			`workload: {kind: worker}`,

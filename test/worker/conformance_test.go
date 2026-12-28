@@ -456,9 +456,12 @@ func targets(t *testing.T) []target {
 	all := []target{
 		{name: "sample", command: []string{executable}, env: []string{"DH_SAMPLE_WORKER=fd"}},
 		{name: "sample-concurrent", command: []string{executable}, env: []string{"DH_SAMPLE_WORKER=fd", "DH_SAMPLE_WORKER_CONCURRENCY=4"}},
-		{name: "sample-listening", address: sampleSocket, listen: listening(sampleSocket, []string{executable}, "DH_SAMPLE_WORKER="+sampleSocket)},
+		// the workers that listen are given a second to wait for a hello, for
+		// the suite not to wait the five of their default
+		{name: "sample-listening", address: sampleSocket,
+			listen: listening(sampleSocket, []string{executable}, "DH_SAMPLE_WORKER="+sampleSocket, "DH_SAMPLE_WORKER_HELLO=1s")},
 		{name: "sample-listening-concurrent", address: sampleTCP,
-			listen: listening(sampleTCP, []string{executable}, "DH_SAMPLE_WORKER="+sampleTCP, "DH_SAMPLE_WORKER_CONCURRENCY=4")},
+			listen: listening(sampleTCP, []string{executable}, "DH_SAMPLE_WORKER="+sampleTCP, "DH_SAMPLE_WORKER_CONCURRENCY=4", "DH_SAMPLE_WORKER_HELLO=1s")},
 	}
 	python, err := harness.ResolvePython()
 	if err != nil {
@@ -474,9 +477,10 @@ func targets(t *testing.T) []target {
 	return append(all,
 		target{name: "python", command: reference("--fd", "3"), env: []string{env}},
 		target{name: "python-concurrent", command: reference("--fd", "3", "--concurrency", "4"), env: []string{env}},
-		target{name: "python-listening", address: pythonSocket, listen: listening(pythonSocket, reference("--listen", pythonSocket), env)},
+		target{name: "python-listening", address: pythonSocket,
+			listen: listening(pythonSocket, reference("--listen", pythonSocket, "--hello-timeout", "1"), env)},
 		target{name: "python-listening-concurrent", address: pythonTCP,
-			listen: listening(pythonTCP, reference("--listen", pythonTCP, "--concurrency", "4"), env)},
+			listen: listening(pythonTCP, reference("--listen", pythonTCP, "--concurrency", "4", "--hello-timeout", "1"), env)},
 	)
 }
 
@@ -856,6 +860,68 @@ var checks = []struct {
 		time.Sleep(500 * time.Millisecond)
 		if got := again.call("after", "/echo", []byte("x"), nil); string(got.body) != "x" {
 			t.Errorf("After the old event ended: %s %q", got.kind, got.body)
+		}
+	}},
+
+	{"3 a first frame that is not hello is not served", func(t *testing.T, tg target) {
+		s := tg.open(t)
+		s.event("early", "/echo", []byte("x"), nil)
+		for {
+			frame, _, err := s.read()
+			if err != nil {
+				break // it closed the connection
+			}
+			if kind := frame.text("t"); kind == "ready" || frame.text("id") == "early" {
+				t.Fatalf("The worker answered a gateway that did not say hello: %v", frame)
+			} else if kind == "fatal" {
+				if !s.closed() {
+					t.Error("The worker keeps the connection of a gateway that did not say hello")
+				}
+				break
+			}
+		}
+		if !tg.managed() {
+			again, _ := tg.connect(t, nil)
+			if got := again.call("after", "/echo", []byte("x"), nil); string(got.body) != "x" {
+				t.Errorf("After a gateway that did not say hello: %q", got.body)
+			}
+		}
+	}},
+
+	{"8 a gateway that leaves before ready does not end the worker", func(t *testing.T, tg target) {
+		if tg.managed() {
+			t.Skip("a worker the gateway started ends with its connection")
+		}
+		// it says hello and is gone, before it has read a word: as one whose
+		// time to wait for the worker is over
+		for range 5 {
+			s := tg.open(t)
+			s.send(header{"t": "hello", "v": 1, "worker_id": 0}, nil)
+			s.conn.Close()
+		}
+		again, _ := tg.connect(t, nil)
+		if got := again.call("after", "/echo", []byte("x"), nil); string(got.body) != "x" {
+			t.Errorf("After gateways that left before ready: %q", got.body)
+		}
+	}},
+
+	{"8 a peer that says nothing does not keep the gateway waiting", func(t *testing.T, tg target) {
+		if tg.managed() {
+			t.Skip("a worker the gateway started has one connection")
+		}
+		// It connects and says nothing: the worker serves one connection at
+		// a time, and has to give this one up for the gateway to be served.
+		silent := tg.open(t)
+		began := time.Now()
+		again, _ := tg.connect(t, nil)
+		if got := again.call("after", "/echo", []byte("x"), nil); string(got.body) != "x" {
+			t.Errorf("Behind a peer that says nothing: %q", got.body)
+		}
+		if waited := time.Since(began); waited > 10*time.Second {
+			t.Errorf("The gateway waited %s behind a peer that says nothing", waited)
+		}
+		if !silent.closed() {
+			t.Error("The worker keeps the connection of a peer that never said hello")
 		}
 	}},
 }

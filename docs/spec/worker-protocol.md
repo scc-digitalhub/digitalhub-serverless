@@ -196,6 +196,22 @@ event carries `status`, `content_type` and `headers` as `response` does; later o
 only `t` and `id`. `{"t": "end", "id": …}` closes the stream. An `error` after the first
 `chunk` aborts the stream: the gateway cuts the client connection.
 
+The protocol has no flow control for one event: what holds a worker back is the
+connection, which all its events share. So how fast a stream is written depends on how
+many events the worker takes at a time.
+
+- **One event at a time** (`concurrency` 1). The stream has the connection to itself.
+  The gateway reads a chunk when its client has taken the one before, and the worker's
+  writes wait meanwhile: the stream is paced by whoever reads it, however slowly, and
+  nothing of it is held in memory.
+- **Several events at a time.** The gateway never stops reading the connection for one
+  stream: the answers of the other events would wait behind it. Chunks that their
+  reader has not taken wait in the gateway, in a queue of their stream, of at most 8 MiB.
+  A stream whose reader falls further behind is ended: the gateway cuts the connection
+  of its client, sends `cancel` for the event, and discards the rest. A worker that
+  streams to slow readers either takes one event at a time, or stops when it is
+  cancelled.
+
 ### `error`
 
 | Member | Type | Meaning |
@@ -259,10 +275,26 @@ gateway's, and neither side ends with the other.
   restarted may use the same `id`s again.
 - closes a connection on which it gets a malformed frame, or anything that is not a
   `hello` first, and goes on listening: whatever connected was not a gateway.
+- gives what connected a few seconds to say `hello`, and closes the connection when
+  they pass: it serves one connection at a time, and a peer that says nothing would keep
+  the gateway waiting behind it. `dhserverless` waits 5 seconds (`--hello-timeout`).
+- has its TCP connections probed while they are silent (`SO_KEEPALIVE`, with probes
+  after seconds and not after hours): a gateway whose host is gone closes nothing, and
+  would be waited for without end. `dhserverless` probes after 10 seconds of silence,
+  every 5 seconds, 3 times.
+- is not ended by a gateway that leaves at any moment, while the function initialises
+  included: it finishes initialising, and is ready for the gateway that comes next.
 - exits when whoever runs it stops it. `dhserverless` finishes the event it is handling
-  and then exits on SIGTERM, with status 0. A `stop` frame is honoured as in the managed
-  mode, but the gateway does not send one to a worker it did not start.
+  and then exits on SIGTERM, with status 0; when it waits, for a connection, a `hello`
+  or an event, it exits at once. An event that arrived together with the signal is
+  answered first. A `stop` frame is honoured as in the managed mode, but the gateway
+  does not send one to a worker it did not start.
 - exits with a non-zero status when it cannot initialise, after `fatal`.
+- on a Unix socket: removes at its start what a worker before it left at the path, if
+  that is a socket, and nothing else; removes at its end the socket it made, and not
+  one that a worker which replaced it has made there since. The socket has the
+  permissions the worker's umask leaves, so the gateway runs as the same user, or the
+  worker is given a mode for it (`--socket-mode 660` with `dhserverless`).
 
 **The gateway**
 
@@ -274,7 +306,18 @@ gateway's, and neither side ends with the other.
   (HTTP 502), reports itself not ready, and connects again, at once and then every
   second, for as long as it takes. It stays live: that the worker is away is not a
   reason to restart the gateway.
-- when it stops, sends `drain` and closes the connection. It does not send `stop`.
+- does not wait for a worker that stopped reading. The sending of an event ends with
+  the deadline of its call, or when its client leaves; a frame that was cut in the
+  middle leaves the connection of no use, and the gateway closes it and connects again.
+  (For a managed worker the same rule ends the process, which is then restarted.)
+- has its TCP connection probed while it is silent, as the worker does.
+- when it stops, sends `drain` and closes the connection, without waiting for a worker
+  that does not read. It does not send `stop`.
+
+A worker with `concurrency` above 1 that runs plain, blocking code has a limit of its
+own to know: an event left running by a connection that ended keeps its thread until it
+returns, while the next `ready` announces the full concurrency again. `dhserverless`
+does this for plain functions; the events of the next gateway then wait for a thread.
 
 The reference worker listens with
 `python -m dhserverless.worker --handler module:function --listen unix:///run/worker.sock`

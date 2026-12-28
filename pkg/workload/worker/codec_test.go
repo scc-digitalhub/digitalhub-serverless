@@ -58,7 +58,7 @@ func TestSpecificationVectors(t *testing.T) {
 		}
 		// writing the same header and body gives a frame that reads back the same
 		var written bytes.Buffer
-		if err := writeFrame(&written, v.Header, expectedBody); err != nil {
+		if _, err := writeFrame(&written, v.Header, expectedBody); err != nil {
 			t.Fatal(err)
 		}
 		again, bodyAgain, err := readFrame(&written, DefaultMaxFrameSize)
@@ -140,7 +140,7 @@ func TestFramesRoundTripThroughPython(t *testing.T) {
 		body := make([]byte, size)
 		generator.Read(body)
 		frames = append(frames, sent{header, body})
-		if err := writeFrame(&input, header, body); err != nil {
+		if _, err := writeFrame(&input, header, body); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -143,9 +143,9 @@ var (
 	}
 )
 
-// phaseOf reads which phase a message is of, from where it begins: the
-// first member that names one. The rest of the message, the headers and
-// the bodies of the request that Envoy handles, is not read.
+// phaseOf reads which phase a message is of: the first member that names
+// one. The members are passed over by their lengths: the headers and the
+// bodies of the request that Envoy handles are not read.
 func phaseOf(head []byte, phases map[protowire.Number]string) string {
 	for len(head) > 0 {
 		number, kind, tagSize := protowire.ConsumeTag(head)
@@ -181,10 +181,14 @@ func (p *PassThrough) describe(method string) relay.GRPCCall {
 	for _, name := range phaseNames {
 		counted.asked[name], counted.immediately[name] = &atomic.Int64{}, &atomic.Int64{}
 	}
-	return relay.GRPCCall{Each: counted.each, Done: counted.attributes}
+	// Each message is shown whole, without a copy: the member that names its
+	// phase may come after others of any size, and is found by passing over
+	// them. Nothing of their values is read.
+	return relay.GRPCCall{Each: counted.each, EachWhole: true, Done: counted.attributes}
 }
 
 func (s *stream) each(fromClient bool, head []byte) {
+	// head is the whole message, which is not kept
 	direction, phases, total, counts := "sent", responsePhases, &s.sent, s.immediately
 	if fromClient {
 		direction, phases, total, counts = "received", requestPhases, &s.received, s.asked

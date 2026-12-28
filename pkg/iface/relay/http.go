@@ -241,7 +241,7 @@ func NewHTTP(opts HTTPOptions) (*HTTP, error) {
 					strings.EqualFold(response.Header.Get("Upgrade"), "websocket") {
 					session := h.webSocketSession()
 					current.response.set(session)
-					response.Body = &observedConn{ReadWriteCloser: backend, session: session}
+					response.Body = observe(backend, session)
 				}
 				return nil
 			}

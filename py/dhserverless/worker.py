@@ -30,6 +30,7 @@ import inspect
 import os
 import signal
 import socket
+import stat
 import sys
 import traceback
 
@@ -45,6 +46,16 @@ _JOIN_BELOW = 64 * 1024
 EXIT_OK = 0
 EXIT_PROTOCOL = 1
 EXIT_INIT_FAILED = 2
+
+#: How long a worker that listens waits for the hello of what connected, in
+#: seconds. It serves one connection at a time: a peer that says nothing must
+#: not keep the gateway waiting behind it.
+HELLO_TIMEOUT = 5.0
+
+#: Probes of a TCP connection to a gateway that says nothing: after this many
+#: seconds of silence, every so many seconds, this many times. A gateway whose
+#: host is gone closes nothing, and would be waited for without end.
+KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_COUNT = 10, 5, 3
 
 
 def _describe(error):
@@ -113,6 +124,8 @@ class Worker(object):
             return {"t": "fatal", "message": "unsupported protocol: %r" % (header,), "traceback": ""}
         self.worker_id = header.get("worker_id", self.worker_id)
         self.logger = Logger(worker_id=str(self.worker_id))
+        # the limit of this gateway, not of the one before it
+        self.max_frame = protocol.MAX_FRAME_SIZE
         if isinstance(header.get("max_frame"), int) and header["max_frame"] > protocol.MAX_HEADER_SIZE:
             self.max_frame = header["max_frame"]
         return None
@@ -167,6 +180,21 @@ class Channel(object):
         header = protocol.decode_header(self._read(header_length))
         return header, (self._read(body_length) if body_length else b"")
 
+    def await_frame(self):
+        """Wait until a byte of the next frame is there, or the connection
+        has ended, without taking anything."""
+        self._reader.peek(1)
+
+    def ahead(self):
+        """Whether bytes of a frame are there to read, without waiting."""
+        self._socket.setblocking(False)
+        try:
+            return bool(self._reader.peek(1))
+        except (BlockingIOError, OSError):
+            return False
+        finally:
+            self._socket.setblocking(True)
+
     def close(self):
         """Close the connection. The socket alone would stay open for as long
         as the reader made of it does."""
@@ -198,15 +226,20 @@ class Stopped(BaseException):
 
 class Control(object):
     """How a worker that listens is stopped by a signal: at once when it has
-    nothing in flight, and after the event it is handling otherwise."""
+    nothing in flight, and after the event it is handling otherwise.
+
+    idle is set while the worker waits, for a connection, for a hello, for
+    the next event, or loads the function: a signal then ends the wait. At
+    any other time the signal is noted, and the worker stops when it is back
+    to waiting."""
 
     def __init__(self):
         self.stopping = False
-        self.busy = False
+        self.idle = False
 
     def stop(self, *_):
         self.stopping = True
-        if not self.busy:
+        if self.idle:
             raise Stopped()
 
 
@@ -234,6 +267,8 @@ class BlockingServer(object):
         control = self._control
         if not worker.initialised:
             try:
+                if control is not None:
+                    control.idle = True  # no event is in flight: a signal ends it
                 if init_context is not None:
                     result = init_context(worker.context)
                     if inspect.isawaitable(result):
@@ -246,12 +281,29 @@ class BlockingServer(object):
                 except OSError:
                     pass  # the gateway is gone: the log has what failed
                 return EXIT_INIT_FAILED
+            finally:
+                if control is not None:
+                    control.idle = False
             worker.initialised = True
         self._send(worker.ready())
 
         while True:
-            if control is not None and control.stopping:
-                return EXIT_OK
+            if control is not None:
+                if control.stopping:
+                    return EXIT_OK
+                # A signal ends the wait for the next frame, and nothing
+                # else: once a frame is there it is read and its event
+                # answered, and the worker stops after it.
+                try:
+                    control.idle = True
+                    try:
+                        self._channel.await_frame()
+                    finally:
+                        control.idle = False
+                except Stopped:
+                    if not self._channel.ahead():
+                        raise
+                    # a frame came with the signal: it is not dropped
             try:
                 header, body = self._channel.read_frame()
             except EOFError:
@@ -261,14 +313,7 @@ class BlockingServer(object):
                 return EXIT_PROTOCOL
             kind = header["t"]
             if kind == "event":
-                if control is None:
-                    self._handle(header, body)
-                    continue
-                control.busy = True
-                try:
-                    self._handle(header, body)
-                finally:
-                    control.busy = False
+                self._handle(header, body)
             elif kind == "stop":
                 self.stopped = True
                 return EXIT_OK
@@ -333,7 +378,7 @@ class AsyncServer(object):
             self._writer.write(piece)
         await self._writer.drain()
 
-    async def serve(self, reader, writer, init_context, greeted=True, stopping=None):
+    async def serve(self, reader, writer, init_context, greeted=True, stopping=None, hello_timeout=HELLO_TIMEOUT):
         """Run init_context on the loop that serves, unless it has run, then
         answer events. Returns the exit status.
 
@@ -345,8 +390,18 @@ class AsyncServer(object):
         worker = self._worker
         self._writer = writer
         if not greeted:
+            # the hello is waited for a while, and no longer than the worker
+            # is to run: what connected may never say anything
+            reading = asyncio.ensure_future(protocol.read_frame(reader, protocol.MAX_FRAME_SIZE))
+            waited = {reading} if stopping is None else {reading, stopping}
+            await asyncio.wait(waited, timeout=hello_timeout, return_when=asyncio.FIRST_COMPLETED)
+            if not reading.done():
+                reading.cancel()
+                if stopping is None or not stopping.done():
+                    worker.logger.error("No hello from the gateway in %s seconds", hello_timeout)
+                return EXIT_PROTOCOL
             try:
-                header, _ = await protocol.read_frame(reader, protocol.MAX_FRAME_SIZE)
+                header, _ = reading.result()
             except (asyncio.IncompleteReadError, protocol.ProtocolError, ConnectionError) as error:
                 worker.logger.error("No hello from the gateway: %s", error)
                 return EXIT_PROTOCOL
@@ -540,34 +595,80 @@ def serve(connection, handler_reference, worker_id, concurrency=1):
     return asyncio.run(run())
 
 
-def open_listener(address):
+def is_loopback(host):
+    """Whether a host a worker listens on is reached from its own machine, or
+    pod, only."""
+    host = host.strip("[]")
+    return host == "localhost" or host == "::1" or host.startswith("127.")
+
+
+def open_listener(address, mode=None):
     """Listen where address says: unix:///path/of/socket or tcp://host:port.
-    Returns the socket and, for a Unix socket, its path."""
+    Returns the socket and, for a Unix socket, its path and what identifies
+    the file made there. mode, when given, is set on the socket file."""
     if address.startswith("unix://"):
         path = address[len("unix://") :]
-        if not path.startswith("/"):
-            raise ValueError("the path of a Unix socket must be absolute, as in unix:///run/worker.sock: %r" % address)
+        if not path.startswith("/") or path.endswith("/"):
+            raise ValueError("the path of a Unix socket is absolute and names a file, as in unix:///run/worker.sock: %r" % address)
         try:
-            os.unlink(path)  # what a worker before this one left
+            found = os.lstat(path)
         except FileNotFoundError:
-            pass
+            found = None
+        if found is not None:
+            if not stat.S_ISSOCK(found.st_mode):
+                # a path that is wrong must not cost the file that is there
+                raise ValueError("%s exists and is not a socket: it is not removed" % path)
+            os.unlink(path)  # what a worker before this one left
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(path)
+        if mode is not None:
+            os.chmod(path, mode)
         listener.listen(1)
-        return listener, path
+        made = os.lstat(path)
+        return listener, path, (made.st_dev, made.st_ino)
     if address.startswith("tcp://"):
         host, separator, port = address[len("tcp://") :].rpartition(":")
-        if not separator or not host or not port.isdigit():
-            raise ValueError("a TCP address is tcp://host:port: %r" % address)
+        if not separator or not host or not port.isdigit() or not 0 < int(port) < 65536:
+            raise ValueError("a TCP address is tcp://host:port, with a port from 1 to 65535: %r" % address)
         listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((host.strip("[]"), int(port)))
         listener.listen(1)
-        return listener, None
+        return listener, None, None
     raise ValueError("an address is unix:///path or tcp://host:port: %r" % address)
 
 
-def serve_listening(listener, handler_reference, concurrency=1):
+def remove_socket(path, made):
+    """Remove the socket file of this worker, and of no other: a worker that
+    replaced this one on the same path has made its own there."""
+    try:
+        found = os.lstat(path)
+        if (found.st_dev, found.st_ino) == made:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def keep_alive(connection):
+    """Have a TCP connection probed while it is silent. A Unix socket has no
+    host that can go away without closing it."""
+    if connection.family not in (socket.AF_INET, socket.AF_INET6):
+        return
+    try:
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        # the idle time has one name on Linux and another on macOS
+        idle = getattr(socket, "TCP_KEEPIDLE", getattr(socket, "TCP_KEEPALIVE", None))
+        if idle is not None:
+            connection.setsockopt(socket.IPPROTO_TCP, idle, KEEPALIVE_IDLE)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, KEEPALIVE_INTERVAL)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, KEEPALIVE_COUNT)
+    except OSError:
+        pass  # the probes are a help, not a condition
+
+
+def serve_listening(listener, handler_reference, concurrency=1, hello_timeout=HELLO_TIMEOUT):
     """Serve the gateways that connect, one at a time, until the worker is
     stopped: by a signal, or by a stop frame. Returns the exit status.
 
@@ -582,17 +683,30 @@ def serve_listening(listener, handler_reference, concurrency=1):
     loaded = False
     try:
         while not control.stopping:
-            connection, _ = listener.accept()
-            control.busy = True  # nothing of a connection is left half made
-            channel = Channel(connection)
-            control.busy = False
-            if control.stopping:
-                break
+            control.idle = True
             try:
-                header, _ = channel.read_frame()
+                connection, _ = listener.accept()
+            finally:
+                control.idle = False  # nothing of a connection is left half made
+            keep_alive(connection)
+            channel = Channel(connection)
+            if control.stopping:
+                channel.close()
+                break
+            # What connected has a while to say hello: the worker serves
+            # one connection at a time, and a peer that says nothing would
+            # keep the gateway waiting behind it.
+            connection.settimeout(hello_timeout)
+            try:
+                control.idle = True
+                try:
+                    header, _ = channel.read_frame()
+                finally:
+                    control.idle = False
+                connection.settimeout(None)
             except (EOFError, OSError, protocol.ProtocolError) as error:
                 # whatever connected, it is not a gateway: the worker stays
-                worker.logger.error("No hello from the gateway: %s", error)
+                worker.logger.error("No hello from the gateway: %s", _describe(error))
                 channel.close()
                 continue
             refusal = worker.check_hello(header)
@@ -613,12 +727,15 @@ def serve_listening(listener, handler_reference, concurrency=1):
 
             if not loaded:
                 try:
+                    control.idle = True  # the code of the function: a signal ends it
                     worker.init_context = worker.load(report)
                 except Stopped:
                     raise
                 except BaseException as error:  # the worker cannot serve
                     report(worker.fatal(error))
                     return EXIT_INIT_FAILED
+                finally:
+                    control.idle = False
                 loaded = True
 
             if not inspect.iscoroutinefunction(worker.handler) and worker.concurrency == 1:
@@ -636,13 +753,13 @@ def serve_listening(listener, handler_reference, concurrency=1):
                 continue
             # an event loop for the life of the worker: what init_context
             # made on it serves every connection
-            return asyncio.run(_serve_listening_async(listener, worker, connection, channel.buffered()))
+            return asyncio.run(_serve_listening_async(listener, worker, connection, channel.buffered(), hello_timeout))
     except Stopped:
         pass
     return EXIT_OK
 
 
-async def _serve_listening_async(listener, worker, connection, ahead):
+async def _serve_listening_async(listener, worker, connection, ahead, hello_timeout=HELLO_TIMEOUT):
     loop = asyncio.get_running_loop()
     stopping = loop.create_future()
 
@@ -661,7 +778,14 @@ async def _serve_listening_async(listener, worker, connection, ahead):
             ahead = b""
         server = AsyncServer(worker)
         try:
-            status = await server.serve(reader, writer, worker.init_context, greeted=greeted, stopping=stopping)
+            status = await server.serve(
+                reader, writer, worker.init_context, greeted=greeted, stopping=stopping, hello_timeout=hello_timeout
+            )
+        except OSError:
+            # The gateway left, while init_context ran or in the middle of a
+            # frame. That is the end of its connection and not of the
+            # worker: what was loaded stays, for the gateway that comes next.
+            status = EXIT_OK
         finally:
             server.abandon()
             writer.close()
@@ -675,6 +799,7 @@ async def _serve_listening_async(listener, worker, connection, ahead):
             accepting.cancel()
             return EXIT_OK
         connection, _ = accepting.result()
+        keep_alive(connection)
         greeted = False
 
 
@@ -688,6 +813,20 @@ def main(argv=None):
         help="unix:///path or tcp://host:port to listen on for the gateway, in place of --fd: "
         "for a worker that the gateway does not start",
     )
+    parser.add_argument(
+        "--socket-mode",
+        metavar="MODE",
+        type=lambda text: int(text, 8),
+        help="permissions of the Unix socket of --listen, in octal, as 660: by default those the umask leaves, "
+        "which let only the user of the worker connect",
+    )
+    parser.add_argument(
+        "--hello-timeout",
+        metavar="SECONDS",
+        type=float,
+        default=HELLO_TIMEOUT,
+        help="with --listen: how long what connected has to say hello before the connection is closed",
+    )
     parser.add_argument("--worker-id", type=int, default=0)
     parser.add_argument("--concurrency", type=int, default=1, help="events handled at the same time")
     arguments = parser.parse_args(argv)
@@ -697,20 +836,26 @@ def main(argv=None):
         sys.path.insert(0, "")
     if arguments.listen:
         try:
-            listener, path = open_listener(arguments.listen)
+            listener, path, made = open_listener(arguments.listen, arguments.socket_mode)
         except (ValueError, OSError) as error:
             sys.stderr.write("dhserverless.worker: cannot listen on %s: %s\n" % (arguments.listen, error))
             leave(EXIT_PROTOCOL)
-        Logger(worker_id="0").info("Worker listening on %s", arguments.listen)
+        logger = Logger(worker_id="0")
+        logger.info("Worker listening on %s", arguments.listen)
+        if path is None and not is_loopback(arguments.listen[len("tcp://") :].rpartition(":")[0]):
+            # the protocol has no authentication: whoever reaches the port
+            # can send events to the function
+            logger.warn(
+                "The worker listens on %s, which is reached from outside its pod: the worker protocol is not "
+                "authenticated and not encrypted. Listen on a loopback address or on a Unix socket",
+                arguments.listen,
+            )
         try:
-            status = serve_listening(listener, arguments.handler, arguments.concurrency)
+            status = serve_listening(listener, arguments.handler, arguments.concurrency, arguments.hello_timeout)
         finally:
             listener.close()
             if path:
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
+                remove_socket(path, made)
         leave(status)
 
     # the gateway decides when the worker stops: an interrupt of the terminal's

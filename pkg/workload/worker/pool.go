@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -36,6 +37,12 @@ type Options struct {
 	// RetryPeriod is the wait between two attempts to connect to an external
 	// worker. Default one second.
 	RetryPeriod time.Duration
+	// StreamBacklog is how many bytes of a streamed answer may wait to be
+	// read by its caller, on a worker that takes several events at a time:
+	// a stream that passes it is ended with ErrSlowReader. Default
+	// DefaultStreamBacklog. A worker that takes one event at a time has no
+	// such bound: its stream is paced by its reader.
+	StreamBacklog int
 	// Env is the environment of the workers, Dir their working directory.
 	Env []string
 	Dir string
@@ -111,6 +118,9 @@ type Pool struct {
 	// stopped is closed when the pool closes
 	stopped chan struct{}
 	started sync.Once
+	// reporting is held while the state is taken and reported: two reports
+	// must reach OnState in the order of the states they carry
+	reporting sync.Mutex
 
 	mu      sync.Mutex
 	procs   []*proc
@@ -176,14 +186,178 @@ const (
 // link it was sent on, so that nothing of it can reach the process that
 // replaces the worker after a restart.
 type link struct {
-	conn    net.Conn
-	writeMu sync.Mutex
+	conn net.Conn
+	// writing is held by whoever writes a frame: a lock that a call can stop
+	// waiting for when its time is over
+	writing chan struct{}
+	// kill ends what is at the other end, when the link is of no use
+	kill func()
+	// limit, when set, is a time no write may pass, in nanoseconds since
+	// the epoch: the pool is closing
+	limit  atomic.Int64
+	broken atomic.Bool
+	// timed says that a write deadline is set on the connection, or may
+	// be. It is read and written by the holder of writing.
+	timed bool
 }
 
-func (l *link) send(header any, body []byte) error {
-	l.writeMu.Lock()
-	defer l.writeMu.Unlock()
-	return writeFrame(l.conn, header, body)
+// errLinkBroken is a link on which a frame was cut: nothing more can be
+// sent on it.
+var errLinkBroken = errors.New("the connection to the worker is broken")
+
+// controlTimeout bounds the sending of a frame that no call waits for: a
+// hello, a cancel, a drain.
+const controlTimeout = 2 * time.Second
+
+// send writes a frame, and no longer than ctx lasts: a worker that stopped
+// reading, frozen or on a host that is gone, must not hold a call past its
+// deadline, nor the calls that wait to write after it. A frame of which a
+// part went out when the time was over cannot be taken back, and nothing
+// can follow it: the link is then given up, and the worker with it.
+func (l *link) send(ctx context.Context, header any, body []byte) error {
+	select {
+	case l.writing <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-l.writing }()
+	if l.broken.Load() {
+		return errLinkBroken
+	}
+	until, bounded := ctx.Deadline()
+	if limit := l.limit.Load(); limit != 0 && (!bounded || time.Unix(0, limit).Before(until)) {
+		until, bounded = time.Unix(0, limit), true
+	}
+	if bounded || l.timed {
+		l.conn.SetWriteDeadline(until) // nolint: errcheck
+		l.timed = bounded
+	}
+	// a context that ends without a deadline, as when the client leaves,
+	// ends the write too
+	stop := context.AfterFunc(ctx, func() { l.conn.SetWriteDeadline(time.Now()) }) // nolint: errcheck
+	written, err := writeFrame(l.conn, header, body)
+	if !stop() {
+		l.timed = true
+	}
+	if err == nil || errors.Is(err, ErrFrame) {
+		return err
+	}
+	var timeout net.Error
+	if written == 0 && errors.As(err, &timeout) && timeout.Timeout() {
+		return err // nothing of the frame went out: the link is as it was
+	}
+	l.fail()
+	return err
+}
+
+// fail gives the link up.
+func (l *link) fail() {
+	if l.broken.CompareAndSwap(false, true) {
+		l.kill()
+	}
+}
+
+// interrupt lets no write last beyond until, one that is blocked now
+// included.
+func (l *link) interrupt(until time.Time) {
+	l.limit.Store(until.UnixNano())
+	l.conn.SetWriteDeadline(until) // nolint: errcheck
+}
+
+// ErrSlowReader ends a stream whose reader fell too far behind, on a
+// connection that carries other calls.
+var ErrSlowReader = errors.New("worker: the stream is read too slowly")
+
+// DefaultStreamBacklog is how much of a stream may wait to be read, on a
+// connection that carries several calls at a time.
+const DefaultStreamBacklog = 8 << 20
+
+// backlog holds the chunks of one stream between the reader of the
+// connection, which must never wait for the reader of one call, and that
+// reader. It is bounded in bytes; a chunk is always taken when nothing waits,
+// whatever its size.
+type backlog struct {
+	limit int
+
+	mu     sync.Mutex
+	chunks [][]byte
+	size   int
+	ended  bool
+	wake   chan struct{}
+}
+
+func newBacklog(limit int) *backlog {
+	return &backlog{limit: limit, wake: make(chan struct{}, 1)}
+}
+
+func (b *backlog) signal() {
+	select {
+	case b.wake <- struct{}{}:
+	default:
+	}
+}
+
+// push adds a chunk. It reports false when the chunk does not fit: the
+// reader of the stream is too far behind.
+func (b *backlog) push(chunk []byte) bool {
+	b.mu.Lock()
+	if b.ended {
+		b.mu.Unlock()
+		return true // nobody reads any more
+	}
+	if len(b.chunks) > 0 && b.size+len(chunk) > b.limit {
+		b.mu.Unlock()
+		return false
+	}
+	b.chunks = append(b.chunks, chunk)
+	b.size += len(chunk)
+	b.mu.Unlock()
+	b.signal()
+	return true
+}
+
+// end says that no chunk follows; drop is true to forget those that wait.
+func (b *backlog) end(drop bool) {
+	b.mu.Lock()
+	b.ended = true
+	if drop {
+		b.chunks, b.size = nil, 0
+	}
+	b.mu.Unlock()
+	b.signal()
+}
+
+// pump passes the chunks on to the reader of the call, and closes out when
+// the stream has ended. When the reader is gone it goes on to the end,
+// without passing anything.
+func (b *backlog) pump(out chan<- []byte, gone <-chan struct{}) {
+	defer close(out)
+	passing := true
+	for {
+		b.mu.Lock()
+		if len(b.chunks) == 0 {
+			ended := b.ended
+			b.mu.Unlock()
+			if ended {
+				return
+			}
+			<-b.wake
+			continue
+		}
+		chunk := b.chunks[0]
+		b.chunks[0] = nil
+		b.chunks = b.chunks[1:]
+		b.size -= len(chunk)
+		b.mu.Unlock()
+		if !passing {
+			continue
+		}
+		select {
+		case out <- chunk:
+		case <-gone:
+			passing = false
+		}
+	}
 }
 
 // proc is one worker: a process and its link, replaced when it restarts.
@@ -198,7 +372,11 @@ type proc struct {
 	concurrency int
 	// failure is why the last connection to an external worker was of no
 	// use, when the worker said so
-	failure  string
+	failure string
+	// last is how the last connection to an external worker ended, kept
+	// until the worker is ready again: what the gateway waits for next,
+	// a connection that is refused, would otherwise hide it
+	last     string
 	inflight int
 	pending  map[string]*call
 	initErr  *InitError
@@ -212,10 +390,23 @@ type call struct {
 	first  chan callResult // the response, or the head of a stream
 	stream chan []byte     // the chunks of a streamed response
 	gone   chan struct{}   // closed when the caller stopped waiting
+	// queue holds the chunks on their way to stream when the connection
+	// carries several calls; nil when the call has the connection to itself,
+	// and its stream is paced by whoever reads it
+	queue *backlog
 	// guarded by Pool.mu
 	abandoned bool
 	streaming bool
 	streamErr error
+}
+
+// end closes the stream of the call, once what waits in its queue was read.
+func (c *call) end() {
+	if c.queue != nil {
+		c.queue.end(false)
+		return
+	}
+	close(c.stream)
 }
 
 type callResult struct {
@@ -239,6 +430,9 @@ func NewPool(opts Options) *Pool {
 	}
 	if opts.RetryPeriod <= 0 {
 		opts.RetryPeriod = time.Second
+	}
+	if opts.StreamBacklog <= 0 {
+		opts.StreamBacklog = DefaultStreamBacklog
 	}
 	pool := &Pool{opts: opts, changed: make(chan struct{}), stopped: make(chan struct{})}
 	if opts.Address != "" {
@@ -364,10 +558,13 @@ func (p *Pool) onStarted() {
 func (p *Pool) attach(worker *proc, conn net.Conn, other peer, readDone chan struct{}) error {
 	// hello is the first frame on the link: it goes out before the link can
 	// be seen by anything else
-	connection := &link{conn: conn}
+	connection := &link{conn: conn, writing: make(chan struct{}, 1), kill: other.Kill}
 	workerID := worker.id
 	hello := outFrame{T: frameHello, V: ProtocolVersion, WorkerID: &workerID, MaxFrame: p.opts.MaxFrameSize}
-	if err := connection.send(hello, nil); err != nil {
+	greeting, greeted := context.WithTimeout(context.Background(), controlTimeout)
+	err := connection.send(greeting, hello, nil)
+	greeted()
+	if err != nil {
 		other.Stop(time.Second)
 		conn.Close()
 		return err
@@ -416,7 +613,12 @@ func (p *Pool) reconnect(worker *proc, delay time.Duration) {
 		case <-time.After(delay):
 		}
 		delay = p.opts.RetryPeriod
-		dialer := net.Dialer{Timeout: dialTimeout}
+		// A worker whose host is gone says nothing, and closes nothing: the
+		// probes find out in about half a minute, where the defaults take
+		// minutes. They mean nothing on a Unix socket.
+		dialer := net.Dialer{Timeout: dialTimeout, KeepAliveConfig: net.KeepAliveConfig{
+			Enable: true, Idle: 10 * time.Second, Interval: 5 * time.Second, Count: 3,
+		}}
 		conn, err := dialer.Dial(p.remote.network, p.remote.address)
 		if err == nil {
 			over := make(chan struct{})
@@ -431,8 +633,12 @@ func (p *Pool) reconnect(worker *proc, delay time.Duration) {
 			}
 		}
 		p.mu.Lock()
-		changed := worker.stage != "connecting to "+p.remote.String()+": "+err.Error()
-		worker.stage = "connecting to " + p.remote.String() + ": " + err.Error()
+		stage := "connecting to " + p.remote.String() + ": " + err.Error()
+		if worker.last != "" {
+			stage += " (before that: " + worker.last + ")"
+		}
+		changed := worker.stage != stage
+		worker.stage = stage
 		p.mu.Unlock()
 		if changed {
 			p.notify()
@@ -456,15 +662,13 @@ func (p *Pool) read(worker *proc, conn net.Conn, process peer, initDone chan str
 		raw, body, err := readFrame(reader, p.opts.MaxFrameSize)
 		if err != nil {
 			if errors.Is(err, ErrFrame) {
-				p.opts.Logger.Error("worker sent an invalid frame", "worker_id", worker.id, "error", err.Error())
-				process.Kill()
+				p.invalid(worker, process, err)
 			}
 			return // the exit of the process is handled by watch
 		}
 		frame, err := decodeHeader(raw)
 		if err != nil {
-			p.opts.Logger.Error("worker sent an invalid frame", "worker_id", worker.id, "error", err.Error())
-			process.Kill()
+			p.invalid(worker, process, err)
 			return
 		}
 		switch frame.T {
@@ -484,11 +688,14 @@ func (p *Pool) read(worker *proc, conn net.Conn, process peer, initDone chan str
 			worker.state, worker.stage = procReady, "ready"
 			worker.concurrency = max(frame.Concurrency, 1)
 			worker.backoff.Reset()
+			worker.last = ""
 			p.signalChanged()
 			p.mu.Unlock()
+			// reported before Start is let go: who waits for the start
+			// finds the state that ended the wait
+			p.notify()
 			closeOnce(initDone)
 			p.opts.Logger.Debug("worker ready", "worker_id", worker.id, "pid", frame.PID, "concurrency", frame.Concurrency)
-			p.notify()
 		case frameFatal:
 			p.failInit(worker, initDone, &InitError{WorkerID: worker.id, Message: frame.Message, Traceback: frame.Traceback})
 			if p.external() {
@@ -501,6 +708,16 @@ func (p *Pool) read(worker *proc, conn net.Conn, process peer, initDone chan str
 		}
 		// unknown frame types are ignored
 	}
+}
+
+// invalid ends a worker that sent what is not a frame of the protocol, and
+// keeps why: it is the gateway that closes the connection, not the worker.
+func (p *Pool) invalid(worker *proc, process peer, err error) {
+	p.opts.Logger.Error("worker sent an invalid frame", "worker_id", worker.id, "error", err.Error())
+	p.mu.Lock()
+	worker.failure = "the worker sent an invalid frame, and the gateway closed the connection: " + err.Error()
+	p.mu.Unlock()
+	process.Kill()
 }
 
 func closeOnce(ch chan struct{}) {
@@ -558,7 +775,7 @@ func (p *Pool) answer(worker *proc, frame *inFrame, body []byte) {
 		// nobody is waiting and the slot was released above; a reader that is
 		// still on the stream is told that it is over
 		if terminal && streaming {
-			close(pending.stream)
+			pending.end()
 		}
 		return
 	}
@@ -570,7 +787,7 @@ func (p *Pool) answer(worker *proc, frame *inFrame, body []byte) {
 		}}
 	case frameError:
 		if streaming {
-			close(pending.stream)
+			pending.end()
 			return
 		}
 		pending.first <- callResult{response: &core.Response{
@@ -589,8 +806,22 @@ func (p *Pool) answer(worker *proc, frame *inFrame, body []byte) {
 					return pending.streamErr
 				},
 			}}
+			if pending.queue != nil {
+				go pending.queue.pump(pending.stream, pending.gone)
+			}
 		}
-		if len(body) > 0 {
+		switch {
+		case len(body) == 0:
+		case pending.queue != nil:
+			// The connection carries other calls: their answers are not
+			// kept waiting for the reader of this one. What it has not
+			// read waits in a queue of its own, up to a bound.
+			if !pending.queue.push(body) {
+				p.overflow(frame.ID, pending)
+			}
+		default:
+			// the call has the connection to itself: the worker writes as
+			// fast as its stream is read
 			select {
 			case pending.stream <- body:
 			case <-pending.gone:
@@ -598,7 +829,7 @@ func (p *Pool) answer(worker *proc, frame *inFrame, body []byte) {
 		}
 	case frameEnd:
 		if streaming {
-			close(pending.stream)
+			pending.end()
 		} else {
 			// an end without a chunk: an empty answer, as a worker sends for a cancelled event
 			pending.first <- callResult{response: &core.Response{StatusCode: http.StatusOK, ContentType: "text/plain"}}
@@ -648,6 +879,7 @@ func (p *Pool) watch(worker *proc, conn net.Conn, process peer, initDone, readDo
 		if worker.failure != "" {
 			worker.stage, worker.failure = worker.failure, ""
 		}
+		worker.last = worker.stage
 		worker.process, worker.link = nil, nil
 	} else {
 		select {
@@ -723,11 +955,39 @@ func (p *Pool) failCall(pending *call) {
 	p.mu.Unlock()
 	switch {
 	case streaming:
-		close(pending.stream)
+		pending.end()
 	case abandoned:
 	default:
 		pending.first <- callResult{err: fmt.Errorf("%w: the worker exited", core.ErrUpstream)}
 	}
+}
+
+// overflow ends a stream whose reader is too far behind, and tells the worker
+// to stop producing it. The event keeps its place until the worker sends its
+// last frame, as an abandoned one does.
+func (p *Pool) overflow(id string, pending *call) {
+	p.mu.Lock()
+	if pending.abandoned {
+		p.mu.Unlock()
+		return
+	}
+	pending.abandoned = true
+	pending.streamErr = fmt.Errorf("%w: more than %d bytes wait for a reader, on a worker that serves other calls on the same connection",
+		ErrSlowReader, p.opts.StreamBacklog)
+	p.mu.Unlock()
+	p.opts.Logger.Warn("a stream is ended: its reader is too slow", "event_id", id, "backlog_bytes", p.opts.StreamBacklog)
+	pending.queue.end(true)
+	// not from here: this is the reader of the connection, which waits for
+	// no write
+	go p.cancel(pending, id)
+}
+
+// cancel tells the worker that an event is not waited for any more. Best
+// effort: a worker that reads nothing is not waited for either.
+func (p *Pool) cancel(pending *call, id string) {
+	ctx, done := context.WithTimeout(context.Background(), controlTimeout)
+	defer done()
+	pending.link.send(ctx, outFrame{T: frameCancel, ID: id}, nil) // nolint: errcheck
 }
 
 // signalChanged wakes the calls waiting for capacity. The caller holds mu.
@@ -736,10 +996,16 @@ func (p *Pool) signalChanged() {
 	p.changed = make(chan struct{})
 }
 
+// notify reports the state of the pool. The state is taken and reported
+// under one lock: reported from two places at the same time, an older state
+// could otherwise arrive last, and stand until the next change.
 func (p *Pool) notify() {
-	if p.opts.OnState != nil {
-		p.opts.OnState(p.State())
+	if p.opts.OnState == nil {
+		return
 	}
+	p.reporting.Lock()
+	defer p.reporting.Unlock()
+	p.opts.OnState(p.State())
 }
 
 // State returns the readiness of the pool.
@@ -875,6 +1141,9 @@ func (p *Pool) Invoke(ctx context.Context, ev *core.Event) (*core.Response, erro
 	}
 	pending := &call{link: connection, first: make(chan callResult, 1), stream: make(chan []byte, 16), gone: make(chan struct{})}
 	p.mu.Lock()
+	if worker.concurrency > 1 {
+		pending.queue = newBacklog(p.opts.StreamBacklog)
+	}
 	if worker.link != connection || worker.state != procReady {
 		// the worker died between acquire and now, and its slots with it
 		p.mu.Unlock()
@@ -902,17 +1171,27 @@ func (p *Pool) Invoke(ctx context.Context, ev *core.Event) (*core.Response, erro
 	if header.Fields == nil {
 		header.Fields = map[string]any{}
 	}
-	if err := connection.send(header, ev.Body); err != nil {
+	if err := connection.send(ctx, header, ev.Body); err != nil {
 		p.mu.Lock()
 		if current, still := worker.pending[ev.ID]; still && current == pending {
 			delete(worker.pending, ev.ID)
 			worker.inflight--
 			p.signalChanged()
 		}
+		closed := p.closed
 		p.mu.Unlock()
-		if errors.Is(err, ErrFrame) {
+		switch {
+		case errors.Is(err, ErrFrame):
 			// the header alone is over the limit: nothing was written
 			return nil, fmt.Errorf("%w: %v", core.ErrTooLarge, err)
+		case ctx.Err() != nil:
+			// the worker did not take the event in the time of the call
+			return nil, contextError(ctx)
+		case closed:
+			return nil, core.ErrShutdown
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			// the deadline of the call, a moment before its context says so
+			return nil, core.ErrTimeout
 		}
 		return nil, fmt.Errorf("%w: %v", core.ErrUpstream, err)
 	}
@@ -951,7 +1230,7 @@ func (p *Pool) abandon(worker *proc, id string, pending *call) {
 	}
 	p.mu.Unlock()
 	close(pending.gone)
-	pending.link.send(outFrame{T: frameCancel, ID: id}, nil) // nolint: errcheck
+	p.cancel(pending, id)
 }
 
 // Ready returns nil when at least one worker can take events.
@@ -989,14 +1268,24 @@ func (p *Pool) Close(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			connection.send(outFrame{T: frameDrain}, nil) // nolint: errcheck
+			// What is said to a worker at the end is not waited for: one
+			// that reads nothing would keep the gateway from stopping. The
+			// time also ends a write that is blocked now.
+			until := time.Now().Add(controlTimeout)
+			if deadline, bounded := ctx.Deadline(); bounded && deadline.Before(until) {
+				until = deadline
+			}
+			connection.interrupt(until)
+			saying, said := context.WithDeadline(context.Background(), until)
+			defer said()
+			connection.send(saying, outFrame{T: frameDrain}, nil) // nolint: errcheck
 			if p.external() {
 				// The worker is not the gateway's to stop: it is told that
 				// no event follows, and left to whoever runs it.
 				process.Stop(0)
 				return
 			}
-			connection.send(outFrame{T: frameStop, DeadlineMs: &grace}, nil) // nolint: errcheck
+			connection.send(saying, outFrame{T: frameStop, DeadlineMs: &grace}, nil) // nolint: errcheck
 			select {
 			case <-process.Done():
 			case <-ctx.Done():
