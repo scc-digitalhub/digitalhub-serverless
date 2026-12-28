@@ -11,9 +11,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
@@ -203,4 +205,78 @@ func TestTheRESTSideIsMeasured(t *testing.T) {
 		}
 	}
 	assert.Equal(t, map[string]bool{"/v2/models/{model}": true, "": true}, routes)
+}
+
+// recordingPipeline keeps the calls it is given.
+type recordingPipeline struct {
+	directPipeline
+	calls []pipeline.Call
+}
+
+func (p *recordingPipeline) Invoke(ctx context.Context, call pipeline.Call, ev *core.Event) (*core.Response, error) {
+	p.calls = append(p.calls, call)
+	return p.directPipeline.Invoke(ctx, call, ev)
+}
+
+func (p *recordingPipeline) Stream(ctx context.Context, call pipeline.Call, fn func(context.Context) (int, error)) error {
+	p.calls = append(p.calls, call)
+	return p.directPipeline.Stream(ctx, call, fn)
+}
+
+// An inference over REST, with a function and with a workload that takes
+// tensors: how its span is named, and what is recorded when its client leaves.
+func TestARESTInferenceIsNamedByItsRouteAndMayLoseItsClient(t *testing.T) {
+	const body = `{"inputs":[{"name":"x","datatype":"FP32","shape":[1],"data":[1]}]}`
+	ctx, leave := context.WithCancel(context.Background())
+	leave()
+	for name, workload := range map[string]core.Workload{
+		"function": &testWorkload{invoke: func(ctx context.Context, _ *core.Event) (*core.Response, error) {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return &core.Response{StatusCode: 200, Body: []byte(`{"outputs":[]}`)}, nil
+		}},
+		"tensors": &tensorWorkload{t: t, infer: func(*core.InferRequest) (*core.InferResponse, error) {
+			return nil, context.Canceled
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			calls := &recordingPipeline{directPipeline: directPipeline{workload: workload}}
+			configuration := createTestOpenInferenceTrigger(t).configuration
+			oi, err := New(Options{Configuration: configuration, Workload: workload, Pipeline: calls,
+				MeterProvider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))})
+			assert.NoError(t, err)
+			handler := oi.newRESTServer().Handler
+			prefix := "/v2/models/" + configuration.ModelName
+			for path, route := range map[string]string{
+				prefix + "/infer":            "/v2/models/{model}/infer",
+				prefix + "/versions/1/infer": "/v2/models/{model}/versions/{version}/infer",
+			} {
+				calls.calls = nil
+				answer := httptest.NewRecorder()
+				handler.ServeHTTP(answer, httptest.NewRequest("POST", path, strings.NewReader(body)).WithContext(ctx))
+				assert.Zero(t, answer.Body.Len(), "nothing is written to a client that left")
+				if assert.Len(t, calls.calls, 1) {
+					assert.Equal(t, "POST "+route, calls.calls[0].Operation)
+					assert.Contains(t, calls.calls[0].Attributes, attribute.String("http.route", route))
+				}
+			}
+			var collected metricdata.ResourceMetrics
+			assert.NoError(t, reader.Collect(context.Background(), &collected))
+			series := 0
+			for _, scope := range collected.ScopeMetrics {
+				for _, m := range scope.Metrics {
+					if data, is := m.Data.(metricdata.Histogram[float64]); is && m.Name == "http.server.request.duration" {
+						for _, point := range data.DataPoints {
+							code, _ := point.Attributes.Value("http.response.status_code")
+							assert.Equal(t, int64(499), code.AsInt64())
+							series++
+						}
+					}
+				}
+			}
+			assert.Equal(t, 2, series)
+		})
+	}
 }

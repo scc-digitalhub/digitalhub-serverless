@@ -6,6 +6,7 @@ package serving
 import (
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 )
 
@@ -63,9 +64,15 @@ func (r *Routes) Match(request *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	// only a template of the configuration is a name: whatever else the mux
-	// answers, as for a request it would redirect, names nothing
 	_, pattern := r.mux.Handler(request)
+	// The mux redirects "/static" to "/static/", and answers with the pattern
+	// it redirects to. Nothing is redirected here, and the template names
+	// what is below it: such a request has no name.
+	requested := request.URL.EscapedPath()
+	if strings.HasSuffix(pattern, "/") && !strings.HasSuffix(requested, "/") &&
+		strings.Count(path.Clean("/"+requested), "/") < strings.Count(pattern, "/") {
+		return ""
+	}
 	return r.names[pattern]
 }
 

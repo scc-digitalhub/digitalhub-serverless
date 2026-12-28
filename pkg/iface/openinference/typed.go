@@ -15,14 +15,13 @@ import (
 	"reflect"
 	"strings"
 
-	"go.opentelemetry.io/otel/propagation"
-
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/serving"
 	pb "github.com/scc-digitalhub/digitalhub-serverless/pkg/proto/inference/v2"
 )
 
@@ -138,16 +137,22 @@ func (oi *openInference) inferTypedREST(w http.ResponseWriter, r *http.Request, 
 	}
 
 	var response *core.InferResponse
-	err := oi.pipeline.Stream(r.Context(), oi.call("POST /v2/models/{model}/infer", propagation.HeaderCarrier(r.Header)),
+	err := oi.pipeline.Stream(r.Context(), oi.restCall(r),
 		func(ctx context.Context) (int, error) {
 			var err error
 			response, err = invoker.Infer(ctx, request)
+			if clientLeft(r, err) {
+				return serving.StatusClientClosed, err
+			}
 			if err != nil {
 				code, _ := inferenceHTTPError(err)
 				return code, err
 			}
 			return http.StatusOK, nil
 		})
+	if clientLeft(r, err) {
+		return
+	}
 	if err != nil {
 		oi.logger.Warn("Failed to process inference", "error", err)
 		if reason := core.Reason(err); reason != "" {

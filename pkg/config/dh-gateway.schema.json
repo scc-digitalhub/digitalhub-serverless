@@ -338,7 +338,7 @@
     },
     "readiness": {
       "type": "object",
-      "description": "Checks of a server, which decide the workload.initialized and workload.warm gates. Without httpGet and tcp the check is that of the interface: GET /v1/models for openai, the readiness of the protocol for openinference, a gRPC connection for extproc, a connection for the others. Other workloads say themselves when they are ready.",
+      "description": "Checks of a server, which decide the workload.initialized and workload.warm gates. Without httpGet and tcp the check is that of the interface: GET /v1/models for openai (401 and 403 pass too, unless models is set), the readiness of the protocol for openinference, a gRPC connection for extproc, a connection for the others. Other workloads say themselves when they are ready.",
       "properties": {
         "httpGet": {
           "type": "string",
@@ -588,7 +588,7 @@
         },
         "abandonTimeout": {
           "$ref": "#/$defs/duration",
-          "description": "How long a worker may go on with a call that nobody waits for any more, because it timed out or its client left. The worker then takes no new call, ends those that are still waited for, and its process is started again. 0 means never: the call keeps its place until the function returns. Default 0. Not with restart: never."
+          "description": "How long a worker may go on with a call that nobody waits for any more, because it timed out or its client left. The worker then takes no new call, ends those that are still waited for, and its process is started again. When those last longer than this time again, the worker takes calls in the places it has left, and is replaced once nobody waits for any of its calls: with concurrency above 1, set timeout to bound that. 0 means never: the call keeps its place until the function returns. Default 0. Not with restart: never."
         },
         "prepare": {
           "$ref": "#/$defs/prepare"
@@ -659,7 +659,7 @@
         },
         "abandonTimeout": {
           "$ref": "#/$defs/duration",
-          "description": "How long a worker may go on with a call that nobody waits for any more, because it timed out or its client left. The worker then takes no new call, ends those that are still waited for, and its process is started again. 0 means never: the call keeps its place until the function returns. Default 0. Not with restart: never, nor with address."
+          "description": "How long a worker may go on with a call that nobody waits for any more, because it timed out or its client left. The worker then takes no new call, ends those that are still waited for, and its process is started again. When those last longer than this time again, the worker takes calls in the places it has left, and is replaced once nobody waits for any of its calls: with concurrency above 1, set timeout to bound that. 0 means never: the call keeps its place until the function returns. Default 0. Not with restart: never, nor with address."
         },
         "prepare": {
           "$ref": "#/$defs/prepare"

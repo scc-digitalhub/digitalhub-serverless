@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
@@ -708,5 +710,44 @@ func TestAShutdownThatCutsACallIsNotAClientThatCancelled(t *testing.T) {
 func TestAGRPCRelayNeedsAWorkloadThatServesGRPC(t *testing.T) {
 	if _, err := NewGRPC(GRPCOptions{Kind: "openinference", Name: "models", Upstream: grpcUpstream{}}); err == nil || !strings.Contains(err.Error(), "workload.grpc") {
 		t.Errorf("Got %v", err)
+	}
+}
+
+func TestInventedMethodsAreOneTimeSeries(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	// nothing listens there: the calls end as UNAVAILABLE, not UNIMPLEMENTED
+	s := relayGRPCTo(t, "127.0.0.1:1", &echo{}, func(o *GRPCOptions, _ *pipeline.Options) {
+		o.MeterProvider = sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		o.Services = []*grpc.ServiceDesc{{ServiceName: "test.Echo", Methods: []grpc.MethodDesc{{MethodName: "Unary"}}}}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	methods := []string{"/test.Echo/Unary", "/grpc.health.v1.Health/Check"}
+	for index := range 20 {
+		methods = append(methods, fmt.Sprintf("/test.Echo/Invented%d", index))
+	}
+	for _, method := range methods {
+		if _, _, _, err := invoke(s.conn, ctx, method, []byte("x")); status.Code(err) != codes.Unavailable {
+			t.Fatalf("%s: %v", method, err)
+		}
+	}
+	s.relay.server.GracefulStop() // the calls are recorded when they are over
+	var collected metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &collected); err != nil {
+		t.Fatal(err)
+	}
+	recorded := map[string]uint64{}
+	for _, scope := range collected.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if data, is := m.Data.(metricdata.Histogram[float64]); is && m.Name == "rpc.server.duration" {
+				for _, point := range data.DataPoints {
+					method, _ := point.Attributes.Value("rpc.method")
+					recorded[method.AsString()] += point.Count
+				}
+			}
+		}
+	}
+	if len(recorded) != 3 || recorded["Unary"] != 1 || recorded["Check"] != 1 || recorded["_OTHER"] != 20 {
+		t.Errorf("The calls by method: %v", recorded)
 	}
 }

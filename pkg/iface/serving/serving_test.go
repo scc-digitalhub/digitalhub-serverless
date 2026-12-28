@@ -16,9 +16,11 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 )
 
 func TestTheMostSpecificTemplateNamesARequest(t *testing.T) {
@@ -29,7 +31,9 @@ func TestTheMostSpecificTemplateNamesARequest(t *testing.T) {
 	for path, want := range map[string]string{
 		"/items/7": "/items/{id}", "/items/7?q=1": "/items/{id}", "/items/last": "/items/last", "/items/a%2Fb": "/items/{id}",
 		"/files/a/b/c": "/files/{path...}", "/static/x/y": "/static/", "/": "/",
-		"/items": "", "/items/7/parts": "", "/other": "",
+		"/items": "", "/items/7/parts": "",
+		// not below the template, and not redirected there
+		"/static": "", "//static": "", "/static/": "/static/", "/static//x": "/static/", "/other": "",
 		// a path that is not in its clean form is named after the one it is
 		"//items/7": "/items/{id}", "/items/../items/7": "/items/{id}",
 	} {
@@ -164,13 +168,24 @@ func TestGRPCCallsAreMeasured(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop()
+	// what the server does not have: gRPC alone would tell no interceptor
+	for _, method := range []string{"/grpc.health.v1.Health/Invented", "/invented.Service/Method"} {
+		err := conn.Invoke(ctx, method, &healthpb.HealthCheckRequest{}, &healthpb.HealthCheckResponse{})
+		if status.Code(err) != codes.Unimplemented {
+			t.Errorf("%s: %v", method, err)
+		}
+	}
 	server.GracefulStop()
 	points, _ := collect(t, reader)
+	if count := len(points["rpc.server.duration ms"]); count != 4 {
+		t.Errorf("%d time series: %v", count, points)
+	}
 	got := strings.Join(points["rpc.server.duration ms"], "|")
 	for _, want := range []string{
 		"rpc.grpc.status_code=0 rpc.method=Check rpc.service=grpc.health.v1.Health rpc.system=grpc",
 		"rpc.grpc.status_code=5 rpc.method=Check",
 		"rpc.grpc.status_code=1 rpc.method=Watch",
+		"rpc.grpc.status_code=12 rpc.method=_OTHER rpc.service=_OTHER",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("No %q in %q", want, got)

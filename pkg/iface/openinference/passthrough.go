@@ -113,7 +113,8 @@ func NewPassThrough(opts PassThroughOptions) (*PassThrough, error) {
 		var err error
 		p.grpc, err = relay.NewGRPC(relay.GRPCOptions{
 			Kind: Kind, Name: configuration.Name, Address: fmt.Sprintf(":%d", configuration.GRPCPort),
-			Upstream: grpcUpstream, Pipeline: opts.Pipeline, Describe: p.describeGRPC, Logger: opts.Logger, MeterProvider: opts.MeterProvider,
+			Upstream: grpcUpstream, Pipeline: opts.Pipeline, Describe: p.describeGRPC,
+			Services: []*grpc.ServiceDesc{&pb.GRPCInferenceService_ServiceDesc}, Logger: opts.Logger, MeterProvider: opts.MeterProvider,
 		})
 		if err != nil {
 			return nil, err

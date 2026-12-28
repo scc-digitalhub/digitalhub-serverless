@@ -167,6 +167,16 @@ def test_the_process_says_which_workers_it_forked_and_how_each_ended(preloading)
     assert said(holder) == {"t": "exited", "link": "b", "pid": forked[1]["pid"], "signal": 9}
 
 
+def test_a_worker_leads_a_process_group_of_its_own(preloading):
+    holder = preloading("preloaded:handler", report=True)
+    for link in ("a", "b"):
+        connection = linked(holder, link)
+        pid = said(holder)["pid"]
+        # already when the gateway hears of the worker, before it is ready
+        assert os.getpgid(pid) == pid != os.getpgid(holder.process.pid)
+        connection.until_ready()
+
+
 def test_a_worker_that_left_a_process_behind_is_said_to_be_gone(preloading):
     """The connection does not say it: what the worker started has it open."""
     holder = preloading("preloaded:handler", report=True)

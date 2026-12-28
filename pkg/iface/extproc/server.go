@@ -51,7 +51,7 @@ func NewServer(serverOpts ExtProcServerOptions, processor RequestProcessor) (*Se
 	if processor == nil {
 		return nil, errors.New("cannot process request streams without a processor")
 	}
-	options, err := serving.GRPCMetrics(serverOpts.MeterProvider)
+	options, err := serving.GRPCMetrics(serverOpts.MeterProvider, &epb.ExternalProcessor_ServiceDesc)
 	if err != nil {
 		return nil, err
 	}

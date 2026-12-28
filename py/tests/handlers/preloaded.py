@@ -141,6 +141,11 @@ def handler(context, event):
         os._exit(3)
     if event.path == "/child":
         return dict(_seen(context), child=_child())
+    if event.path == "/wait-for-child":
+        child = subprocess.Popen(["sleep", "60"])
+        with open(os.environ["PRELOAD_CHILDREN"], "w") as output:
+            output.write("%d\n" % child.pid)
+        child.wait()
     if event.path == "/slow":
         time.sleep(0.6)
     if event.path == "/terminate":

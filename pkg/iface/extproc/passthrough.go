@@ -12,9 +12,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	epb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
@@ -105,6 +107,7 @@ func NewPassThrough(opts PassThroughOptions) (*PassThrough, error) {
 	p.GRPC, err = relay.NewGRPC(relay.GRPCOptions{
 		Kind: Kind, Name: configuration.Name, Address: fmt.Sprintf(":%d", configuration.Port),
 		Upstream: opts.Upstream, Pipeline: opts.Pipeline, Describe: p.describe,
+		Services:             []*grpc.ServiceDesc{&epb.ExternalProcessor_ServiceDesc},
 		MaxConcurrentStreams: configuration.MaxConcurrentStreams, Logger: opts.Logger, MeterProvider: opts.MeterProvider,
 	})
 	if err != nil {

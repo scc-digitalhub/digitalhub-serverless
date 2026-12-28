@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -788,12 +789,12 @@ func TestAWorkerIsReplacedOnceTheOtherCallsAreAnswered(t *testing.T) {
 	var restarts atomic.Int32
 	pool := startPool(t, "sample:handler", func(o *Options) {
 		o.MaxFrameSize = -2 // two at a time
-		o.AbandonTimeout = 200 * time.Millisecond
+		o.AbandonTimeout = 800 * time.Millisecond
 		o.OnRestart = func() { restarts.Add(1) }
 	})
 	answered := make(chan error, 1)
 	go func() {
-		response, err := pool.Invoke(context.Background(), sleepEvent(1.5))
+		response, err := pool.Invoke(context.Background(), sleepEvent(2.2))
 		if err == nil && response.StatusCode != 200 {
 			err = fmt.Errorf("status %d", response.StatusCode)
 		}
@@ -801,7 +802,10 @@ func TestAWorkerIsReplacedOnceTheOtherCallsAreAnswered(t *testing.T) {
 	}()
 	time.Sleep(100 * time.Millisecond)
 	giveUpOn(t, pool, sleepEvent(60))
-	time.Sleep(400 * time.Millisecond)
+	eventually(t, "the worker is to be replaced", func() bool { return pool.State().Ready == 0 })
+	if err := pool.Ready(context.Background()); err == nil || !strings.Contains(err.Error(), "being replaced") {
+		t.Errorf("A pool that takes no call says of its readiness: %v", err)
+	}
 	// the worker is to be replaced: it is given nothing new, and what it
 	// still does is not cut
 	ctx := core.WithQueueDeadline(context.Background(), time.Now())
@@ -830,4 +834,116 @@ func TestTheSocketOfThePreloaderIsPrivate(t *testing.T) {
 	if mode := info.Mode().Perm(); mode != 0o600 {
 		t.Errorf("The socket has mode %o", mode)
 	}
+}
+
+func TestALongCallDoesNotKeepAWorkerOutOfUse(t *testing.T) {
+	var restarts atomic.Int32
+	pool := startPool(t, "sample:handler", func(o *Options) {
+		o.MaxFrameSize = -4 // four at a time
+		o.AbandonTimeout = 300 * time.Millisecond
+		o.OnRestart = func() { restarts.Add(1) }
+	})
+	answered := make(chan error, 1)
+	go func() {
+		_, err := pool.Invoke(context.Background(), sleepEvent(5))
+		answered <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	giveUpOn(t, pool, sleepEvent(60))
+	eventually(t, "the worker is to be replaced", func() bool { return pool.State().Ready == 0 })
+	begin := time.Now()
+	if response := invoke(t, pool, event("/")); response.StatusCode != 200 {
+		t.Errorf("Unexpected status %d", response.StatusCode)
+	}
+	if waited := time.Since(begin); waited > 2*time.Second {
+		t.Errorf("The next call waited %s for a call that is not its own", waited)
+	}
+	if state := pool.State(); state.Ready != 1 || restarts.Load() != 0 {
+		t.Errorf("The worker takes calls again: %+v, %d restarts", state, restarts.Load())
+	}
+	// the long call is not cut, and at its end the worker is replaced
+	if err := <-answered; err != nil {
+		t.Errorf("The long call was cut: %v", err)
+	}
+	eventually(t, "the worker is replaced", func() bool { return restarts.Load() == 1 && pool.State().Ready == 1 })
+}
+
+func TestAWorkerThatAnswersAfterAllIsKept(t *testing.T) {
+	var restarts atomic.Int32
+	pool := startPool(t, "sample:handler", func(o *Options) {
+		o.MaxFrameSize = -2 // two at a time
+		o.AbandonTimeout = 500 * time.Millisecond
+		o.OnRestart = func() { restarts.Add(1) }
+	})
+	before := pool.Pids()
+	answered := make(chan error, 1)
+	go func() {
+		_, err := pool.Invoke(context.Background(), sleepEvent(2.5))
+		answered <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	giveUpOn(t, pool, sleepEvent(1)) // late by the time it is answered
+	eventually(t, "the worker is to be replaced", func() bool { return pool.State().Ready == 0 })
+	eventually(t, "the worker takes calls again", func() bool { return pool.State().Ready == 1 })
+	if err := <-answered; err != nil {
+		t.Errorf("The other call was cut: %v", err)
+	}
+	invoke(t, pool, event("/"))
+	if after := pool.Pids(); restarts.Load() != 0 || len(after) != 1 || after[0] != before[0] {
+		t.Errorf("Had %v, have %v, %d restarts", before, after, restarts.Load())
+	}
+}
+
+func TestWhatAForkedWorkerStartedGoesWithIt(t *testing.T) {
+	children := filepath.Join(t.TempDir(), "children")
+	child := func() int {
+		data, _ := os.ReadFile(children)
+		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+		return pid
+	}
+	begin := func(change func(*Options)) *Pool {
+		os.Remove(children) // nolint: errcheck
+		pool, _, err := startPreloaded(t, "preloaded:handler", 1, func(o *Options) {
+			o.Workers = 1
+			if change != nil {
+				change(o)
+			}
+		}, "PRELOAD_CHILDREN="+children)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pool
+	}
+	// blocked on a process, and replaced for it
+	pool := begin(func(o *Options) { o.AbandonTimeout = 300 * time.Millisecond })
+	before := pool.Pids()[0]
+	giveUpOn(t, pool, event("/wait-for-child"))
+	eventually(t, "the process is started", func() bool { return child() != 0 })
+	eventually(t, "the worker is replaced", func() bool {
+		pids := pool.Pids()
+		return len(pids) == 1 && pids[0] != before && pool.State().Ready == 1
+	})
+	eventually(t, "the process went with the worker", func() bool { return gone(child()) })
+
+	// the process that holds the function dies: its workers are in groups
+	// of their own, and still go with it
+	pool = begin(nil)
+	var seen map[string]any
+	json.Unmarshal(invoke(t, pool, event("/")).Body, &seen) // nolint: errcheck
+	giveUpOn(t, pool, event("/wait-for-child"))
+	eventually(t, "the process is started", func() bool { return child() != 0 })
+	syscall.Kill(int(seen["loaded_in"].(float64)), syscall.SIGKILL) // nolint: errcheck
+	eventually(t, "the worker and its process are gone", func() bool {
+		return gone(int(seen["pid"].(float64))) && gone(child())
+	})
+
+	// and at the end
+	pool = begin(nil)
+	worker := pool.Pids()[0]
+	giveUpOn(t, pool, event("/wait-for-child"))
+	eventually(t, "the process is started", func() bool { return child() != 0 })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool.Close(ctx) // nolint: errcheck
+	eventually(t, "nothing is left", func() bool { return gone(worker) && gone(child()) })
 }

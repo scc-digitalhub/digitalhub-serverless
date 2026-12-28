@@ -618,9 +618,12 @@ every user image. The frame codec is about a hundred lines on each side.
 - **`abandonTimeout`**, off by default, replaces a worker that still handles a call that
   long after nobody waits for it: the call timed out, or its client left. The worker is
   given no new call; the calls on it that are still waited for end first, and are never
-  cut; then its process is ended and started again. While they last, its other places are
-  not used, so with a high `concurrency` and long calls `timeout` bounds the time a worker
-  is out of use. It needs a process that the gateway starts again: it is refused with
+  cut; then its process is ended and started again. Until then it does not count as ready.
+  It is kept out of use for `abandonTimeout` once more at most: when a call lasts longer,
+  the worker takes calls again in the places it has left, and is replaced at the first
+  moment nobody waits for any of its calls. One that is never without such a call is not
+  replaced, and loses only the places of the abandoned ones; `timeout` bounds that. A
+  worker that answers the abandoned call after all is kept. It needs a process that the gateway starts again: it is refused with
   `restart: never` and for an external worker. A restart costs what `init_context` costs,
   which is why it is opt-in. `dh.workload.abandoned` counts the calls given up whatever
   the setting, and tells whether it is worth it.
@@ -661,6 +664,10 @@ every user image. The frame codec is about a hundred lines on each side.
   the loading process ends, its workers are ended with it and the pool starts over, with
   the usual backoff and limit. A fork that fails is the `fatal` of that one connection:
   the other workers and the loaded function stay.
+- **A process group for each worker.** A forked worker leads a group of its own, as one the
+  gateway starts does. What it started goes with it when it is replaced or ends, and a
+  signal to the group of the loading process does not reach it: the gateway ends the
+  workers itself when that process is gone.
 - **What a fork does not carry.** Threads, connections, event loops and GPU contexts do
   not survive a fork: they are made in `after_fork(context)`, which runs in each worker
   before it is ready, on the loop that serves it when it is `async`. `init_context` must
@@ -1055,7 +1062,9 @@ waits on a model that is still loading.
 
 An `openai` server is asked for `GET /v1/models` by default because it is the one route of
 the protocol that says the API is up. An engine without it names a route of its own with
-`httpGet`, or asks for `tcp`.
+`httpGet`, or asks for `tcp`. An answer of 401 or 403 passes too: an engine started with an
+API key protects the route, and the gateway has no credentials to send. With
+`readiness.models` it does not pass, since the names cannot be seen.
 
 `httpGet`, `models` and `grpc` are refused at startup when they do not fit the server or
 the interface.
@@ -1088,7 +1097,7 @@ sent again at the next period: an engine that answers 503 while it loads is wait
 | `python`, managed `worker` | `ready` frame from every process |
 | external `worker` | `ready` frame on the connection |
 | `server` + `http` or `websocket` | a connection |
-| `server` + `openai` | `GET /v1/models` answers 200; with `readiness.models`, it also lists them |
+| `server` + `openai` | `GET /v1/models` answers 200, or 401 or 403 for want of a key; with `readiness.models`, it also lists them |
 | `server` + `extproc` | a gRPC connection: the port may be open before the gRPC server serves on it |
 | `server` + `openinference` | `GET /v2/health/ready` or gRPC `ServerReady`; with `readiness.models`, also `GET /v2/models/<name>/ready` |
 | `tvm` | model loaded into the VM |
@@ -1675,8 +1684,9 @@ drainTimeout: 20s
   patterns, without a method: `/items/{id}`, `/files/{path...}`, `/static/`, `/{$}`. A
   request that matches one is named `GET /items/{id}` and has `http.route`, on the span and
   in the metrics; the most specific template wins. Templates name requests and refuse none,
-  with a function and in front of a server alike. `openinference` REST has the `http.route`
-  of its protocol.
+  with a function and in front of a server alike. A path that only lacks the final
+  slash of a template, `/static` for `/static/`, does not match it. `openinference` REST has
+  the `http.route` of its protocol.
 - **Media.** An item that the gateway takes from a source is a message that the workload
   processes: a span of kind consumer named `process <interface name>`, with
   `messaging.system` (the kind of the interface), `messaging.operation.name` and `.type`
@@ -1696,7 +1706,7 @@ drainTimeout: 20s
 | `http.server.request.duration` | histogram; every HTTP request served: `http`, `openai`, `openinference` REST with any workload, and `websocket` in front of a server. With `http.route` where it is known |
 | `http.server.active_requests` | up-down counter, the same calls |
 | `http.server.request.body.size`, `http.server.response.body.size` | histogram, the same calls |
-| `rpc.server.duration` | histogram, in milliseconds as the conventions have it; every gRPC call served, relayed or not: `openinference` and `extproc`. A stream is one call. A method that is not implemented is recorded as `_OTHER` |
+| `rpc.server.duration` | histogram, in milliseconds as the conventions have it; every gRPC call served, relayed or not: `openinference` and `extproc`. A stream is one call. A method that is not one of the protocol of the interface, of health or of reflection is recorded as `_OTHER`, whatever becomes of the call: clients cannot make time series |
 | `gen_ai.server.request.duration`, `gen_ai.server.time_to_first_token`, `gen_ai.server.time_per_output_token` | histogram (`openai`) |
 | `gen_ai.client.token.usage` by `gen_ai.token.type` | histogram (`openai`) |
 | `dh.gateway.upstream.duration` | histogram, time spent in the workload |

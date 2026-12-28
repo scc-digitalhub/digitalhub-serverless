@@ -183,7 +183,9 @@ func (s *Server) httpGet(path string) check {
 }
 
 // modelsListed is the check of an OpenAI server: GET /v1/models answers 200
-// and lists every model of the configuration, which may name none.
+// and lists every model of the configuration. When that names none, an answer
+// that asks for credentials passes too: the gateway has none to send, and a
+// server that protects its API is up.
 func (s *Server) modelsListed(ctx context.Context) error {
 	response, err := s.get(ctx, "/v1/models")
 	if err != nil {
@@ -192,6 +194,12 @@ func (s *Server) modelsListed(ctx context.Context) error {
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10)) // nolint: errcheck
+		if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+			if len(s.opts.Readiness.Models) == 0 {
+				return nil
+			}
+			return fmt.Errorf("answered %d: the server wants credentials to list its models, and the gateway has none", response.StatusCode)
+		}
 		return fmt.Errorf("answered %d", response.StatusCode)
 	}
 	if len(s.opts.Readiness.Models) == 0 {

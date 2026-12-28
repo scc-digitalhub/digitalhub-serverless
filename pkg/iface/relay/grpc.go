@@ -55,6 +55,9 @@ type GRPCOptions struct {
 	// Describe says what the interface knows of a call from its method,
 	// "/package.Service/Method". It may be nil.
 	Describe func(method string) GRPCCall
+	// Services are those of the protocol of the interface. Calls of any
+	// other are relayed all the same; the metrics have one name for them.
+	Services []*grpc.ServiceDesc
 	// MaxConcurrentStreams bounds the calls open on one connection of a
 	// client; zero leaves the default of gRPC.
 	MaxConcurrentStreams uint32
@@ -128,7 +131,7 @@ func NewGRPC(opts GRPCOptions) (*GRPC, error) {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
 	g := &GRPC{opts: opts}
-	options, err := serving.GRPCMetrics(opts.MeterProvider)
+	options, err := serving.GRPCMetrics(opts.MeterProvider, opts.Services...)
 	if err != nil {
 		return nil, err
 	}

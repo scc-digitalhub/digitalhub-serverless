@@ -1038,3 +1038,26 @@ func TestAnOpenPortIsNotAProcessor(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAnOpenAIServerThatWantsAKeyIsUp(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		address := freeAddress(t)
+		serveHTTP(t, address, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) }))
+		server, _ := newServer(t, Options{HTTP: "http://" + address, Protocol: ProtocolOpenAI})
+		select {
+		case err := <-startInBackground(server):
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%d: the server does not become ready", code)
+		}
+		// models that are named have to be seen in the list
+		server, recorded := newServer(t, Options{HTTP: "http://" + address, Protocol: ProtocolOpenAI, Readiness: Readiness{Models: []string{"m"}}})
+		startInBackground(server)
+		eventually(t, "the list is refused", func() bool {
+			_, detail := recorded.get(GateInitialized)
+			return strings.HasPrefix(detail, fmt.Sprintf("GET /v1/models: answered %d: the server wants credentials", code))
+		})
+	}
+}

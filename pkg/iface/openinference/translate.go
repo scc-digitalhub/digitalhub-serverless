@@ -59,7 +59,7 @@ func newTranslator(configuration *Configuration, upstream core.HTTPUpstream, cal
 		},
 		converter: &grpcInferenceServer{trigger: &openInference{configuration: configuration, logger: logger}},
 	}
-	options, err := serving.GRPCMetrics(meters)
+	options, err := serving.GRPCMetrics(meters, &pb.GRPCInferenceService_ServiceDesc)
 	if err != nil {
 		return nil, err
 	}

@@ -666,7 +666,7 @@ func TestAWorkerThatKeepsAnAbandonedCallIsReplaced(t *testing.T) {
 			t.Errorf("Expected one of %s in the scrape:\n%s", name, scraped)
 		}
 	}
-	if !strings.Contains(g.log.String(), "a worker is replaced: it still handles a call that was given up") {
+	if !strings.Contains(g.log.String(), "a worker is to be replaced: it still handles a call that was given up") {
 		t.Error("The log does not say why the worker was replaced")
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/serving"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
+	pb "github.com/scc-digitalhub/digitalhub-serverless/pkg/proto/inference/v2"
 )
 
 // Kind is the kind of the interface.
@@ -93,7 +94,7 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	grpcOptions, err := serving.GRPCMetrics(opts.MeterProvider)
+	grpcOptions, err := serving.GRPCMetrics(opts.MeterProvider, &pb.GRPCInferenceService_ServiceDesc)
 	if err != nil {
 		return nil, err
 	}
@@ -264,12 +265,12 @@ func (oi *openInference) newGRPCServer() *grpc.Server {
 
 // infer sends an inference request, in the JSON form of the protocol, to the
 // workload as one event and returns its answer.
-func (oi *openInference) infer(ctx context.Context, operation string, carrier propagation.TextMapCarrier,
+func (oi *openInference) infer(ctx context.Context, call pipeline.Call,
 	headers map[string]string, body []byte, parameters map[string]any) (*core.Response, error) {
 	headers["X-Model-Name"] = oi.configuration.ModelName
 	headers["X-Model-Version"] = oi.configuration.ModelVersion
 	for _, name := range traceHeaders {
-		if value := carrier.Get(name); value != "" {
+		if value := call.Carrier.Get(name); value != "" {
 			headers[name] = value
 		}
 	}
@@ -285,7 +286,18 @@ func (oi *openInference) infer(ctx context.Context, operation string, carrier pr
 		Body:        body,
 		Timestamp:   time.Now(),
 	}
-	return oi.pipeline.Invoke(ctx, oi.call(operation, carrier), event)
+	return oi.pipeline.Invoke(ctx, call, event)
+}
+
+// restCall describes a REST inference for telemetry, named by the route of the
+// protocol as it is in the metrics.
+func (oi *openInference) restCall(r *http.Request) pipeline.Call {
+	template, _, _ := route(r.URL.EscapedPath())
+	call := oi.call(serving.Operation(r.Method, template), propagation.HeaderCarrier(r.Header))
+	if template != "" {
+		call.Attributes = append(call.Attributes, attribute.String(serving.AttrRoute, template))
+	}
+	return call
 }
 
 // call describes an inference call for telemetry.

@@ -61,11 +61,13 @@ type Options struct {
 	// NoStallTimeout that a worker is never given up for it.
 	StallTimeout time.Duration
 	// AbandonTimeout is how long a worker may go on with a call that nobody
-	// waits for any more. After it the worker is replaced: it is given no
-	// new call, those that are still waited for end, and its process is
-	// then ended and started again. Zero means never: the call keeps its
-	// place until the worker answers it. It needs Restart, and does not
-	// apply to an external worker.
+	// waits for any more. After it the worker is to be replaced: its process
+	// is ended and started again as soon as none of its calls is waited for.
+	// To get there it is given no new call, for this same time at most; when
+	// other calls last longer than that it takes calls again, in the places
+	// it has left, and is replaced at the first moment nobody waits for any
+	// of them. Zero means never: the call keeps its place until the worker
+	// answers it. It needs Restart, and does not apply to an external worker.
 	AbandonTimeout time.Duration
 	// StreamBacklog is how many bytes of a streamed answer may wait to be
 	// read by its caller, on a worker that takes several events at a time:
@@ -271,10 +273,21 @@ func (f *forked) announce(pid int) {
 }
 
 // Kill ends the worker: its connection, which a worker that runs takes for
-// the word to stop, and its process, for one that does not.
+// the word to stop, and its process, for one that does not, with what the
+// process started. The worker leads a process group of its own, which exists
+// before its process id is told.
 func (f *forked) Kill() {
 	f.conn.Close()
-	if pid := f.Pid(); pid != 0 {
+	pid := f.Pid()
+	if pid == 0 {
+		return
+	}
+	if syscall.Kill(-pid, syscall.SIGKILL) == nil {
+		return
+	}
+	select {
+	case <-f.over: // the number may be another process's by now
+	default:
 		syscall.Kill(pid, syscall.SIGKILL) // nolint: errcheck
 	}
 }
@@ -649,10 +662,14 @@ type proc struct {
 	initErr  *InitError
 	initDone chan struct{} // closed when the worker is ready or failed to become so
 	backoff  supervisor.Backoff
-	// retiring: the worker is given no new call, and is replaced once none
-	// of its calls is waited for; ending: it is being ended for that
+	// late is how many of its calls were given up AbandonTimeout ago or
+	// more: with any, the worker is replaced once none of its calls is
+	// waited for. retiring: it is given no new call, to get there, until
+	// patience runs out; ending: it is being ended.
+	late     int
 	retiring bool
 	ending   bool
+	patience *time.Timer
 }
 
 // waitingFor says what an external worker that is not ready is at, and how
@@ -684,8 +701,10 @@ type call struct {
 	abandoned bool
 	streaming bool
 	streamErr error
-	// overdue runs when the worker was left with the call for too long
+	// overdue runs when the worker was left with the call for too long, and
+	// late says that it did
 	overdue *time.Timer
+	late    bool
 }
 
 // leave says that nobody reads the answer of the call any more, whatever has
@@ -937,7 +956,10 @@ func (p *Pool) fork(worker *proc) error {
 	}
 	readDone := make(chan struct{})
 	if err := p.attach(worker, conn, other, readDone); err != nil {
-		p.forget(other)
+		// the connection is closed, and nobody reads it: the worker, if one
+		// is forked for it, is still seen to its end
+		close(readDone)
+		go p.follow(other, readDone)
 		return err
 	}
 	go p.follow(other, readDone)
@@ -962,6 +984,7 @@ func (p *Pool) follow(other *forked, readDone <-chan struct{}) {
 			other.end(1, "closed its connection")
 		}
 	}
+	other.Kill() // what the worker left behind in its group
 	p.forget(other)
 }
 
@@ -1019,8 +1042,12 @@ func (p *Pool) preload() (*supervisor.Process, string, error) {
 	}
 	p.preloader, p.preloadedAt = process, socket
 	p.opts.Logger.Debug("preloader started", "pid", process.Pid())
-	go p.hear(reports)
-	go p.watchPreloader(process, reports)
+	heard := make(chan struct{})
+	go func() {
+		defer close(heard)
+		p.hear(reports)
+	}()
+	go p.watchPreloader(process, reports, heard)
 	return process, socket, nil
 }
 
@@ -1064,19 +1091,30 @@ func (p *Pool) hear(reports *os.File) {
 // not its to take along, and would go on without anything to replace them:
 // they are ended with it, and the pool starts over, with a preloader that
 // loads the function again.
-func (p *Pool) watchPreloader(process *supervisor.Process, reports *os.File) {
+func (p *Pool) watchPreloader(process *supervisor.Process, reports *os.File, heard <-chan struct{}) {
 	<-process.Done()
 	select {
 	case <-p.stopped:
 	default:
 		exitCode, _ := process.ExitCode()
 		p.opts.Logger.Error("the process that holds the function for its workers exited", "exit_code", exitCode)
-		process.Stop(0) // what is left of its group: the workers
+		process.Stop(0) // what is left of its group
 	}
-	// Nothing more is said of its workers: a process one of them left
-	// behind may hold the pipe open, as it may hold a connection. They are
-	// gone with the preloader, and none of them is waited for.
+	// What it said last may still be in the pipe, the process id of a worker
+	// it had just forked for one. A process that it left behind may hold the
+	// pipe open, as it may hold a connection: the wait is bounded.
+	select {
+	case <-heard:
+	case <-time.After(lastFramesGrace):
+	}
 	reports.Close()
+	p.endForks(process)
+}
+
+// endForks ends the workers that a preloader left behind when it exited. Each
+// is in a process group of its own, so the end of the preloader's did not
+// reach them. None of them is waited for.
+func (p *Pool) endForks(process *supervisor.Process) {
 	p.preloading.Lock()
 	var left []*forked
 	for _, other := range p.forks {
@@ -1086,6 +1124,7 @@ func (p *Pool) watchPreloader(process *supervisor.Process, reports *os.File) {
 	}
 	p.preloading.Unlock()
 	for _, other := range left {
+		other.Kill()
 		other.end(1, "ended with the process it was forked from")
 	}
 }
@@ -1127,7 +1166,7 @@ func (p *Pool) attach(worker *proc, conn net.Conn, other peer, readDone chan str
 	worker.process, worker.link = other, connection
 	worker.state, worker.stage = procStarting, "starting"
 	worker.concurrency, worker.inflight = 1, 0
-	worker.retiring, worker.ending = false, false
+	worker.late, worker.retiring, worker.ending = 0, false, false
 	worker.pending = map[string]*call{}
 	worker.initErr = nil
 	if !p.external() {
@@ -1574,14 +1613,18 @@ func (p *Pool) State() State {
 		if worker.link != nil && worker.state != procDead {
 			state.Connected++
 		}
+		stage := worker.stage
 		if worker.state == procReady {
-			state.Ready++
-			continue
+			if !worker.retiring {
+				state.Ready++
+				continue
+			}
+			stage = "being replaced" // it takes no call
 		}
-		if stages[worker.stage] == 0 {
-			order = append(order, worker.stage)
+		if stages[stage] == 0 {
+			order = append(order, stage)
 		}
-		stages[worker.stage]++
+		stages[stage]++
 	}
 	for index, stage := range order {
 		if index > 0 {
@@ -1819,6 +1862,9 @@ func (p *Pool) abandon(worker *proc, id string, pending *call) {
 
 // release ends a call: its place is free. The caller holds mu.
 func (p *Pool) release(worker *proc, id string) {
+	if pending := worker.pending[id]; pending != nil && pending.late {
+		worker.late--
+	}
 	delete(worker.pending, id)
 	worker.inflight--
 	p.signalChanged()
@@ -1839,26 +1885,63 @@ func (p *Pool) giveUp(worker *proc, id string, pending *call) {
 	p.retire(worker) // it may have been the last one waited for
 }
 
-// overdue replaces a worker that still handles a call AbandonTimeout after
-// it was given up.
+// overdue has a worker replaced that still handles a call AbandonTimeout
+// after it was given up. The worker takes no new call from here on, so that
+// those it has can end, but not for longer than AbandonTimeout: see resume.
 func (p *Pool) overdue(worker *proc, id string, pending *call) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	// The worker may have answered, or have been replaced meanwhile: its
 	// calls are then not this one.
-	if p.closed || worker.pending[id] != pending || worker.retiring {
+	if p.closed || worker.pending[id] != pending {
+		p.mu.Unlock()
+		return
+	}
+	pending.late = true
+	worker.late++
+	if worker.retiring {
+		p.mu.Unlock()
 		return
 	}
 	worker.retiring = true
-	p.opts.Logger.Warn("a worker is replaced: it still handles a call that was given up",
+	connection := worker.link
+	worker.patience = time.AfterFunc(p.opts.AbandonTimeout, func() { p.resume(worker, connection) })
+	p.opts.Logger.Warn("a worker is to be replaced: it still handles a call that was given up",
 		"worker_id", worker.id, "event_id", id, "after", p.opts.AbandonTimeout.String())
 	p.retire(worker)
+	p.mu.Unlock()
+	p.notify()
+}
+
+// resume gives calls again to a worker that could not be replaced in time,
+// because others of its calls are still waited for: one long call must not
+// keep all the places of the worker out of use. It is replaced as soon as
+// nobody waits for any of its calls.
+func (p *Pool) resume(worker *proc, connection *link) {
+	p.mu.Lock()
+	if p.closed || worker.link != connection || !worker.retiring || worker.ending {
+		p.mu.Unlock()
+		return
+	}
+	worker.retiring = false
+	p.opts.Logger.Warn("a worker takes calls again before it is replaced: others of its calls are still waited for",
+		"worker_id", worker.id, "after", p.opts.AbandonTimeout.String())
+	p.signalChanged()
+	p.mu.Unlock()
+	p.notify()
 }
 
 // retire ends a worker that is to be replaced, once none of its calls is
-// waited for: watch then starts it again. The caller holds mu.
+// waited for: watch then starts it again. A worker that has answered the
+// calls it was to be replaced for is left as it is. The caller holds mu.
 func (p *Pool) retire(worker *proc) {
-	if !worker.retiring || worker.ending || p.closed || worker.state != procReady {
+	if worker.late == 0 && !worker.retiring || worker.ending || p.closed || worker.state != procReady {
+		return
+	}
+	if worker.late == 0 {
+		worker.retiring = false
+		worker.patience.Stop()
+		p.signalChanged()
+		go p.notify()
 		return
 	}
 	// a call that has its place and is not yet among the pending ones is
@@ -1872,8 +1955,13 @@ func (p *Pool) retire(worker *proc) {
 	if waited > 0 {
 		return
 	}
-	worker.ending = true
-	go worker.process.Stop(p.opts.StopGrace)
+	worker.retiring, worker.ending = true, true
+	worker.patience.Stop()
+	process := worker.process
+	go func() {
+		p.notify()
+		process.Stop(p.opts.StopGrace)
+	}()
 }
 
 // Ready returns nil when at least one worker can take events.
@@ -1952,6 +2040,8 @@ func (p *Pool) Close(ctx context.Context) error {
 			grace = min(grace, max(time.Until(deadline), 0))
 		}
 		preloader.Stop(grace)
+		// the workers it did not wait for, when its time was up
+		p.endForks(preloader)
 	}
 	if dir != "" {
 		os.RemoveAll(dir) // nolint: errcheck

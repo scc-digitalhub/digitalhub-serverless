@@ -11,13 +11,13 @@ package openinference
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
-
-	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
 )
@@ -375,8 +375,11 @@ func (oi *openInference) handleModelInfer(w http.ResponseWriter, r *http.Request
 
 	// The workload gets the REST inference request as the body of one event
 	inferRequest.Inputs = nil
-	response, err := oi.infer(r.Context(), "POST /v2/models/{model}/infer", propagation.HeaderCarrier(r.Header),
+	response, err := oi.infer(r.Context(), oi.restCall(r),
 		map[string]string{"X-Request-ID": inferRequest.ID}, body, inferRequest.Parameters)
+	if clientLeft(r, err) {
+		return
+	}
 	if err != nil {
 		oi.logger.Warn("Failed to process event", "error", err)
 		if reason := core.Reason(err); reason != "" {
@@ -427,6 +430,13 @@ func (oi *openInference) handleModelInfer(w http.ResponseWriter, r *http.Request
 		statusCode = http.StatusOK
 	}
 	oi.writeJSONResponse(w, statusCode, inferResponse)
+}
+
+// clientLeft reports whether a call ended because its client went away. Nothing
+// is then written: nobody reads it, and the metrics record the request as one
+// whose client left.
+func clientLeft(r *http.Request, err error) bool {
+	return errors.Is(err, context.Canceled) && r.Context().Err() != nil
 }
 
 // writeError writes the protocol's JSON error body.

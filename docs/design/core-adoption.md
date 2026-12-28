@@ -213,8 +213,10 @@ change with the arguments.
 
 With an `openai` interface and no check named, the gateway asks for `GET /v1/models`, and
 a run whose engine does not answer it never becomes ready: Core names `httpGet: /health`
-for every engine that has the route. `models:` asks for `GET /v1/models` as well, and
-wants the names listed.
+for every engine that has the route. An engine started with an API key (`--api-key` of
+vLLM) answers 401, which passes. `models:` asks for `GET /v1/models` as well, and wants
+the names listed: it cannot be used with such an engine, since the gateway has no key to
+send.
 
 **Ollama (T1).** Core starts it with a script of its own, which starts the server,
 waits for it, pulls the model, gives it the name of the run and then waits on the

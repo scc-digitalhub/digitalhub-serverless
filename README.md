@@ -136,7 +136,11 @@ it an `http` interface in front of the server at that address.
   `timeout` or because the client left, it goes on and keeps its place in the worker until
   it returns. With `abandonTimeout: 30s` a worker still at such a call 30 seconds later is
   replaced: it takes no new call, finishes those that are still waited for, and its
-  process is started again, which runs `init_context` again. It cannot be used with
+  process is started again, which runs `init_context` again (not with `preload`). Meanwhile
+  it does not count as ready. With `concurrency` above 1, other calls on the worker may
+  last longer than another 30 seconds: they are not cut, the worker takes calls again in
+  the places it has left, and it is replaced as soon as nobody waits for any of its calls.
+  A `timeout` bounds how long that can take; the default is none. `abandonTimeout` cannot be used with
   `restart: never`, nor with a worker at an `address`. The metric `dh.workload.abandoned`
   says how often calls are given up.
 - The worker package, `dhserverless`, uses only the standard library: nothing is
@@ -197,8 +201,8 @@ What to know before turning it on:
   ended by SIGTERM as any process is, and so by `Process.terminate()`: it does not get
   the way a worker handles that signal, which is to finish the call in flight first.
 - A worker that ends is replaced, and what it was doing fails with 502, also when a
-  process that the worker started lives on. Such processes are ended when the gateway
-  stops, or when the process that holds the function does.
+  process that the worker started lives on. Such processes are ended with the worker,
+  unless they moved to a process group of their own.
 - If the process that holds the function ends, its workers are ended with it and the
   gateway starts over: the function is loaded again. A worker that cannot be forked,
   for want of memory or of process ids, is asked for again after a while, and costs
@@ -788,8 +792,10 @@ so a client is refused a connection, and is never left waiting on a model that i
 loading. Without `readiness`, the check is the one of the protocol: a connection for
 `http` and `websocket`, `GET /v1/models` for `openai`, `GET /v2/health/ready` (or the gRPC
 `ServerReady`) for `openinference`, a gRPC connection for `extproc`. An engine that has no
-`/v1/models` needs `httpGet` with a route of its own, or `tcp: true`. With
-`models`, `openai` asks `GET /v1/models` and wants every name listed, and
+`/v1/models` needs `httpGet` with a route of its own, or `tcp: true`. One that answers it
+with 401 or 403, because it was given an API key, is taken for ready: the gateway has no
+key to send. With `models`, `openai` asks `GET /v1/models` and wants every name listed,
+which such an engine does not do without the key, and
 `openinference` asks the readiness of each model. `grpc: true` asks over gRPC what is
 asked over HTTP by default, and `tcp: true` asks for a connection only. The warm-up
 request is the one check that says the model answers, for an engine that lists a model

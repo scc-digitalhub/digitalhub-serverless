@@ -931,8 +931,8 @@ day. The design states them.
 |---|---|
 | Metrics `rpc.server.duration`, `dh.workload.restarts`, `dh.workload.ready`, `dh.workload.startup.duration` | as named. `rpc.server.duration` is in milliseconds, as its convention has it |
 | `http.server.*` metrics for every HTTP call | also on the REST side of `openinference` in front of a function or a TVM model. The three places that record them share `pkg/iface/serving` |
-| `extproc` servers held to a gRPC connection, `openai` servers to `GET /v1/models`, by default | done. **This changes what an existing configuration does**: an `openai` server without `/v1/models` and without `readiness` was ready and is not any more. It sets `httpGet` or `tcp` |
-| `abandonTimeout`, and a metric of abandoned calls (W18) | `workload.abandonTimeout`, off by default, and `dh.workload.abandoned`. The calls of the worker that are still waited for are not cut |
+| `extproc` servers held to a gRPC connection, `openai` servers to `GET /v1/models`, by default | done. **This changes what an existing configuration does**: an `openai` server without `/v1/models` and without `readiness` was ready and is not any more. It sets `httpGet` or `tcp`. One that answers 401 or 403, for want of an API key, is ready; with `readiness.models` it is not |
+| `abandonTimeout`, and a metric of abandoned calls (W18) | `workload.abandonTimeout`, off by default, and `dh.workload.abandoned`. The calls of the worker that are still waited for are not cut, and keep it out of use for a bounded time only |
 | A configured route template for the spans of `http` | `routes` of the `http` interface, with `http.route` on spans and metrics |
 | `GOMEMLIMIT` set by the gateway (W7) | a soft limit set from the memory limit of the container; the variable overrides it |
 | Messaging conventions on the spans of media interfaces | done. **The spans have new names**: `process <interface>` in place of `frame`, `window`, `segment` and `message`, which are now in `dh.media.item` |

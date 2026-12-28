@@ -143,7 +143,7 @@ func (s *grpcInferenceServer) ModelInfer(ctx context.Context, req *pb.ModelInfer
 	}
 
 	// The workload gets the request in the REST form, as the body of one event
-	response, err := s.trigger.infer(ctx, "inference.GRPCInferenceService/ModelInfer", grpcCarrier(ctx),
+	response, err := s.trigger.infer(ctx, s.trigger.call("inference.GRPCInferenceService/ModelInfer", grpcCarrier(ctx)),
 		map[string]string{"X-Request-ID": req.Id, "X-Protocol": "grpc"}, body, grpcParametersToMap(req.Parameters))
 	if err != nil {
 		s.trigger.logger.Warn("Failed to process event", "error", err)

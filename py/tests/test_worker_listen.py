@@ -105,8 +105,8 @@ class Listening(object):
             [sys.executable, "-u", "-m", "dhserverless.worker", "--handler", handler, "--listen", address,
              "--concurrency", str(concurrency)] + list(arguments),
             env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, pass_fds=pass_fds,
-            # a group of its own: the workers that a preloading process forks
-            # are ended with it, as the gateway ends them
+            # a session of its own: what it leaves behind is found by it, the
+            # workers that a preloading process forks included
             start_new_session=True,
         )
         self.address = address
@@ -115,10 +115,14 @@ class Listening(object):
         return Connection(*self.target, **options)
 
     def end(self):
-        try:
-            os.killpg(self.process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        # its session: the workers that a preloading process forks are in it,
+        # each with a process group of its own
+        for pid in subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout.split():
+            try:
+                if os.getsid(int(pid)) == self.process.pid:
+                    os.kill(int(pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         self.process.communicate()
         shutil.rmtree(self.directory, ignore_errors=True)
 

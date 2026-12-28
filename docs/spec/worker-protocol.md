@@ -262,7 +262,7 @@ change the version.
 | Connection closed while events are unanswered | those calls fail as "workload unreachable" (HTTP 502) | exits |
 | Worker exits | restarts it according to the workload's `restart` setting | – |
 | The worker takes nothing of a frame for the stall timeout: 20 seconds, unless the gateway is configured otherwise (`workload.stallTimeout`, where 0 is never) | gives the worker up, as when its connection closed: a managed worker is ended and restarted, an external one is connected to again | – |
-| The worker has not sent the last frame of an event a set time after its `cancel` was due (`workload.abandonTimeout`; by default the gateway waits for as long as it takes) | sends the worker no new event, waits for the answers that are still wanted, then ends and restarts it; only for a worker it manages | – |
+| The worker has not sent the last frame of an event a set time after its `cancel` was due (`workload.abandonTimeout`; by default the gateway waits for as long as it takes) | sends the worker no new event and waits for the answers that are still wanted, then ends and restarts it. When they take longer than that time again, it sends events again, and restarts the worker once no answer is wanted; only for a worker it manages | – |
 
 A worker that is slow to read is not one that takes nothing: while a frame makes any
 progress it is waited for. Calls that wait to write behind that frame stop waiting at
@@ -360,7 +360,8 @@ python -m dhserverless.worker --handler module:function --preload \
 
 - listens, and for each connection that says `hello` forks a worker, which takes the
   connection: the `worker_id` of the `hello` is the worker's. Connections wait in the
-  backlog while the function loads, and are all served.
+  backlog while the function loads, and are all served. Each worker leads a process group
+  of its own, which exists before the worker is reported.
 - loads the function at the first `hello`, with `status` frames on that connection, and
   runs `init_context` there, once. A function that cannot be loaded is answered with
   `fatal`, and the process exits with status 2. `init_context` must be a plain
@@ -418,6 +419,8 @@ besides.
   has to stop, 5 seconds, kills the worker and takes it for gone. The end of the
   connection is not the exit: a worker with an event loop closes its connection first,
   and then runs what the function registered to run at exit.
+- when a worker is gone, or is to be ended, kills its process group: what the worker
+  started goes with it.
 - when the process exits, ends every worker it forked, since nothing could replace
   them, and starts another process, which loads the function again.
 - when it stops, stops the workers as in the managed mode, then sends SIGTERM to the

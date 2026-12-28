@@ -89,6 +89,17 @@ def _handles(*signals):
         os.register_at_fork(after_in_child=_in_a_fork)
 
 
+def _lead_group(pid):
+    """Give a forked worker a process group of its own, as a worker that the
+    gateway starts has: what ends the worker then ends what it started too. It
+    is called on both sides of the fork, so that the group is there whichever
+    side goes on first."""
+    try:
+        os.setpgid(pid, pid)
+    except OSError:
+        pass  # the other side did it, or the worker has ended already
+
+
 def _in_a_fork():
     """Runs in every process forked from this one. What the function forks is
     not a worker: a signal sent to it is meant to end it, and must not be
@@ -940,6 +951,7 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
             # the worker: this connection, and nothing of the process it came from
             status = EXIT_PROTOCOL
             try:
+                _lead_group(0)
                 try:
                     waiting.close()
                 except OSError:
@@ -966,6 +978,7 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
             finally:
                 leave(status)
         workers[pid] = link
+        _lead_group(pid)  # before anybody is told of the worker
         tell({"t": "forked", "link": link, "pid": pid})
         channel.close()  # the worker has its own
 
