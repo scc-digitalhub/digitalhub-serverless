@@ -78,11 +78,16 @@ type ScenarioResult struct {
 	CPUMsPerRequest float64 `json:"cpu_ms_per_request,omitempty"`
 
 	// Streamed responses: time to the first chunk and time between chunks.
-	TTFBP50Ms       float64 `json:"ttfb_p50_ms,omitempty"`
-	TTFBP99Ms       float64 `json:"ttfb_p99_ms,omitempty"`
-	ChunkIntervalMs float64 `json:"chunk_interval_ms,omitempty"` // what the server emits
-	ChunkGapP50Ms   float64 `json:"chunk_gap_p50_ms,omitempty"`  // what the client sees
-	ChunkGapP99Ms   float64 `json:"chunk_gap_p99_ms,omitempty"`
+	TTFBP50Ms float64 `json:"ttfb_p50_ms,omitempty"`
+	TTFBP99Ms float64 `json:"ttfb_p99_ms,omitempty"`
+	// First event transit: the time to the first chunk without the time the
+	// server held it, which is what the request takes to reach the server
+	// and the first chunk to come back.
+	FirstEventTransitP50Ms float64 `json:"first_event_transit_p50_ms,omitempty"`
+	FirstEventTransitP99Ms float64 `json:"first_event_transit_p99_ms,omitempty"`
+	ChunkIntervalMs        float64 `json:"chunk_interval_ms,omitempty"` // what the server emits
+	ChunkGapP50Ms          float64 `json:"chunk_gap_p50_ms,omitempty"`  // what the client sees
+	ChunkGapP99Ms          float64 `json:"chunk_gap_p99_ms,omitempty"`
 
 	// Media: items the source offered and items that came out processed.
 	OfferedPerSec   float64 `json:"offered_per_sec,omitempty"`
@@ -136,7 +141,7 @@ type loadScenario struct {
 }
 
 func main() {
-	target := flag.String("target", string(harness.TargetGateway), "what to measure: gateway, or direct for the pass-through references")
+	target := flag.String("target", string(harness.TargetGateway), "what to measure: gateway; or for the pass-through references direct, or proxy for a plain reverse proxy")
 	only := flag.String("scenario", "", "comma-separated scenario names; all when empty")
 	duration := flag.Duration("duration", 10*time.Second, "measured time of each load scenario")
 	warmup := flag.Duration("warmup", 2*time.Second, "load applied before measuring")
@@ -162,15 +167,16 @@ func main() {
 	}
 	defer os.RemoveAll(workRoot)
 
-	// TargetDirect has no implementation to build and runs no function
-	python, binary := "", ""
-	if harness.Target(*target) != harness.TargetDirect {
+	// only the gateway runs functions; TargetDirect has nothing to build
+	python := ""
+	if harness.Target(*target) == harness.TargetGateway {
 		if python, err = harness.ResolvePython(); err != nil {
 			fatal(err)
 		}
-		if binary, err = harness.BuildBinary(harness.Target(*target), workRoot, true); err != nil {
-			fatal(err)
-		}
+	}
+	binary, err := harness.BuildBinary(harness.Target(*target), workRoot, true)
+	if err != nil {
+		fatal(err)
 	}
 	r := &runner{
 		target: harness.Target(*target), binary: binary, python: python, workRoot: workRoot,
@@ -191,9 +197,11 @@ func main() {
 
 	jsonBody, _ := json.Marshal(map[string]any{"id": 1, "text": strings.Repeat("x", 980)})
 	// function scenarios run a Python function under the target; pass-through
-	// scenarios put the target in front of a mock server of this command
+	// scenarios put the target in front of a mock server of this command, and
+	// those over plain HTTP also run behind the plain proxy
 	function := []harness.Target{harness.TargetGateway}
 	passthrough := []harness.Target{harness.TargetDirect, harness.TargetGateway}
+	passthroughHTTP := []harness.Target{harness.TargetDirect, harness.TargetProxy, harness.TargetGateway}
 	scenarios := []struct {
 		name    string
 		targets []harness.Target
@@ -244,12 +252,12 @@ func main() {
 		{"image-size-layer", function, func() ScenarioResult { return r.imageSize("layer") }},
 		{"image-size-handler", function, func() ScenarioResult { return r.imageSize("handler") }},
 
-		{"pt-http-echo-1k", passthrough, func() ScenarioResult { return r.passthroughEcho("pt-http-echo-1k", 1024) }},
-		{"pt-http-echo-1m", passthrough, func() ScenarioResult { return r.passthroughEcho("pt-http-echo-1m", 1024*1024) }},
-		{"pt-http-stream", passthrough, r.passthroughHTTPStream},
-		{"openai-chat-stream-1", passthrough, func() ScenarioResult { return r.openAIStream(1) }},
-		{"openai-chat-stream-200", passthrough, func() ScenarioResult { return r.openAIStream(200) }},
-		{"openai-chat-image-5m", passthrough, func() ScenarioResult { return r.openAIImage(true) }},
+		{"pt-http-echo-1k", passthroughHTTP, func() ScenarioResult { return r.passthroughEcho("pt-http-echo-1k", 1024) }},
+		{"pt-http-echo-1m", passthroughHTTP, func() ScenarioResult { return r.passthroughEcho("pt-http-echo-1m", 1024*1024) }},
+		{"pt-http-stream", passthroughHTTP, r.passthroughHTTPStream},
+		{"openai-chat-stream-1", passthroughHTTP, func() ScenarioResult { return r.openAIStream(1) }},
+		{"openai-chat-stream-200", passthroughHTTP, func() ScenarioResult { return r.openAIStream(200) }},
+		{"openai-chat-image-5m", passthroughHTTP, func() ScenarioResult { return r.openAIImage(true) }},
 		// only the gateway reads bodies: without it this is the scenario above
 		{"openai-chat-image-5m-route", function, func() ScenarioResult { return r.openAIImage(false) }},
 		{"pt-openinference-rest", passthrough, func() ScenarioResult { return r.passthroughInference(false) }},
@@ -581,8 +589,8 @@ func printTable(report Report) {
 		case s.Error != "":
 			cell = "failed: " + strings.SplitN(s.Error, "\n", 2)[0]
 		case s.ChunkIntervalMs > 0:
-			cell = fmt.Sprintf("%.1f streams/s, first chunk p50 %.2f ms, p99 %.2f ms; chunk gap p50 %.2f ms, p99 %.2f ms (sent every %.0f ms); %d errors",
-				s.RequestsPerSec, s.TTFBP50Ms, s.TTFBP99Ms, s.ChunkGapP50Ms, s.ChunkGapP99Ms, s.ChunkIntervalMs, s.Errors)
+			cell = fmt.Sprintf("%.1f streams/s, first chunk p50 %.2f ms, p99 %.2f ms, in transit p50 %.2f ms, p99 %.2f ms; chunk gap p50 %.2f ms, p99 %.2f ms (sent every %.0f ms); %d errors",
+				s.RequestsPerSec, s.TTFBP50Ms, s.TTFBP99Ms, s.FirstEventTransitP50Ms, s.FirstEventTransitP99Ms, s.ChunkGapP50Ms, s.ChunkGapP99Ms, s.ChunkIntervalMs, s.Errors)
 		case s.OfferedPerSec > 0:
 			cell = fmt.Sprintf("%.1f/s processed of %.1f/s offered, %d skipped at the source, %.3f CPU ms each",
 				s.ProcessedPerSec, s.OfferedPerSec, s.SourceSkipped, s.CPUMsPerRequest)

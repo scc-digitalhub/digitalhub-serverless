@@ -31,6 +31,9 @@ const (
 	// TargetDirect is no implementation at all: the client talks straight to
 	// the workload. It is the reference for the overhead of pass-through.
 	TargetDirect Target = "direct"
+	// TargetProxy is a plain reverse proxy (test/bench/plainproxy), the
+	// control the benchmarks compare the gateway with. It passes HTTP only.
+	TargetProxy Target = "proxy"
 )
 
 // Kind is how the function is invoked.
@@ -155,6 +158,8 @@ func BuildBinaryWith(target Target, dir string, opts BuildOptions) (string, erro
 		pkg, name = "./cmd/dhgateway", "dhgateway"
 	case TargetDirect:
 		return "", nil // nothing to build
+	case TargetProxy:
+		pkg, name = "./test/bench/plainproxy", "plainproxy"
 	default:
 		return "", fmt.Errorf("unknown target %q", target)
 	}
@@ -385,12 +390,13 @@ type Passthrough struct {
 }
 
 // Front is what a client connects to in order to reach a pass-through
-// workload: the gateway, or with TargetDirect the workload itself.
+// workload: the gateway or the plain proxy, or with TargetDirect the workload
+// itself.
 type Front struct {
 	HTTP string
 	GRPC string
 	// Health is the base URL of the health endpoint of the gateway; empty
-	// with TargetDirect.
+	// with the other targets.
 	Health string
 
 	instance *Instance
@@ -404,9 +410,36 @@ func StartPassthrough(opts Options, p Passthrough) (*Front, error) {
 		return &Front{HTTP: p.UpstreamHTTP, GRPC: p.UpstreamGRPC}, nil
 	case TargetGateway:
 		return startPassthroughGateway(opts, p)
+	case TargetProxy:
+		return startPassthroughProxy(opts, p)
 	default:
 		return nil, fmt.Errorf("unknown target %q", opts.Target)
 	}
+}
+
+// startPassthroughProxy runs the plain reverse proxy in front of the HTTP side
+// of the workload.
+func startPassthroughProxy(opts Options, p Passthrough) (*Front, error) {
+	if opts.Binary == "" || opts.WorkDir == "" {
+		return nil, errors.New("harness: Binary and WorkDir are required")
+	}
+	if p.UpstreamHTTP == "" || p.UpstreamGRPC != "" {
+		return nil, errors.New("harness: the plain proxy passes HTTP only")
+	}
+	port, err := freePort()
+	if err != nil {
+		return nil, err
+	}
+	address := fmt.Sprintf("127.0.0.1:%d", port)
+	front := &Front{HTTP: "http://" + address, instance: &Instance{LogPath: filepath.Join(opts.WorkDir, "target.log")}}
+	if err := front.instance.run(exec.Command(opts.Binary, "-listen", address, "-to", p.UpstreamHTTP), os.Environ()); err != nil {
+		return nil, err
+	}
+	if err := front.instance.WaitHTTP(front.HTTP, 30*time.Second); err != nil {
+		front.Stop()
+		return nil, fmt.Errorf("%w\n%s", err, front.instance.LogTail(20))
+	}
+	return front, nil
 }
 
 // startPassthroughGateway writes a dh-gateway.yaml with the workload as an

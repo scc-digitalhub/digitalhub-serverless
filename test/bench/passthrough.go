@@ -33,7 +33,8 @@ import (
 // already speaks the protocol. The server is a mock inside this command, with
 // a fixed, known timing. With -target=direct the client talks to it straight,
 // which is the reference; with -target=gateway the gateway is in between, and
-// the difference is its overhead.
+// the difference is its overhead. With -target=proxy a plain reverse proxy is
+// in between, which tells what part of it any proxy has.
 
 // Timing of the mock streams.
 const (
@@ -90,6 +91,12 @@ func mockUpstream() http.Handler {
 	return mux
 }
 
+// heldHeader says, in nanoseconds, how long serveEvents held the first event.
+// Its timer fires up to a millisecond late, by an amount that changes from
+// run to run: more than what is to be measured. The client takes out the time
+// that was really spent, not the time that was asked for.
+const heldHeader = "X-Bench-Held"
+
 // serveEvents writes `count` server-sent events on an absolute schedule: the
 // first one after `first`, then one every `interval`, so delays do not add up.
 func serveEvents(w http.ResponseWriter, request *http.Request, first, interval time.Duration, count int, event func(index int) string, trailer string) {
@@ -103,6 +110,9 @@ func serveEvents(w http.ResponseWriter, request *http.Request, first, interval t
 		case <-request.Context().Done():
 			return
 		case <-time.After(time.Until(due)):
+		}
+		if index == 0 {
+			w.Header().Set(heldHeader, strconv.FormatInt(int64(time.Since(start)), 10))
 		}
 		if _, err := io.WriteString(w, event(index)); err != nil {
 			return
@@ -239,9 +249,10 @@ func (r *runner) openAIImage(observe bool) ScenarioResult {
 // measures the time to the first event and the time between events.
 func (r *runner) streamLoad(result *ScenarioResult, front *harness.Front, interval time.Duration, open func() (*http.Response, error)) {
 	type sample struct {
-		end  time.Time
-		ttfb time.Duration
-		gaps []time.Duration
+		end     time.Time
+		ttfb    time.Duration
+		transit time.Duration
+		gaps    []time.Duration
 	}
 	var (
 		mu      sync.Mutex
@@ -262,27 +273,35 @@ func (r *runner) streamLoad(result *ScenarioResult, front *harness.Front, interv
 		if err != nil || len(gaps) == 0 {
 			return false
 		}
+		held, err := strconv.ParseInt(response.Header.Get(heldHeader), 10, 64)
+		if err != nil {
+			return false
+		}
 		mu.Lock()
-		samples = append(samples, sample{end: time.Now(), ttfb: ttfb, gaps: gaps})
+		samples = append(samples, sample{end: time.Now(), ttfb: ttfb, transit: ttfb - time.Duration(held), gaps: gaps})
 		mu.Unlock()
 		return true
 	})
 
-	var ttfbs, gaps []time.Duration
+	var ttfbs, transits, gaps []time.Duration
 	for _, s := range samples {
 		if s.end.Before(measureFrom) || s.end.After(stopAt) {
 			continue
 		}
 		ttfbs = append(ttfbs, s.ttfb)
+		transits = append(transits, s.transit)
 		gaps = append(gaps, s.gaps...)
 	}
 	if len(ttfbs) == 0 {
 		return
 	}
 	sort.Slice(ttfbs, func(i, j int) bool { return ttfbs[i] < ttfbs[j] })
+	sort.Slice(transits, func(i, j int) bool { return transits[i] < transits[j] })
 	sort.Slice(gaps, func(i, j int) bool { return gaps[i] < gaps[j] })
 	result.TTFBP50Ms = percentileMs(ttfbs, 0.50)
 	result.TTFBP99Ms = percentileMs(ttfbs, 0.99)
+	result.FirstEventTransitP50Ms = percentileMs(transits, 0.50)
+	result.FirstEventTransitP99Ms = percentileMs(transits, 0.99)
 	result.ChunkIntervalMs = float64(interval) / float64(time.Millisecond)
 	result.ChunkGapP50Ms = percentileMs(gaps, 0.50)
 	result.ChunkGapP99Ms = percentileMs(gaps, 0.99)

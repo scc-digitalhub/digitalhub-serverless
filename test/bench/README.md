@@ -19,7 +19,10 @@ There are two families of scenarios:
 - **Pass-through scenarios** put the target in front of a mock server that is part of
   this command and has a fixed, known timing. With `-target direct` there is nothing in
   between, which is the reference; with `-target gateway` the gateway is, in front of
-  the mock as an external `server` workload, and the difference is its overhead.
+  the mock as an external `server` workload, and the difference is its overhead. With
+  `-target proxy` a plain reverse proxy is in between ([plainproxy](plainproxy/main.go),
+  the one of the Go standard library in a process of its own): the control that tells
+  what part of the overhead any proxy has.
 
 ## Run
 
@@ -27,6 +30,7 @@ From the repository root:
 
     go run ./test/bench                       # every scenario, the gateway
     go run ./test/bench -target direct        # pass-through scenarios, no gateway
+    go run ./test/bench -target proxy         # those over plain HTTP, a plain proxy
     go run ./test/bench -scenario http-echo-1k,job-noop
 
 It builds the gateway without cgo, with symbols stripped. The functions run with the
@@ -40,7 +44,7 @@ is `<target>-<os>-<arch>`.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-target` | `gateway` | `gateway` or `direct` |
+| `-target` | `gateway` | `gateway`, `direct` or `proxy` |
 | `-scenario` | all | comma-separated names; scenarios that do not apply to the target are skipped |
 | `-duration` | `10s` | measured time of each load scenario |
 | `-warmup` | `2s` | load applied before measuring |
@@ -105,8 +109,8 @@ code, which the full image of the gateway gets with `--build-arg WITH_OPENH264=t
 | Scenario | What it does | Measures |
 |---|---|---|
 | `pt-http-echo-1k`, `pt-http-echo-1m` | POST to a server that returns the body; 8 connections | requests/s, latency percentiles |
-| `pt-http-stream` | 50 server-sent events, the first after 20 ms, then one every 10 ms; 8 streams | time to first event, time between events |
-| `openai-chat-stream-1`, `openai-chat-stream-200` | streamed chat completions of 100 tokens, the first after 50 ms, then one every 20 ms; 1 and 200 concurrent streams | time to first token, time between tokens |
+| `pt-http-stream` | 50 server-sent events, the first after 20 ms, then one every 10 ms; 8 streams | time to first event, the part of it in transit, time between events |
+| `openai-chat-stream-1`, `openai-chat-stream-200` | streamed chat completions of 100 tokens, the first after 50 ms, then one every 20 ms; 1 and 200 concurrent streams | time to first token, the part of it in transit, time between tokens |
 | `openai-chat-image-5m` | a chat completion whose prompt carries a 5 MB inline image; 4 connections | requests/s, latency percentiles |
 | `openai-chat-image-5m-route` | the same with `observe: route`: the gateway does not read the bodies. Gateway only; the difference from the scenario above is what reading costs | requests/s, latency percentiles, CPU |
 | `pt-openinference-rest`, `pt-openinference-grpc` | FP32 1×3×224×224 to a model server that answers 1000 scores without inference, as JSON over REST (0.9 MB) and as raw bytes over gRPC (0.6 MB); 8 connections | requests/s, latency percentiles |
@@ -134,7 +138,14 @@ requests answered in it; the load generator is not counted but runs on the same 
   includes decoding all 30 frames per second, not only the 10 given to the handler, and
   the frame age has the resolution of one frame, 33 ms.
 - The stream scenarios are bound by the mock server: the figures to compare are the time
-  to the first event and the spread of the time between events.
+  to the first event and the spread of the time between events. Compare the first event
+  by its time *in transit*: the time to the first event without the time the server held
+  it, which the server says in a header. The timer of the server fires up to a
+  millisecond late, by an amount that differs between runs by more than the gateway adds.
+- A stream that waits for its first event finds every process on the way idle, and
+  waking each takes time that a busy connection does not show. Compare the gateway with
+  `-target proxy` there, over several rounds that alternate the targets: single rounds
+  differ by several tenths of a millisecond.
 - CPU time comes from `/proc` on Linux and from `ps` elsewhere; `ps` has a resolution of
   10 ms per process.
 
@@ -385,6 +396,38 @@ Pass-through, against the server reached directly:
   say whether it is the variation between runs.
 - The last two rows were taken a few minutes after the others, in the same session, and
   added to the files.
+
+## The first event of a stream
+
+After phase 7 the delay of the first event was looked into, and the benchmark was given
+the time in transit and the `proxy` target. Six rounds of 5 s (9 s for
+`openai-chat-stream-1`), the three targets in an order that changed every round, on the
+reference laptop: [direct](results/first-event-direct-darwin-arm64.json),
+[proxy](results/first-event-proxy-darwin-arm64.json) and
+[gateway](results/first-event-gateway-darwin-arm64.json). Each file has the scenarios of
+all six rounds, one after the other. The figures are the median of the six p50; the
+difference is the mean over the rounds, with its standard error.
+
+| Scenario | Direct | Plain proxy | Gateway | Gateway over plain proxy |
+|---|---|---|---|---|
+| `pt-http-stream`, first event in transit | 0.36 ms | 0.76 ms | 0.96 ms | +0.18 ± 0.10 ms |
+| `openai-chat-stream-1`, first token in transit | 0.44 ms | 0.75 ms | 0.94 ms | +0.18 ± 0.16 ms |
+| `openai-chat-stream-200`, first token in transit | 2.0 ms | 2.0 ms | 2.6 ms | +0.12 ± 0.42 ms |
+| `pt-http-echo-1k`, p50 | 0.10 ms | 0.34 ms | 0.21 ms | −0.13 ms |
+
+- **Most of the delay is that of any proxy.** Of the 0.63 ms the gateway adds to the
+  first event of an HTTP stream, a plain proxy adds 0.45 ms. The gateway is within the
+  0.2 ms over it that the design allows, on average: the rounds spread as much as the
+  figure, so a run of fewer does not decide it.
+- **It is the cost of waking up.** In a separate probe, not part of this command, a
+  process that only copies bytes between two sockets added 0.31 ms. With four threads
+  spinning, so that the processor did not go idle, the gateway added 0.15 ms in place
+  of 0.63.
+- **Telemetry** (OTLP over HTTP, every request traced) added 0.09 ± 0.04 ms to the
+  first event in that probe, and nothing measurable with the processor awake.
+- On busy connections the gateway is faster than the plain proxy. The likely reason is
+  that the proxy allocates a buffer for each body, where the gateway reuses them; it was
+  not tested. The proxy is a control for the streams, not a target to match.
 
 ## Not covered
 

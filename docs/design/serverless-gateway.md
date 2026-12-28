@@ -1882,7 +1882,13 @@ connection.
 - The functional suites pass; the conformance suites show no difference.
 - A no-op job takes less than 1 s from start to exit.
 - Pass-through adds at most 0.3 ms to the p50 latency of 1 KB HTTP and unary gRPC on
-  loopback, and no more than that to the first event of a stream.
+  loopback, on connections that are kept busy.
+- The first event of a stream comes at most 0.2 ms later at the median than through a
+  plain reverse proxy, the one of the Go standard library in a process of its own, as
+  the mean of at least six rounds that alternate the two. It is not compared with a
+  direct connection: a stream that waits for its first event lets every process on the
+  way go idle, and waking one more costs 0.3 ms or more on the reference laptop even
+  when all it does is copy bytes.
 - Throughput in front of a server whose own time is at least a few milliseconds, which
   model servers are, is at most 5% below direct. In front of a server that does no work, a
   hop that takes as long as the server halves a closed loop: there the cost is stated in

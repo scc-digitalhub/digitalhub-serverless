@@ -45,7 +45,7 @@ client, gateway and a server that does no work sharing the machine
 | | Added by the gateway |
 |---|---|
 | A small request | 0.1 ms at the median, 0.13 ms of CPU |
-| A token stream | the first token 0.5 ms later; the gaps between tokens unchanged |
+| A token stream | the first token 0.5 ms later, of which 0.35 ms is what any proxy adds; the gaps between tokens unchanged |
 | A 5 MB multimodal prompt | 0.3 to 0.6 ms, with the body read for its model name |
 | A tensor of 0.6 MB over gRPC | 0.5 ms |
 | A WebSocket message and its answer | 0.06 ms |

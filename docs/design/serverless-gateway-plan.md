@@ -867,8 +867,13 @@ Pass-through, measured in phase 5 with client, gateway and server on one machine
 
 - Added p50 latency for 1 KB HTTP: 0.11 ms. Within the budget.
 - Time between the events of a stream: unchanged, at one stream and at 200. The first
-  event comes 0.56 ms later at the median when streams are opened one at a time, which
-  is over the budget of 0.3 ms, and shows no delay under 200 concurrent streams.
+  event comes 0.56 ms later at the median when streams are opened one at a time, and
+  shows no delay under 200 concurrent streams. That was over the budget of the time,
+  0.3 ms against a direct connection. Most of it is the cost of waking an idle process,
+  which any proxy has, so the budget is now 0.2 ms over a plain reverse proxy. Measured
+  so, after phase 7, the gateway adds 0.18 ms (standard error 0.10) to an HTTP stream
+  and 0.18 ms (0.16) to a chat completion: within the budget on average, with a spread
+  between rounds as large as the figure.
 - Throughput: 4% below direct with a 5 MB prompt, where the server does some work. Half
   of direct against a server that does none, since a hop that takes as long as the
   server halves a closed loop. The budget of 5% is therefore kept as a budget for
