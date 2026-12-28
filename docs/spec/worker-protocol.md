@@ -378,7 +378,14 @@ python -m dhserverless.worker --handler module:function --preload \
 
 A forked worker does not run what was registered to run at exit before the fork: that
 belongs to the process, and is shared by all its workers. It runs what it registered
-itself.
+itself, and what `logging`, `weakref.finalize` and `multiprocessing` register once for a
+process, for the worker's own objects and processes only.
+
+A process that the function forks from a worker, or from the process, is not a worker.
+It has the default action for the signals above, and shares no descriptor on which a
+signal is noted: `Process.terminate()` of `multiprocessing` ends it, and the worker does
+not take that signal for its own. The same holds for a process forked from an external
+worker of section 8.
 
 **Reports.** The connection of a forked worker does not tell the gateway that the worker
 is gone: a process the worker started inherits the connection and holds it open. The
@@ -406,8 +413,10 @@ besides.
   connection: the calls in flight fail as "workload unreachable", the connection is
   closed, and a new worker is asked for. The status or signal reported is the exit code
   of the worker in the log, and that of the gateway with `restart: never`.
-- when a connection ends and nothing is said of its worker within two seconds, kills
-  the worker and takes it for gone.
+- when a connection ends and nothing is said of its worker within the time a worker
+  has to stop, 5 seconds, kills the worker and takes it for gone. The end of the
+  connection is not the exit: a worker with an event loop closes its connection first,
+  and then runs what the function registered to run at exit.
 - when the process exits, ends every worker it forked, since nothing could replace
   them, and starts another process, which loads the function again.
 - when it stops, stops the workers as in the managed mode, then sends SIGTERM to the

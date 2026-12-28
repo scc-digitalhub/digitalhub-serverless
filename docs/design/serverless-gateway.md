@@ -2287,8 +2287,10 @@ Not done:
   would go on sending calls to a worker that is gone. The first form had only the
   connection, and did just that. With the report the gateway also has the exit status,
   for its log and, with `restart: never`, for its own exit code. A connection that ends
-  with nothing said of its worker for two seconds is a worker that is killed and taken
-  for gone.
+  with nothing said of its worker for the stop grace, 5 s, is a worker that is killed
+  and taken for gone. Not sooner: a worker with an event loop closes its connection
+  and then runs what the function registered to run at exit, and a wait of two
+  seconds, as it first was, cut a slow flush of telemetry short.
 - **Restart.** A worker that ends is forked again, at once the first time: the function
   is not loaded again. When the loading process itself ends, its workers are ended with
   it, since nothing could replace them, and the pool starts over with the usual backoff
@@ -2315,14 +2317,25 @@ Not done:
 - **What one worker cannot do to the others.** A forked worker does not run what was
   registered to run at exit before the fork: those handlers release what belongs to the
   loading process and is shared by all workers, a temporary directory for one. It runs
-  what it registered itself, and the flush of `logging`. The loading process runs its
-  own when it is stopped. A fork that fails, for want of memory or of process ids, is
+  what it registered itself. Three handlers are registered by their library once for
+  a process and never again, so they are put back, each without what it held for the
+  loading process: the flush of `logging`, the finalizers of `weakref`, which remove a
+  `TemporaryDirectory`, and the end of the daemon processes of `multiprocessing`. The
+  loading process runs its own when it is stopped. A fork that fails, for want of memory or of process ids, is
   the `fatal` of that one connection: the workers that run and the loaded function
   stay, and the gateway asks again with its usual backoff.
 - **Stopping.** The loading process handles SIGTERM and SIGINT: it accepts nothing more,
   passes the stop to its workers, which finish what they have in flight, waits for
   them and exits with 0. As the main process of a container it would otherwise not be
-  stopped by a signal at all.
+  stopped by a signal at all. What a worker does with SIGTERM is undone in any process
+  the function forks from it (`os.register_at_fork`), `multiprocessing` with the `fork`
+  start method included: such a process would only note the signal and never end, and
+  under an event loop the signal sent to it reached the worker, through the descriptor
+  the loop has signals written to, and stopped the worker. A worker that listens
+  (phase 6) had the same defect, and has the same correction.
+- **Many open files.** The loading process waits with `selectors`, not `select()`,
+  which refuses descriptors from 1024 up: the pipe it makes after `init_context` has
+  such a number when the function keeps a thousand files open.
 - **`after_fork` runs in every mode**, after `init_context`: without `preload` in the
   same process, and in a job too. A function that sets something up there does not
   depend on the setting. `preload` on a job does nothing, and is said in a warning.

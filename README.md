@@ -179,9 +179,14 @@ What to know before turning it on:
   `init_context`, runs once, in the process that loaded the function, when the gateway
   stops. It does not run in the workers: what it releases, a temporary directory for
   one, is shared by all of them, and the exit of one worker must not take it from the
-  others. A worker runs at its exit what it registered in `after_fork` or later. A
-  telemetry library that flushes at exit is therefore set up in `after_fork`, for each
-  worker.
+  others. A worker runs at its exit what it registered in `after_fork` or later,
+  and what libraries do at exit for what the worker made: a temporary directory it made
+  is removed, a daemon process of `multiprocessing` it started is ended. A telemetry
+  library that flushes at exit is therefore set up in `after_fork`, for each worker. A
+  worker that stops has 5 s for all of it, as without `preload`.
+- A process that the function starts with `multiprocessing`, or with `os.fork`, is
+  ended by SIGTERM as any process is, and so by `Process.terminate()`: it does not get
+  the way a worker handles that signal, which is to finish the call in flight first.
 - A worker that ends is replaced, and what it was doing fails with 502, also when a
   process that the worker started lives on. Such processes are ended when the gateway
   stops, or when the process that holds the function does.

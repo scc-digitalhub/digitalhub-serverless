@@ -342,3 +342,57 @@ def test_workers_that_end_badly_while_the_process_logs_do_not_stop_it(preloading
         assert seen_by(last)["after_fork"] == 1
     finally:
         holder.end()
+
+
+VARIANTS = [("preloaded:handler", 1), ("preloaded:handler", 2), ("preloaded:async_handler", 1)]
+
+
+@pytest.mark.parametrize("handler,concurrency", VARIANTS)
+def test_a_process_that_a_worker_forks_is_ended_by_a_signal_and_the_worker_is_not(preloading, handler, concurrency):
+    """What a worker does with SIGTERM is not for a process it forks, as
+    multiprocessing does: that one is ended by it. And the signal sent to it
+    is not taken by the worker for its own."""
+    holder = preloading(handler, concurrency=concurrency)
+    connection = holder.connect()
+    connection.until_ready()
+    for attempt in ("1", "2"):
+        header, body = connection.answer(attempt, "/terminate")
+        assert header["t"] == "response", header
+        result = json.loads(body)
+        assert (result["ended"], result["exitcode"]) == (True, -signal.SIGTERM)
+    # the worker goes on: the same one answers
+    assert seen_by(connection, "3")["pid"] == result["pid"]
+
+
+def test_a_worker_runs_at_its_exit_what_libraries_registered_once_for_the_process(preloading):
+    """A temporary directory is removed, and a daemon of multiprocessing
+    ended, by handlers their libraries register once. The worker has them,
+    for what it made itself and not for what the process it came from made."""
+    holder = preloading("preloaded:handler", report=True, PRELOAD_TEMP="1", PRELOAD_DAEMON="1")
+    for link in ("a", "b"):
+        connection = linked(holder, link)
+        connection.until_ready()
+        said(holder)
+        seen = seen_by(connection)
+        (shared, own), (shared_daemon, own_daemon) = seen["directories"], seen["daemons"]
+        assert os.path.isdir(shared) and os.path.isdir(own) and not gone(shared_daemon) and not gone(own_daemon)
+        connection.send({"t": "stop"})
+        assert said(holder)["status"] == 0
+        assert not os.path.exists(own) and gone(own_daemon)
+        assert os.path.isdir(shared) and not gone(shared_daemon)
+    holder.process.send_signal(signal.SIGTERM)
+    assert holder.process.wait(timeout=20) == 0
+    assert not os.path.exists(shared) and gone(shared_daemon)
+
+
+def test_a_function_that_keeps_many_files_open(preloading):
+    """The descriptors the process makes after init_context have numbers
+    that select() refuses."""
+    holder = preloading("preloaded:handler", PRELOAD_OPEN_FILES="1100")
+    for _ in range(3):
+        connection = holder.connect()
+        connection.until_ready()
+        assert seen_by(connection)["loaded_in"] == holder.process.pid
+        connection.close()
+        time.sleep(0.2)  # the worker ends, and the process is told
+    assert holder.process.poll() is None

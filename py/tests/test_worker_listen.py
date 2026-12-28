@@ -513,3 +513,17 @@ def test_after_fork_runs_once_in_a_worker_that_listens(listening, handler):
         assert (seen["init_context"], seen["after_fork"]) == (1, 1)
         assert seen["forked_in"] == worker.process.pid
         connection.close()
+
+
+@pytest.mark.parametrize("handler,concurrency", [("preloaded:handler", 1), ("preloaded:handler", 2), ("preloaded:async_handler", 1)])
+def test_a_process_that_the_worker_forks_is_ended_by_a_signal_and_the_worker_is_not(listening, handler, concurrency):
+    worker = listening(handler, concurrency=concurrency)
+    connection = worker.connect()
+    connection.until_ready()
+    for attempt in ("1", "2"):
+        header, body = connection.answer(attempt, "/terminate")
+        assert header["t"] == "response", header
+        result = json.loads(body)
+        assert (result["ended"], result["exitcode"], result["pid"]) == (True, -signal.SIGTERM, worker.process.pid)
+    assert connection.answer("3")[0]["t"] == "response"
+    assert worker.process.poll() is None

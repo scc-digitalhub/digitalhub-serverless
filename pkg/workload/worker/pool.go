@@ -865,9 +865,9 @@ func (p *Pool) initFailure(launched []*proc) *InitError {
 // before it loads the function, as soon as its interpreter runs.
 const preloadDialTime = 30 * time.Second
 
-// exitReportGrace is how long the preloader has to say how a worker ended,
-// once the connection of the worker has: it is told of the exit at once, and
-// asks every second besides.
+// exitReportGrace is the least time the preloader has to say how a worker
+// ended, once the connection of the worker has: it is told of the exit at
+// once, and asks every second besides.
 const exitReportGrace = 2 * time.Second
 
 // fork asks the preloader for a worker: a connection to its socket, for
@@ -926,17 +926,19 @@ func (p *Pool) fork(worker *proc) error {
 	return nil
 }
 
-// follow waits for a forked worker to be gone. The preloader says so. When
-// the connection ends first, which is what the exit of a worker brings about
-// as a rule, the preloader has a moment to say how the worker ended; a
-// worker of which nothing is said then is taken for gone, and made so.
+// follow waits for a forked worker to be gone. The preloader says so. The
+// end of the connection is not the exit of the worker: one with an event
+// loop closes its connection first, and then runs what the function
+// registered to run at exit, a flush of telemetry for one. It has the time a
+// worker has to stop, as a worker the gateway started has. A worker of which
+// nothing is said in that time is taken for gone, and made so.
 func (p *Pool) follow(other *forked, readDone <-chan struct{}) {
 	select {
 	case <-other.over:
 	case <-readDone:
 		select {
 		case <-other.over:
-		case <-time.After(exitReportGrace):
+		case <-time.After(max(p.opts.StopGrace, exitReportGrace)):
 			other.Kill()
 			other.end(1, "closed its connection")
 		}

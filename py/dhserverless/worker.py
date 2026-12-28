@@ -38,7 +38,7 @@ import contextvars
 import gc
 import inspect
 import os
-import select
+import selectors
 import signal
 import socket
 import stat
@@ -69,6 +69,41 @@ HELLO_TIMEOUT = 5.0
 #: seconds of silence, every so many seconds, this many times. A gateway whose
 #: host is gone closes nothing, and would be waited for without end.
 KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_COUNT = 10, 5, 3
+
+
+#: The signals this process handles, as a worker or as what forks workers.
+_handled = set()
+#: Whether the fork that is being made is that of a worker, which arranges
+#: its signals itself.
+_forking_a_worker = False
+_watching_forks = False
+
+
+def _handles(*signals):
+    """Note that this process handles signals. A process it forks for itself,
+    with multiprocessing for one, must not: see _in_a_fork."""
+    global _watching_forks
+    _handled.update(signals)
+    if not _watching_forks:
+        _watching_forks = True
+        os.register_at_fork(after_in_child=_in_a_fork)
+
+
+def _in_a_fork():
+    """Runs in every process forked from this one. What the function forks is
+    not a worker: a signal sent to it is meant to end it, and must not be
+    noted and waited with, as a worker does. Nor may it reach the worker: an
+    event loop has signals written to a descriptor, which a fork shares, and
+    the worker would take the signal of its child for its own."""
+    if _forking_a_worker:
+        return
+    try:
+        signal.set_wakeup_fd(-1)
+        for number in _handled:
+            signal.signal(number, signal.SIG_DFL)
+    except (ValueError, OSError):
+        pass  # not for this module to fail the fork of the function
+    _handled.clear()
 
 
 def _describe(error):
@@ -666,12 +701,32 @@ def _forget_exit_handlers():
     was forked from. Those handlers release what belongs to that process and
     is shared by all its workers, a temporary directory for one: the exit of
     one worker must not take it from the others. A worker runs at its exit
-    what it registered itself, in after_fork or later, and the flush of
-    logging, which the interpreter registers once and for the process."""
+    what it registered itself, in after_fork or later.
+
+    Some of what is dropped was registered by a library once, for the life
+    of the process, on behalf of whatever comes later, and the library does
+    not register it again. Those are put back, each without what it held for
+    the process that was left: the flush of logging; the finalizers of
+    weakref, which remove a TemporaryDirectory; the end of the processes that
+    multiprocessing started."""
     atexit._clear()
     logging = sys.modules.get("logging")
     if logging is not None:
         atexit.register(logging.shutdown)
+    finalize = getattr(sys.modules.get("weakref"), "finalize", None)
+    if getattr(finalize, "_registered_with_atexit", False):
+        # the finalizers that exist are of the other process: they stay for
+        # the collector, and are not run at the exit of this one
+        for finalizer in list(getattr(finalize, "_registry", ())):
+            finalizer.atexit = False
+        atexit.register(finalize._exitfunc)
+    multiprocessing = sys.modules.get("multiprocessing.util")
+    if hasattr(multiprocessing, "_exit_function"):
+        # the processes the other one started are not this one's to end
+        started = sys.modules.get("multiprocessing.process")
+        if hasattr(started, "_children"):
+            started._children = set()
+        atexit.register(multiprocessing._exit_function)
 
 
 def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=HELLO_TIMEOUT, report=None):
@@ -696,11 +751,17 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
     The process is stopped by SIGTERM or SIGINT. It then accepts nothing,
     passes the stop on to its workers, which finish what they have in
     flight, and waits for them."""
+    global _forking_a_worker
     worker = Worker(handler_reference, 0, concurrency)
     parent = os.getppid()
     control = Control()
     signal.signal(signal.SIGTERM, control.stop)
     signal.signal(signal.SIGINT, control.stop)
+    _handles(signal.SIGTERM, signal.SIGINT)
+    # What the loop waits for. Not select(), which takes no descriptor from
+    # 1024 up: a function that keeps many files open leaves only such.
+    waiting = selectors.DefaultSelector()
+    waiting.register(listener, selectors.EVENT_READ)
     #: The workers that run: process id, and what the gateway calls the
     #: connection each was forked for.
     workers = {}
@@ -760,6 +821,8 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
                 os.close(end)
             return None
         signal.signal(signal.SIGCHLD, lambda *_: None)
+        _handles(signal.SIGCHLD)
+        waiting.register(ends[0], selectors.EVENT_READ)
         return ends
 
     listener.settimeout(1.0)
@@ -769,8 +832,7 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
             break  # the gateway is gone: nobody will ask for a worker
         try:
             with control:
-                waited = [listener] if waker is None else [listener, waker[0]]
-                readable = select.select(waited, [], [], 1.0)[0]
+                readable = [key.fileobj for key, _ in waiting.select(1.0)]
         except Stopped:
             break
         if waker is not None and waker[0] in readable:
@@ -855,6 +917,7 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
         # what the gateway calls this connection, when it wants to be told
         # of the worker made for it
         link = header.get("link")
+        _forking_a_worker = True
         try:
             pid = os.fork()
         except OSError as error:
@@ -871,10 +934,16 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
             channel.close()
             tell({"t": "exited", "link": link})
             continue
+        finally:
+            _forking_a_worker = False  # in the worker too: what it forks is not one
         if pid == 0:
             # the worker: this connection, and nothing of the process it came from
             status = EXIT_PROTOCOL
             try:
+                try:
+                    waiting.close()
+                except OSError:
+                    pass  # some kinds are not carried over a fork
                 listener.close()
                 if waker is not None:
                     signal.set_wakeup_fd(-1)
@@ -883,7 +952,11 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
                         os.close(end)
                 if report is not None:
                     os.close(report)
+                # ignored, as in a worker the gateway starts, and by what the
+                # worker starts as there; SIGTERM is the worker's to handle
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
+                _handled.clear()
+                _handles(signal.SIGTERM)
                 _forget_exit_handlers()
                 worker.context.worker_id = str(worker.worker_id)
                 worker.context.logger = worker.logger
@@ -899,6 +972,7 @@ def serve_preloading(listener, handler_reference, concurrency=1, hello_timeout=H
     # Stopped: no worker is made any more, and those that run are told. They
     # finish what they have, as long as it takes: who stops this process
     # bounds the time.
+    waiting.close()
     listener.close()
     for pid in workers:
         try:
@@ -932,6 +1006,7 @@ def _serve_forked(worker, connection, channel, control):
                 stopping.set_result(None)
 
         loop.add_signal_handler(signal.SIGTERM, stop)
+        _handles(signal.SIGTERM)
         if control.stopping:
             stop()
         ahead = channel.buffered()
@@ -1033,6 +1108,7 @@ def serve_listening(listener, handler_reference, concurrency=1, hello_timeout=HE
     control = Control()
     signal.signal(signal.SIGTERM, control.stop)
     signal.signal(signal.SIGINT, control.stop)
+    _handles(signal.SIGTERM, signal.SIGINT)
     loaded = False
     try:
         while True:
@@ -1116,6 +1192,7 @@ async def _serve_listening_async(listener, worker, connection, ahead, hello_time
 
     loop.add_signal_handler(signal.SIGTERM, stop)
     loop.add_signal_handler(signal.SIGINT, stop)
+    _handles(signal.SIGTERM, signal.SIGINT)
     listener.setblocking(False)
     greeted = True
     while True:

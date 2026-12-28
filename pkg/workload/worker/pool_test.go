@@ -722,3 +722,24 @@ func TestAFunctionThatCannotBeLoadedForManyWorkers(t *testing.T) {
 		}
 	}
 }
+
+func TestAForkedWorkerHasTheStopGraceForWhatItRunsAtExit(t *testing.T) {
+	// A worker with an event loop closes its connection, and then runs what
+	// the function registered to run at exit. The end of the connection is
+	// not when its time is up.
+	for _, handler := range []string{"preloaded:handler", "preloaded:async_handler"} {
+		marker := filepath.Join(t.TempDir(), "exits")
+		pool, _, err := startPreloaded(t, handler, 1, func(o *Options) { o.Workers, o.StopGrace = 2, 6*time.Second },
+			"PRELOAD_SLOW_EXIT=3", "PRELOAD_EXIT_MARKER="+marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		pool.Close(ctx) // nolint: errcheck
+		cancel()
+		data, _ := os.ReadFile(marker)
+		if count := strings.Count(string(data), "an exit handler that takes 3.0 s finished"); count != 2 {
+			t.Errorf("%s: %d of 2 workers finished what they run at exit:\n%s", handler, count, data)
+		}
+	}
+}
