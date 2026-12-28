@@ -621,7 +621,8 @@ every user image. The frame codec is about a hundred lines on each side.
   cut; then its process is ended and started again. Until then it does not count as ready.
   It is kept out of use for `abandonTimeout` once more at most: when a call lasts longer,
   the worker takes calls again in the places it has left, and is replaced at the first
-  moment nobody waits for any of its calls. One that is never without such a call is not
+  moment nobody waits for any of its calls. Calls given up in the meantime do not take it
+  out of use again. One that is never without such a call is not
   replaced, and loses only the places of the abandoned ones; `timeout` bounds that. A
   worker that answers the abandoned call after all is kept. It needs a process that the gateway starts again: it is refused with
   `restart: never` and for an external worker. A restart costs what `init_context` costs,

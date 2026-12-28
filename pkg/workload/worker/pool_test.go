@@ -868,6 +868,38 @@ func TestALongCallDoesNotKeepAWorkerOutOfUse(t *testing.T) {
 	eventually(t, "the worker is replaced", func() bool { return restarts.Load() == 1 && pool.State().Ready == 1 })
 }
 
+func TestAWorkerIsKeptOutOfUseOnceForALongCall(t *testing.T) {
+	var restarts atomic.Int32
+	pool := startPool(t, "sample:handler", func(o *Options) {
+		o.MaxFrameSize = -5 // five at a time
+		o.AbandonTimeout = 300 * time.Millisecond
+		o.OnRestart = func() { restarts.Add(1) }
+	})
+	answered := make(chan error, 1)
+	go func() {
+		_, err := pool.Invoke(context.Background(), sleepEvent(5))
+		answered <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	giveUpOn(t, pool, sleepEvent(1.2)) // answered late: its place is free again
+	eventually(t, "the worker is to be replaced", func() bool { return pool.State().Ready == 0 })
+	eventually(t, "the worker takes calls again", func() bool { return pool.State().Ready == 1 })
+	time.Sleep(700 * time.Millisecond) // the late answer has come
+	for range 2 {
+		giveUpOn(t, pool, sleepEvent(60))
+		for until := time.Now().Add(700 * time.Millisecond); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+			if state := pool.State(); state.Ready != 1 {
+				t.Fatalf("The worker is out of use again: %+v", state)
+			}
+		}
+	}
+	// the calls that were given up still have it replaced
+	if err := <-answered; err != nil {
+		t.Errorf("The long call was cut: %v", err)
+	}
+	eventually(t, "the worker is replaced", func() bool { return restarts.Load() == 1 && pool.State().Ready == 1 })
+}
+
 func TestAWorkerThatAnswersAfterAllIsKept(t *testing.T) {
 	var restarts atomic.Int32
 	pool := startPool(t, "sample:handler", func(o *Options) {

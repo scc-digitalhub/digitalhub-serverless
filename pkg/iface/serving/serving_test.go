@@ -43,6 +43,19 @@ func TestTheMostSpecificTemplateNamesARequest(t *testing.T) {
 			}
 		}
 	}
+	// a template of the path with its final slash alone
+	exact, err := NewRoutes([]string{"/static/{$}", "/a/{x}/{$}", "/{$}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		"/static": "", "//static": "", "/static/": "/static/", "/static/x": "",
+		"/a/b": "", "/a/b/": "/a/{x}/", "/a/b%2F": "", "/": "/",
+	} {
+		if got := exact.Match(httptest.NewRequest("GET", "http://host"+path, nil)); got != want {
+			t.Errorf("%s is %q, expected %q", path, got, want)
+		}
+	}
 	none, err := NewRoutes(nil)
 	if err != nil || none.Match(httptest.NewRequest("GET", "/", nil)) != "" {
 		t.Errorf("Without templates nothing matches: %v", err)

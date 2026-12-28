@@ -665,8 +665,11 @@ type proc struct {
 	// late is how many of its calls were given up AbandonTimeout ago or
 	// more: with any, the worker is replaced once none of its calls is
 	// waited for. retiring: it is given no new call, to get there, until
-	// patience runs out; ending: it is being ended.
+	// patience runs out. held: it was kept from new calls already, and is
+	// not again until there was a moment with none of its calls waited for.
+	// ending: it is being ended.
 	late     int
+	held     bool
 	retiring bool
 	ending   bool
 	patience *time.Timer
@@ -1166,7 +1169,7 @@ func (p *Pool) attach(worker *proc, conn net.Conn, other peer, readDone chan str
 	worker.process, worker.link = other, connection
 	worker.state, worker.stage = procStarting, "starting"
 	worker.concurrency, worker.inflight = 1, 0
-	worker.late, worker.retiring, worker.ending = 0, false, false
+	worker.late, worker.held, worker.retiring, worker.ending = 0, false, false, false
 	worker.pending = map[string]*call{}
 	worker.initErr = nil
 	if !p.external() {
@@ -1888,6 +1891,8 @@ func (p *Pool) giveUp(worker *proc, id string, pending *call) {
 // overdue has a worker replaced that still handles a call AbandonTimeout
 // after it was given up. The worker takes no new call from here on, so that
 // those it has can end, but not for longer than AbandonTimeout: see resume.
+// It is kept from new calls once: the calls that are given up while the same
+// long call lasts do not each take it out of use again.
 func (p *Pool) overdue(worker *proc, id string, pending *call) {
 	p.mu.Lock()
 	// The worker may have answered, or have been replaced meanwhile: its
@@ -1898,11 +1903,12 @@ func (p *Pool) overdue(worker *proc, id string, pending *call) {
 	}
 	pending.late = true
 	worker.late++
-	if worker.retiring {
+	if worker.held {
+		p.retire(worker) // when nobody waits for any of its calls now
 		p.mu.Unlock()
 		return
 	}
-	worker.retiring = true
+	worker.held, worker.retiring = true, true
 	connection := worker.link
 	worker.patience = time.AfterFunc(p.opts.AbandonTimeout, func() { p.resume(worker, connection) })
 	p.opts.Logger.Warn("a worker is to be replaced: it still handles a call that was given up",
@@ -1934,14 +1940,7 @@ func (p *Pool) resume(worker *proc, connection *link) {
 // waited for: watch then starts it again. A worker that has answered the
 // calls it was to be replaced for is left as it is. The caller holds mu.
 func (p *Pool) retire(worker *proc) {
-	if worker.late == 0 && !worker.retiring || worker.ending || p.closed || worker.state != procReady {
-		return
-	}
-	if worker.late == 0 {
-		worker.retiring = false
-		worker.patience.Stop()
-		p.signalChanged()
-		go p.notify()
+	if !worker.held || worker.ending || p.closed || worker.state != procReady {
 		return
 	}
 	// a call that has its place and is not yet among the pending ones is
@@ -1951,6 +1950,16 @@ func (p *Pool) retire(worker *proc) {
 		if pending.abandoned {
 			waited--
 		}
+	}
+	if worker.late == 0 {
+		worker.held = waited > 0
+		if worker.retiring {
+			worker.retiring = false
+			worker.patience.Stop()
+			p.signalChanged()
+			go p.notify()
+		}
+		return
 	}
 	if waited > 0 {
 		return

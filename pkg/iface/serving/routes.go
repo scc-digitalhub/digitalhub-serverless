@@ -66,11 +66,12 @@ func (r *Routes) Match(request *http.Request) string {
 	}
 	_, pattern := r.mux.Handler(request)
 	// The mux redirects "/static" to "/static/", and answers with the pattern
-	// it redirects to. Nothing is redirected here, and the template names
-	// what is below it: such a request has no name.
+	// it redirects to; the same for "/static/{$}". Nothing is redirected
+	// here, and neither template is one of that path: it has no name.
+	below := strings.TrimSuffix(pattern, "{$}")
 	requested := request.URL.EscapedPath()
-	if strings.HasSuffix(pattern, "/") && !strings.HasSuffix(requested, "/") &&
-		strings.Count(path.Clean("/"+requested), "/") < strings.Count(pattern, "/") {
+	if strings.HasSuffix(below, "/") && !strings.HasSuffix(requested, "/") &&
+		strings.Count(path.Clean("/"+requested), "/") < strings.Count(below, "/") {
 		return ""
 	}
 	return r.names[pattern]
