@@ -1355,8 +1355,9 @@ default, since multimodal requests are large). Admission is unlimited by default
 
 #### 6.7.2 Fit with Core's OpenAI-like runtimes
 
-Checked against Core's `runtime-model-serve` and `runtime-kubeai` sources. The engines
-Core starts itself all have the same shape: one container, one command, one HTTP port
+Checked against Core's `runtime-model-serve` and `runtime-kubeai` sources, last on the
+`main` branch at commit `e56c923` (2026-12-23). The engines Core starts itself all have
+the same shape: one container, one command, one HTTP port
 bound to `0.0.0.0`, advertised as `<service>/v1` with app protocol `openai`. That is the
 shape the `openai` interface expects, so they fit topology T1 with the layer volume:
 
@@ -1365,8 +1366,8 @@ shape the `openai` interface expects, so they fit topology T1 with the layer vol
 | vLLM (text, pooling, speech) | `python3 -m vllm.entrypoints.openai.api_server … --host 0.0.0.0 --port 8000` | same command as `workload.command`, bound to loopback | `httpGet: /health`, `models: [<served name>, <adapters>]` | `/tokenize`, `/pooling`, `/score`, `/rerank` relayed. The engine's own OTLP traces (`--otlp-traces-endpoint`) nest under the gateway span. |
 | SGLang | `/opt/sglang/bin/sglang serve … --host 0.0.0.0 --port 30000` | same | `httpGet: /health` | – |
 | TEI | `text-embeddings-router … --hostname 0.0.0.0 --port 3000` | same | `httpGet: /health` | `/v1/embeddings` recognised; native `/embed`, `/rerank`, `/predict` relayed with route-level telemetry. |
-| Ollama | `entrypoint.sh <model> <alias>`: starts the server, pulls the model, creates the alias | the script as `workload.command`, `OLLAMA_HOST` on loopback | `models: [<alias>]` and a warm-up request | The server listens before the model is pulled, and lists a model before it is in memory. Native `/api/*` (NDJSON) relayed with route-level telemetry. |
-| HuggingFace (KServe server) | Open Inference v2 on 8080, gRPC on 8081 | `openinference` pass-through | default | OpenAI-style paths on the same port are relayed, but an interface has one recogniser, so they get route-level telemetry only. |
+| Ollama | `entrypoint.sh <model> <alias>`: starts the server, pulls the model, creates the alias | the script as `workload.command`, `OLLAMA_HOST` on loopback | `models: [<alias>:latest]` and a warm-up request | The server listens before the model is pulled, and lists a model, with its tag, before it is in memory. The script names the server's port for its own calls, and has to follow a change of it. Native `/api/*` (NDJSON) relayed with route-level telemetry. |
+| HuggingFace (KServe server) | Open Inference v2 on 8080, gRPC on 8081 | not adopted | – | Deprecated in Core: nothing is done for it. It would fit the `openinference` pass-through, with its OpenAI-style paths relayed at route level only, since an interface has one recogniser. |
 | KubeAI | a `Model` custom resource; pods and the `/openai/v1` proxy belong to the KubeAI operator | not applicable | – | Core does not create the pod, so it cannot put a gateway in it. KubeAI is itself the proxy. |
 
 Warm-up is set per engine (decision D11): on by default only where the engine loads the
