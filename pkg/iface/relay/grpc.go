@@ -49,7 +49,10 @@ type GRPCOptions struct {
 	// Describe says what the interface knows of a call from its method,
 	// "/package.Service/Method". It may be nil.
 	Describe func(method string) GRPCCall
-	Logger   *slog.Logger
+	// MaxConcurrentStreams bounds the calls open on one connection of a
+	// client; zero leaves the default of gRPC.
+	MaxConcurrentStreams uint32
+	Logger               *slog.Logger
 }
 
 // GRPCCall is what an interface wants of one call.
@@ -74,6 +77,15 @@ type GRPCCall struct {
 	// first bytes of the message it is not shown whole, for the attributes
 	// of the span alone: what it returns as an error is not looked at.
 	Limit int
+	// Each is shown the first bytes of every message of the call as it is
+	// relayed, the first one included: fromClient says which way it goes.
+	// It is for a call that is a long stream, whose messages say what
+	// happens on it. The two directions call it at the same time, and it
+	// must not keep the bytes.
+	Each func(fromClient bool, head []byte)
+	// Done is called once when the call is over, however it ended. What it
+	// returns is added to the span.
+	Done func() []attribute.KeyValue
 }
 
 // GRPC is a running gRPC relay. Every call, of any service, is relayed to
@@ -101,13 +113,17 @@ func NewGRPC(opts GRPCOptions) (*GRPC, error) {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
 	g := &GRPC{opts: opts}
-	g.server = grpc.NewServer(
+	options := []grpc.ServerOption{
 		grpc.UnknownServiceHandler(g.handle),
 		grpc.ForceServerCodecV2(frameCodec{}),
 		// the limits on the size of a message are the workload's to set
 		grpc.MaxRecvMsgSize(math.MaxInt32),
 		grpc.MaxSendMsgSize(math.MaxInt32),
-	)
+	}
+	if opts.MaxConcurrentStreams > 0 {
+		options = append(options, grpc.MaxConcurrentStreams(opts.MaxConcurrentStreams))
+	}
+	g.server = grpc.NewServer(options...)
 	return g, nil
 }
 
@@ -275,6 +291,9 @@ func (g *GRPC) handle(_ any, downstream grpc.ServerStream) error {
 		code, relayErr := g.relay(ctx, method, incoming, outgoing, downstream, described, &answer, sent, received)
 		span := trace.SpanFromContext(ctx)
 		span.SetAttributes(attribute.Int("rpc.grpc.status_code", int(code)))
+		if described.Done != nil {
+			span.SetAttributes(described.Done()...)
+		}
 		// the codes that say the server failed, as the conventions list them
 		switch code {
 		case codes.Unknown, codes.DeadlineExceeded, codes.Unimplemented, codes.Internal, codes.Unavailable, codes.DataLoss:
@@ -373,6 +392,9 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 				*answer = err
 				return status.Code(err), nil
 			}
+			if described.Each != nil {
+				described.Each(true, shown(message.payload, false))
+			}
 			pending = message
 		}
 	}
@@ -403,6 +425,9 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 				}
 				if sent != nil {
 					sent.Add(message.payload.Len())
+				}
+				if described.Each != nil {
+					described.Each(true, shown(message.payload, false))
 				}
 			}
 			if err := upstream.SendMsg(message); err != nil {
@@ -447,6 +472,9 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 			}
 			if received != nil {
 				received.Add(message.payload.Len())
+			}
+			if described.Each != nil {
+				described.Each(false, shown(message.payload, false))
 			}
 			if err := downstream.SendMsg(message); err != nil {
 				if message.payload != nil {

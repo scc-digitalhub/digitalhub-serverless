@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+# SPDX-License-Identifier: Apache-2.0
+
+# A WebSocket server that the gateway starts and puts itself in front of: its
+# connections are relayed as they are, and counted.
+version: 1
+name: chat
+workload:
+  kind: server
+  command: ["python3", "server.py", "19090"]
+  http: http://127.0.0.1:19090
+  maxInFlight: 64                 # connections open at the same time
+interfaces:
+  - {kind: websocket, websocket_addr: ":19001"}
+health: {address: "127.0.0.1:19082"}
+metrics: {prometheus: true}

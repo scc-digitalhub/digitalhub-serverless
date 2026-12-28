@@ -57,7 +57,12 @@ type HTTPOptions struct {
 	// fails. The status line and the X-DH-Gateway-Error header are its to
 	// write. Without it the answer has no body.
 	WriteError func(w http.ResponseWriter, status int, reason, message string)
-	Logger     *slog.Logger
+	// ObserveWebSocket reads the frames of a connection that was upgraded
+	// to WebSocket as they pass, to count its messages and their bytes, on
+	// the span of the connection and in the metrics. The frames are relayed
+	// as they are either way; without it the bytes are not looked at.
+	ObserveWebSocket bool
+	Logger           *slog.Logger
 	// MeterProvider defaults to the global one.
 	MeterProvider metric.MeterProvider
 }
@@ -129,6 +134,8 @@ type HTTP struct {
 	upgraded atomic.Int64
 
 	duration     metric.Float64Histogram
+	wsMessages   metric.Int64Counter
+	wsBytes      metric.Int64Counter
 	active       metric.Int64UpDownCounter
 	requestSize  metric.Int64Histogram
 	responseSize metric.Int64Histogram
@@ -168,6 +175,16 @@ func NewHTTP(opts HTTPOptions) (*HTTP, error) {
 	if h.responseSize, err = meter.Int64Histogram("http.server.response.body.size", metric.WithUnit("By"),
 		metric.WithDescription("Size of HTTP server response bodies")); err != nil {
 		return nil, err
+	}
+	if opts.ObserveWebSocket {
+		if h.wsMessages, err = meter.Int64Counter("dh.websocket.messages", metric.WithUnit("{message}"),
+			metric.WithDescription("Messages relayed on WebSocket connections, by direction")); err != nil {
+			return nil, err
+		}
+		if h.wsBytes, err = meter.Int64Counter("dh.websocket.message.bytes", metric.WithUnit("By"),
+			metric.WithDescription("Payload bytes of the messages relayed on WebSocket connections, by direction")); err != nil {
+			return nil, err
+		}
 	}
 
 	base := opts.Upstream.BaseURL()
@@ -219,6 +236,13 @@ func NewHTTP(opts HTTPOptions) (*HTTP, error) {
 			// there is nothing to observe. Whether the upgrade is carried out
 			// is known when the connection of the client is taken over.
 			if response.StatusCode == http.StatusSwitchingProtocols {
+				// unless it is a WebSocket whose messages are to be counted
+				if backend, is := response.Body.(io.ReadWriteCloser); is && h.opts.ObserveWebSocket &&
+					strings.EqualFold(response.Header.Get("Upgrade"), "websocket") {
+					session := h.webSocketSession()
+					current.response.set(session)
+					response.Body = &observedConn{ReadWriteCloser: backend, session: session}
+				}
 				return nil
 			}
 			// A gRPC call that ends without a message carries its status in
@@ -257,6 +281,22 @@ func NewHTTP(opts HTTPOptions) (*HTTP, error) {
 	protocols.SetUnencryptedHTTP2(true)
 	h.server = &http.Server{Handler: http.HandlerFunc(h.serve), Protocols: protocols, ReadHeaderTimeout: 30 * time.Second}
 	return h, nil
+}
+
+// webSocketSession returns what reads the frames of one upgraded
+// connection, and counts its messages in the metrics as they pass: a
+// session may last for hours.
+func (h *HTTP) webSocketSession() *wsSession {
+	count := func(direction string) func(size int64) {
+		attributes := metric.WithAttributes(
+			attribute.String("dh.interface", h.opts.Kind), attribute.String("dh.interface.name", h.opts.Name),
+			attribute.String("direction", direction))
+		return func(size int64) {
+			h.wsMessages.Add(context.Background(), 1, attributes)
+			h.wsBytes.Add(context.Background(), size, attributes)
+		}
+	}
+	return &wsSession{received: newWSFrames(count("received")), sent: newWSFrames(count("sent"))}
 }
 
 // buffers lends the buffers the bodies are copied with.

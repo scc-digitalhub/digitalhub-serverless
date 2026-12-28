@@ -9,6 +9,9 @@ the suites and tools the gateway is checked and measured with.
 | `mjpeg*`, `rtsp_*`, `websocket_*`, `extproc`, `openinference` | scenarios: a function, its `dh-gateway.yaml` and a `run.sh` |
 | [behaviour](behaviour/README.md) | the Python handler API as functions see it, against recorded results |
 | [conformance](conformance/README.md) | the gateway in front of a server: the same client directly and through it, compared |
+| [worker](worker/README.md) | the conformance suite of the worker protocol, run against the Python worker and a sample worker in Go; for a worker of another language too |
+| [extproc/passthrough](extproc/passthrough/run.sh) | a real Envoy with an external processor reached directly and through the gateway |
+| [websocket_passthrough](websocket_passthrough/run.sh) | a WebSocket server of the `websockets` package behind the gateway, and a client of both |
 | [openai](openai/README.md) | the `openai` interface with the official Python client, against a scripted server; and a real engine, llama.cpp, behind the gateway |
 | [sidecar](sidecar/README.md) | the gateway and its workload in two containers of one pod |
 | [openinference/integration](openinference/README.md) | a pytest suite over REST, gRPC and Triton's clients |

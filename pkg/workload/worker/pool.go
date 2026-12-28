@@ -22,11 +22,20 @@ import (
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/supervisor"
 )
 
-// Options configure a pool of managed workers.
+// Options configure a pool of workers: processes the gateway starts, or one
+// worker that someone else runs and the gateway connects to.
 type Options struct {
 	// Command returns the command line of the worker with the given index.
 	// The worker finds its connection on file descriptor 3.
 	Command func(workerID int) []string
+	// Address is where an external worker listens: unix:///path or
+	// tcp://host:port. With it the pool starts no process: it connects, on
+	// one connection, and connects again when that one is lost. Command,
+	// Env, Dir, Workers and Restart do not apply.
+	Address string
+	// RetryPeriod is the wait between two attempts to connect to an external
+	// worker. Default one second.
+	RetryPeriod time.Duration
 	// Env is the environment of the workers, Dir their working directory.
 	Env []string
 	Dir string
@@ -47,7 +56,8 @@ type Options struct {
 	// the pool may have changed.
 	OnState func(State)
 	// OnStarted is called once, when the process of every worker is running,
-	// before any of them is ready.
+	// or an external worker is connected to for the first time, before any
+	// of them is ready.
 	OnStarted func()
 	// OnExit is called when a worker exits and is not restarted.
 	OnExit func(workerID, exitCode int)
@@ -63,8 +73,21 @@ const maxFailedRestarts = 5
 // State summarises the readiness of the pool.
 type State struct {
 	Ready, Total int
+	// Connected is the number of workers there is a link to: a process that
+	// runs, or a connection to an external worker.
+	Connected int
 	// Detail says what the workers that are not ready are doing.
 	Detail string
+}
+
+// NotReadyError is an external worker that was not ready in the time it had.
+type NotReadyError struct {
+	After  time.Duration
+	Detail string
+}
+
+func (e *NotReadyError) Error() string {
+	return fmt.Sprintf("the worker was not ready after %s: %s", e.After, e.Detail)
 }
 
 // InitError is the failure of a worker to initialise: a fatal frame, or its
@@ -83,11 +106,63 @@ func (e *InitError) Error() string {
 type Pool struct {
 	opts Options
 
+	// where an external worker listens; nil for managed workers
+	remote *endpoint
+	// stopped is closed when the pool closes
+	stopped chan struct{}
+	started sync.Once
+
 	mu      sync.Mutex
 	procs   []*proc
 	changed chan struct{} // closed and replaced whenever capacity may have changed
 	closed  bool
 }
+
+// peer is what is at the other end of a link: a process the gateway started,
+// or a worker that someone else runs.
+type peer interface {
+	// Done is closed when the worker is gone: its process exited, or its
+	// connection ended.
+	Done() <-chan struct{}
+	// Kill ends a worker that broke the protocol.
+	Kill()
+	// Stop ends what the gateway owns of the worker.
+	Stop(grace time.Duration)
+	// Pid is the process id, or zero when the process is not the gateway's.
+	Pid() int
+	// ExitCode is the exit status of the process; zero for a connection.
+	ExitCode() int
+	// Ended says how it ended, for the logs and the readiness detail.
+	Ended() string
+}
+
+// child is a worker the gateway started.
+type child struct{ process *supervisor.Process }
+
+func (c child) Done() <-chan struct{}    { return c.process.Done() }
+func (c child) Kill()                    { c.process.Signal(syscall.SIGKILL) }
+func (c child) Stop(grace time.Duration) { c.process.Stop(grace) }
+func (c child) Pid() int                 { return c.process.Pid() }
+func (c child) ExitCode() int {
+	exitCode, _ := c.process.ExitCode()
+	return exitCode
+}
+func (c child) Ended() string { return fmt.Sprintf("exited with status %d", c.ExitCode()) }
+
+// connected is an external worker: all the gateway has of it is the
+// connection, and all it can end.
+type connected struct {
+	conn net.Conn
+	// over is closed when the connection has been read to its end
+	over chan struct{}
+}
+
+func (c connected) Done() <-chan struct{} { return c.over }
+func (c connected) Kill()                 { c.conn.Close() }
+func (c connected) Stop(time.Duration)    { c.conn.Close() }
+func (c connected) Pid() int              { return 0 }
+func (c connected) ExitCode() int         { return 0 }
+func (c connected) Ended() string         { return "closed the connection" }
 
 type procState int
 
@@ -116,16 +191,19 @@ type proc struct {
 	id int
 
 	// the fields below are guarded by Pool.mu
-	process     *supervisor.Process
+	process     peer
 	link        *link
 	state       procState
 	stage       string
 	concurrency int
-	inflight    int
-	pending     map[string]*call
-	initErr     *InitError
-	initDone    chan struct{} // closed when the worker is ready or failed to become so
-	backoff     supervisor.Backoff
+	// failure is why the last connection to an external worker was of no
+	// use, when the worker said so
+	failure  string
+	inflight int
+	pending  map[string]*call
+	initErr  *InitError
+	initDone chan struct{} // closed when the worker is ready or failed to become so
+	backoff  supervisor.Backoff
 }
 
 // call is an event waiting for its answer.
@@ -159,12 +237,33 @@ func NewPool(opts Options) *Pool {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
-	return &Pool{opts: opts, changed: make(chan struct{})}
+	if opts.RetryPeriod <= 0 {
+		opts.RetryPeriod = time.Second
+	}
+	pool := &Pool{opts: opts, changed: make(chan struct{}), stopped: make(chan struct{})}
+	if opts.Address != "" {
+		// an address that cannot be read connects to nothing: Start says so
+		if remote, err := parseAddress(opts.Address); err == nil {
+			pool.remote = &remote
+		}
+		pool.opts.Workers = 1
+	}
+	return pool
 }
 
+// external reports whether the worker is one the gateway connects to.
+func (p *Pool) external() bool { return p.opts.Address != "" }
+
 // Start starts every worker and waits until all of them are ready. It
-// returns an *InitError when one fails to initialise.
+// returns an *InitError when one fails to initialise. An external worker is
+// connected to, and waited for however often it has to be tried: Start
+// returns a *NotReadyError when InitTimeout passes first.
 func (p *Pool) Start(ctx context.Context) error {
+	if p.external() && p.remote == nil {
+		_, err := parseAddress(p.opts.Address)
+		return err
+	}
+	began := time.Now()
 	p.mu.Lock()
 	for id := range p.opts.Workers {
 		p.procs = append(p.procs, &proc{id: id})
@@ -172,13 +271,24 @@ func (p *Pool) Start(ctx context.Context) error {
 	procs := append([]*proc(nil), p.procs...)
 	p.mu.Unlock()
 
-	for _, worker := range procs {
-		if err := p.launch(worker); err != nil {
-			return fmt.Errorf("starting worker %d: %w", worker.id, err)
+	if p.external() {
+		worker := procs[0]
+		p.mu.Lock()
+		worker.state, worker.stage = procStarting, "connecting to "+p.remote.String()
+		worker.concurrency = 1
+		worker.pending = map[string]*call{}
+		// one wait for all the attempts it takes
+		worker.initDone = make(chan struct{})
+		p.mu.Unlock()
+		p.notify()
+		go p.reconnect(worker, 0)
+	} else {
+		for _, worker := range procs {
+			if err := p.launch(worker); err != nil {
+				return fmt.Errorf("starting worker %d: %w", worker.id, err)
+			}
 		}
-	}
-	if p.opts.OnStarted != nil {
-		p.opts.OnStarted()
+		p.started.Do(p.onStarted)
 	}
 	var deadline <-chan time.Time
 	if p.opts.InitTimeout > 0 {
@@ -199,6 +309,12 @@ func (p *Pool) Start(ctx context.Context) error {
 				return err
 			}
 		case <-deadline:
+			if p.external() {
+				p.mu.Lock()
+				detail := worker.stage
+				p.mu.Unlock()
+				return &NotReadyError{After: time.Since(began).Round(time.Millisecond), Detail: detail}
+			}
 			return &InitError{WorkerID: worker.id, Message: fmt.Sprintf("not ready after %s", p.opts.InitTimeout)}
 		case <-ctx.Done():
 			return ctx.Err()
@@ -230,43 +346,98 @@ func (p *Pool) launch(worker *proc) error {
 		return err
 	}
 
+	if err := p.attach(worker, conn, child{process}, make(chan struct{})); err != nil {
+		return err
+	}
+	p.opts.Logger.Debug("worker started", "worker_id", worker.id, "pid", process.Pid())
+	return nil
+}
+
+func (p *Pool) onStarted() {
+	if p.opts.OnStarted != nil {
+		p.opts.OnStarted()
+	}
+}
+
+// attach greets a worker on a new connection and serves it from there on.
+// readDone is closed when the connection has been read to its end.
+func (p *Pool) attach(worker *proc, conn net.Conn, other peer, readDone chan struct{}) error {
 	// hello is the first frame on the link: it goes out before the link can
 	// be seen by anything else
 	connection := &link{conn: conn}
 	workerID := worker.id
 	hello := outFrame{T: frameHello, V: ProtocolVersion, WorkerID: &workerID, MaxFrame: p.opts.MaxFrameSize}
 	if err := connection.send(hello, nil); err != nil {
-		process.Stop(time.Second)
+		other.Stop(time.Second)
 		conn.Close()
 		return err
 	}
 
 	p.mu.Lock()
 	if p.closed {
-		// the pool was closed while the process was starting
+		// the pool was closed while the worker was starting
 		p.mu.Unlock()
-		process.Stop(time.Second)
+		other.Stop(time.Second)
 		conn.Close()
 		return errClosed
 	}
-	worker.process, worker.link = process, connection
+	worker.process, worker.link = other, connection
 	worker.state, worker.stage = procStarting, "starting"
 	worker.concurrency, worker.inflight = 1, 0
 	worker.pending = map[string]*call{}
 	worker.initErr = nil
-	worker.initDone = make(chan struct{})
+	if !p.external() {
+		// an external worker is waited for through all its attempts
+		worker.initDone = make(chan struct{})
+	}
 	initDone := worker.initDone
 	p.mu.Unlock()
 
-	p.opts.Logger.Debug("worker started", "worker_id", worker.id, "pid", process.Pid())
-	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
-		p.read(worker, conn, process, initDone)
+		p.read(worker, conn, other, initDone)
 	}()
-	go p.watch(worker, conn, process, initDone, readDone)
+	go p.watch(worker, conn, other, initDone, readDone)
 	p.notify()
 	return nil
+}
+
+// dialTimeout bounds one attempt to connect to an external worker.
+const dialTimeout = 5 * time.Second
+
+// reconnect connects to the external worker, after delay, and tries again
+// until it is connected or the pool closes. A worker that is not there yet,
+// or not there any more, is one that its own container is starting.
+func (p *Pool) reconnect(worker *proc, delay time.Duration) {
+	for {
+		select {
+		case <-p.stopped:
+			return
+		case <-time.After(delay):
+		}
+		delay = p.opts.RetryPeriod
+		dialer := net.Dialer{Timeout: dialTimeout}
+		conn, err := dialer.Dial(p.remote.network, p.remote.address)
+		if err == nil {
+			over := make(chan struct{})
+			err = p.attach(worker, conn, connected{conn: conn, over: over}, over)
+			if err == nil {
+				p.opts.Logger.Debug("connected to the worker", "address", p.remote.String())
+				p.started.Do(p.onStarted)
+				return
+			}
+			if errors.Is(err, errClosed) {
+				return
+			}
+		}
+		p.mu.Lock()
+		changed := worker.stage != "connecting to "+p.remote.String()+": "+err.Error()
+		worker.stage = "connecting to " + p.remote.String() + ": " + err.Error()
+		p.mu.Unlock()
+		if changed {
+			p.notify()
+		}
+	}
 }
 
 // errClosed is returned by launch when the pool is closed.
@@ -278,7 +449,7 @@ const lastFramesGrace = 500 * time.Millisecond
 
 // read handles the frames of one incarnation of a worker until its
 // connection ends.
-func (p *Pool) read(worker *proc, conn net.Conn, process *supervisor.Process, initDone chan struct{}) {
+func (p *Pool) read(worker *proc, conn net.Conn, process peer, initDone chan struct{}) {
 	// small frames come several to a read
 	reader := bufio.NewReaderSize(conn, 64*1024)
 	for {
@@ -286,14 +457,14 @@ func (p *Pool) read(worker *proc, conn net.Conn, process *supervisor.Process, in
 		if err != nil {
 			if errors.Is(err, ErrFrame) {
 				p.opts.Logger.Error("worker sent an invalid frame", "worker_id", worker.id, "error", err.Error())
-				process.Signal(syscall.SIGKILL)
+				process.Kill()
 			}
 			return // the exit of the process is handled by watch
 		}
 		frame, err := decodeHeader(raw)
 		if err != nil {
 			p.opts.Logger.Error("worker sent an invalid frame", "worker_id", worker.id, "error", err.Error())
-			process.Signal(syscall.SIGKILL)
+			process.Kill()
 			return
 		}
 		switch frame.T {
@@ -306,7 +477,7 @@ func (p *Pool) read(worker *proc, conn net.Conn, process *supervisor.Process, in
 			if frame.V != ProtocolVersion {
 				p.failInit(worker, initDone, &InitError{WorkerID: worker.id,
 					Message: fmt.Sprintf("worker speaks protocol version %d, the gateway version %d", frame.V, ProtocolVersion)})
-				process.Signal(syscall.SIGKILL)
+				process.Kill()
 				return
 			}
 			p.mu.Lock()
@@ -320,6 +491,11 @@ func (p *Pool) read(worker *proc, conn net.Conn, process *supervisor.Process, in
 			p.notify()
 		case frameFatal:
 			p.failInit(worker, initDone, &InitError{WorkerID: worker.id, Message: frame.Message, Traceback: frame.Traceback})
+			if p.external() {
+				// it says it cannot serve: the connection is of no use
+				process.Kill()
+				return
+			}
 		case frameResponse, frameChunk, frameEnd, frameError:
 			p.answer(worker, frame, body)
 		}
@@ -336,6 +512,16 @@ func closeOnce(ch chan struct{}) {
 }
 
 func (p *Pool) failInit(worker *proc, initDone chan struct{}, initErr *InitError) {
+	if p.external() {
+		// Not the end of the wait: its container starts the worker again,
+		// and the gateway connects again. Why it failed is what the
+		// readiness says meanwhile.
+		p.opts.Logger.Error("the worker failed to initialise", "error", initErr.Message, "traceback", initErr.Traceback)
+		p.mu.Lock()
+		worker.failure = "the worker failed to initialise: " + initErr.Message
+		p.mu.Unlock()
+		return
+	}
 	p.mu.Lock()
 	select {
 	case <-initDone:
@@ -436,7 +622,7 @@ func contentTypeOr(contentType string) string {
 
 // watch waits for the process of a worker to exit, fails what it was doing
 // and restarts it.
-func (p *Pool) watch(worker *proc, conn net.Conn, process *supervisor.Process, initDone, readDone chan struct{}) {
+func (p *Pool) watch(worker *proc, conn net.Conn, process peer, initDone, readDone chan struct{}) {
 	<-process.Done()
 	// The last frames of the worker may still be in the socket, above all the
 	// fatal one that says why it exits: the reader takes them before the
@@ -447,7 +633,7 @@ func (p *Pool) watch(worker *proc, conn net.Conn, process *supervisor.Process, i
 	case <-time.After(lastFramesGrace):
 	}
 	conn.Close()
-	exitCode, _ := process.ExitCode()
+	exitCode := process.ExitCode()
 
 	p.mu.Lock()
 	wasReady := worker.state == procReady
@@ -456,11 +642,20 @@ func (p *Pool) watch(worker *proc, conn net.Conn, process *supervisor.Process, i
 	worker.pending = map[string]*call{}
 	worker.inflight = 0
 	closed := p.closed
-	select {
-	case <-initDone:
-	default:
-		worker.initErr = &InitError{WorkerID: worker.id, Message: fmt.Sprintf("exited with status %d before it was ready", exitCode)}
-		close(initDone)
+	if p.external() {
+		// the link is gone, and the worker is waited for again
+		worker.state, worker.stage = procStarting, "the worker "+process.Ended()
+		if worker.failure != "" {
+			worker.stage, worker.failure = worker.failure, ""
+		}
+		worker.process, worker.link = nil, nil
+	} else {
+		select {
+		case <-initDone:
+		default:
+			worker.initErr = &InitError{WorkerID: worker.id, Message: process.Ended() + " before it was ready"}
+			close(initDone)
+		}
 	}
 	delay := worker.backoff.Next()
 	failures := worker.backoff.Failures()
@@ -472,6 +667,18 @@ func (p *Pool) watch(worker *proc, conn net.Conn, process *supervisor.Process, i
 	}
 	p.notify()
 	if closed {
+		return
+	}
+	if p.external() {
+		// Whoever runs the worker starts it again: the gateway connects
+		// again, at once when the worker was serving, and for as long as it
+		// takes. That the worker is away is never why the gateway is not live.
+		p.opts.Logger.Error("the connection to the worker was lost", "address", p.remote.String(), "was_ready", wasReady)
+		delay = p.opts.RetryPeriod
+		if wasReady {
+			delay = 0
+		}
+		p.reconnect(worker, delay)
 		return
 	}
 	p.opts.Logger.Error("worker exited", "worker_id", worker.id, "exit_code", exitCode, "was_ready", wasReady)
@@ -543,6 +750,9 @@ func (p *Pool) State() State {
 	stages := map[string]int{}
 	var order []string
 	for _, worker := range p.procs {
+		if worker.link != nil && worker.state != procDead {
+			state.Connected++
+		}
 		if worker.state == procReady {
 			state.Ready++
 			continue
@@ -555,6 +765,10 @@ func (p *Pool) State() State {
 	for index, stage := range order {
 		if index > 0 {
 			state.Detail += ", "
+		}
+		if p.external() {
+			state.Detail += stage // there is one
+			continue
 		}
 		state.Detail += fmt.Sprintf("%s in %d of %d workers", stage, stages[stage], state.Total)
 	}
@@ -579,7 +793,7 @@ func (p *Pool) Pids() []int {
 	defer p.mu.Unlock()
 	var pids []int
 	for _, worker := range p.procs {
-		if worker.state != procDead && worker.process != nil {
+		if worker.state != procDead && worker.process != nil && worker.process.Pid() != 0 {
 			pids = append(pids, worker.process.Pid())
 		}
 	}
@@ -757,6 +971,7 @@ func (p *Pool) Close(ctx context.Context) error {
 		return nil
 	}
 	p.closed = true
+	close(p.stopped)
 	procs := append([]*proc(nil), p.procs...)
 	p.signalChanged()
 	p.mu.Unlock()
@@ -774,7 +989,13 @@ func (p *Pool) Close(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			connection.send(outFrame{T: frameDrain}, nil)                    // nolint: errcheck
+			connection.send(outFrame{T: frameDrain}, nil) // nolint: errcheck
+			if p.external() {
+				// The worker is not the gateway's to stop: it is told that
+				// no event follows, and left to whoever runs it.
+				process.Stop(0)
+				return
+			}
 			connection.send(outFrame{T: frameStop, DeadlineMs: &grace}, nil) // nolint: errcheck
 			select {
 			case <-process.Done():

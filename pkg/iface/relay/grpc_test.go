@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -503,6 +505,71 @@ func TestAMessageShownWholeHasALimit(t *testing.T) {
 	stream.CloseSend() // nolint: errcheck
 	if err := stream.RecvMsg(&frame{}); !errors.Is(err, io.EOF) {
 		t.Errorf("A call without a message ended with %v", err)
+	}
+}
+
+func TestEveryMessageOfAStreamIsShown(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	first := 0
+	s := relayGRPC(t, func(options *GRPCOptions, _ *pipeline.Options) {
+		options.Describe = func(method string) GRPCCall {
+			fromClient, fromWorkload := 0, 0
+			return GRPCCall{
+				// with a first message that is read as well: it is shown once
+				First: func([]byte) ([]attribute.KeyValue, error) {
+					mu.Lock()
+					first++
+					mu.Unlock()
+					return nil, nil
+				},
+				Each: func(sent bool, head []byte) {
+					mu.Lock()
+					defer mu.Unlock()
+					if sent {
+						fromClient++
+						seen = append(seen, "client "+string(head[:min(len(head), 9)]))
+					} else {
+						fromWorkload++
+						seen = append(seen, fmt.Sprintf("workload %d bytes", len(head)))
+					}
+				},
+				Done: func() []attribute.KeyValue {
+					mu.Lock()
+					defer mu.Unlock()
+					return []attribute.KeyValue{attribute.Int("test.from_client", fromClient), attribute.Int("test.from_workload", fromWorkload)}
+				},
+			}
+		}
+	})
+	stream, err := s.conn.NewStream(context.Background(), &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, "/test.Echo/Stream", grpc.ForceCodecV2(frameCodec{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := range 3 {
+		// a long message: only where it begins is shown
+		message := append(fmt.Appendf(nil, "message %d", index), make([]byte, 4096)...)
+		if err := stream.SendMsg(payload(message)); err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.RecvMsg(&frame{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stream.CloseSend() // nolint: errcheck
+	if err := stream.RecvMsg(&frame{}); !errors.Is(err, io.EOF) {
+		t.Fatalf("The stream ended with %v", err)
+	}
+	span := attributesOf(t, s.spans)
+	if span["test.from_client"] != "3" || span["test.from_workload"] != "3" {
+		t.Errorf("Span: %v", span)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	sort.Strings(seen)
+	want := fmt.Sprintf("[client message 0 client message 1 client message 2 workload %[1]d bytes workload %[1]d bytes workload %[1]d bytes]", headBytes)
+	if fmt.Sprint(seen) != want || first != 1 {
+		t.Errorf("Shown: %v; the first message %d times", seen, first)
 	}
 }
 

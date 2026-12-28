@@ -1,0 +1,5 @@
+# An external processor of Envoy that is a server already: its streams are relayed.
+version: 1
+workload: {kind: server, command: ["/app/processor", "--port", "9001"], grpc: "127.0.0.1:9001"}
+interfaces:
+  - {kind: extproc, port: 5051, maxConcurrentStreams: 100}

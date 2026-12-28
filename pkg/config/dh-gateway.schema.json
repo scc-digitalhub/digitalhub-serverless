@@ -568,7 +568,7 @@
         "maxInFlight": {
           "type": "integer",
           "minimum": 0,
-          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, unlimited otherwise."
+          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, what the workers say they take for worker, unlimited otherwise."
         },
         "queueTimeout": {
           "$ref": "#/$defs/duration",
@@ -620,12 +620,12 @@
         "workers": {
           "type": "integer",
           "minimum": 1,
-          "description": "Processes started from command. Default 1."
+          "description": "Processes started from command, each on a connection of its own. Default 1. Not with address: an external worker is reached on one connection."
         },
         "address": {
           "type": "string",
           "pattern": "^(unix|tcp)://.+",
-          "description": "Where an external worker listens."
+          "description": "Where an external worker listens: unix:///path or tcp://host:port. The gateway connects, and connects again when the connection is lost."
         },
         "allowRemote": {
           "type": "boolean",
@@ -634,7 +634,7 @@
         "maxInFlight": {
           "type": "integer",
           "minimum": 0,
-          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, unlimited otherwise."
+          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, what the workers say they take for worker, unlimited otherwise."
         },
         "queueTimeout": {
           "$ref": "#/$defs/duration",
@@ -711,7 +711,7 @@
         "maxInFlight": {
           "type": "integer",
           "minimum": 0,
-          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, unlimited otherwise."
+          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, what the workers say they take for worker, unlimited otherwise."
         },
         "queueTimeout": {
           "$ref": "#/$defs/duration",
@@ -805,7 +805,7 @@
         "maxInFlight": {
           "type": "integer",
           "minimum": 0,
-          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, unlimited otherwise."
+          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, what the workers say they take for worker, unlimited otherwise."
         },
         "queueTimeout": {
           "$ref": "#/$defs/duration",
@@ -1135,7 +1135,7 @@
     },
     "interface_extproc": {
       "type": "object",
-      "description": "Envoy external processor.",
+      "description": "Envoy external processor. In front of a server workload, which is the processor, its streams are relayed: type and processingOptions do not apply.",
       "properties": {
         "kind": {
           "const": "extproc"
@@ -1207,7 +1207,7 @@
     },
     "interface_websocket": {
       "type": "object",
-      "description": "WebSocket server.",
+      "description": "WebSocket server. In front of a server workload, which is the WebSocket server, its connections are relayed: only websocket_addr applies.",
       "properties": {
         "kind": {
           "const": "websocket"

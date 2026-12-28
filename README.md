@@ -74,7 +74,7 @@ version: 1
 name: my-function                 # optional; the default OpenTelemetry service name
 
 workload:
-  kind: python                    # python, server, command (jobs) or tvm
+  kind: python                    # python, worker, server, command (jobs) or tvm
   handler: handler:handler        # module:function
   workers: 1                      # Python processes
   concurrency: 1                  # calls in flight in each process (async handlers)
@@ -98,7 +98,9 @@ The attributes of an interface, and of its sink, are written next to `kind`: the
 `attributes:` level. A workload of kind `tvm` serves a compiled model without Python; see
 the [TVM runtime guide](pkg/workload/tvm/README.md). A workload of kind `server` is a
 process that already serves the protocol; see
-[Servers behind the gateway](#servers-behind-the-gateway).
+[Servers behind the gateway](#servers-behind-the-gateway). A workload of kind `worker` is
+a function that is not Python, or that runs in a container of its own; see
+[Workers](#workers).
 
 Environment overrides: `DH_CONFIG`, `DH_HANDLER`, `DH_UPSTREAM`, `DH_HTTP_PORT`,
 `DH_WORKERS`, `DH_HEALTH_ADDR`, `DH_LOG_LEVEL`, `DH_METRICS_PROMETHEUS`, `DH_PYTHON` (the
@@ -136,11 +138,12 @@ These rules are pinned by [test/behaviour](test/behaviour/README.md).
 `job` stands alone; the others can be combined in one gateway, in front of the same
 function.
 
-What an interface does depends on the workload. In front of a Python function, or a
-compiled model, the gateway speaks the protocol itself and calls the workload with
-events: the sections below describe that. In front of a `server` workload it relays the
-protocol; `http` and `openinference` do either, `openai` only relays, and the rest of the
-interfaces need a function.
+What an interface does depends on the workload. In front of a function (Python, or a
+[worker](#workers) of another language), or a compiled model, the gateway speaks the
+protocol itself and calls the workload with events: the sections below describe that.
+In front of a `server` workload it relays the protocol; `http`, `openinference`,
+`extproc` and `websocket` do either, `openai` only relays, and `job`, `rtsp` and `mjpeg`
+need a function.
 
 ### Job
 
@@ -581,6 +584,54 @@ curl -X POST http://localhost:8080/v2/models/test-model/versions/1.0/infer \
   -d '{"inputs": [{"name": "input", "datatype": "FP32", "shape": [1, 3], "data": [1.0, 2.0, 3.0]}]}'
 ```
 
+## Workers
+
+A Python function is run by a worker: a process that takes events from the gateway and
+answers them, over the [worker protocol](docs/spec/worker-protocol.md). A workload of
+kind `worker` is any other process that speaks that protocol. It gets what a Python
+function gets: every interface that builds events (`http`, `openinference`, `extproc`,
+`websocket`, `rtsp`, `mjpeg`), the readiness gates, limits and deadlines, traces and
+logs. There are two ways to run one.
+
+```yaml
+# started by the gateway, as the Python workers are
+workload:
+  kind: worker
+  command: ["/app/worker", "--model", "/models/m"]   # finds its connection as file descriptor 3
+  workers: 2                      # processes, each on a connection of its own
+  restart: always                 # always (default) or never
+  initTimeout: 2m
+```
+
+```yaml
+# run by something else, typically another container of the pod
+workload:
+  kind: worker
+  address: unix:///run/dh/worker.sock    # or tcp://127.0.0.1:7000
+  initTimeout: 2m                 # how long the gateway waits for it at its start
+```
+
+- **How many calls at a time** is the worker's to say, when it is ready: `maxInFlight`
+  defaults to what the workers announce together.
+- **An external worker** listens, and the gateway connects to it: one connection, on
+  which the calls in flight are told apart by their ids. The gateway may start first and
+  waits, with what it waits for in `GET /ready`. When the worker goes away the gateway
+  stays up: it reports not ready, fails the calls itself with 502, and connects again
+  until the worker is back. It never stops a worker it did not start, so a gateway that
+  restarts finds the function still loaded. The address is in the pod, a Unix socket or
+  a loopback address, unless `allowRemote: true`: the protocol is neither authenticated
+  nor encrypted.
+- **A Python function in a container of its own** is the worker of this repository
+  listening instead of being started:
+  `python -m dhserverless.worker --handler handler:handler --listen unix:///run/dh/worker.sock`.
+  It loads the function once, serves one gateway after another, and on SIGTERM finishes
+  the event it is handling before it exits.
+- **Writing a worker.** The protocol is frames of a JSON header and a raw body over one
+  socket; the specification has test vectors. [test/worker](test/worker/README.md) has a
+  conformance suite to run against a worker, and a second implementation in Go,
+  [sampleworker](test/worker/sampleworker/worker.go), a few hundred lines with the
+  standard library.
+
 ## Servers behind the gateway
 
 A workload of kind `server` is a process that already serves the protocol of the
@@ -588,7 +639,7 @@ interface: an HTTP service, an engine of the OpenAI APIs, a model server. The ga
 relays to it and adds what it adds to a function: the readiness gates and the health
 endpoint, limits and deadlines, traces, metrics and the access log, a clean stop. It
 never sends such a workload an event, so `job`, `rtsp` and `mjpeg` cannot be put in
-front of one, and `extproc` and `websocket` cannot yet.
+front of one.
 
 ```yaml
 version: 1
@@ -694,7 +745,7 @@ interfaces:
 | `/embeddings`, `/moderations`, `/rerank`, `/score`, `/pooling`, `/classify` | the model, the usage when there is one |
 | `/audio/transcriptions`, `/audio/translations`, `/images/generations`, `/images/edits` | the model, also from a form |
 | `/audio/speech` | the model, the time to the first byte |
-| `/realtime` (WebSocket) | the duration of the session |
+| `/realtime` (WebSocket) | the duration of the session, the messages and their bytes in each direction |
 | anything else | the method and the status, as on `http` |
 
 - **Telemetry** follows the OpenTelemetry conventions for generative AI, version 1.41.0:
@@ -762,6 +813,66 @@ interfaces:
 - `model_name`, `model_version` and the tensor definitions do not apply: they are the
   server's.
 
+### Extproc
+
+For a process that is an external processor of Envoy already: Envoy is pointed at the
+gateway, and the gateway relays each stream to `workload.grpc`, message by message and
+without decoding. The gRPC health service, which Envoy can ask of its cluster, and
+reflection reach the processor like the streams do.
+
+```yaml
+workload: {kind: server, command: ["/app/processor", "--port", "9001"], grpc: "127.0.0.1:9001"}
+interfaces:
+  - kind: extproc
+    port: 5051
+    maxConcurrentStreams: 100     # optional: streams open on one connection of Envoy
+    gracefulShutdownTimeout: 15   # optional, seconds: a shorter wait than drainTimeout at a stop
+```
+
+- Each stream, which is one HTTP request that Envoy handles, is one call: one span, with
+  the number of messages in each direction (`dh.extproc.messages.received`, `.sent`),
+  how many of each phase Envoy asked about (`dh.extproc.phase.request_headers`, …), and
+  `dh.extproc.immediate_response` when the processor answered the request itself. The
+  counter `dh.extproc.messages` has the same by direction and phase. The gateway reads
+  which phase a message is of, from its first bytes, and nothing of the headers and
+  bodies it carries.
+- `type` and `processingOptions` are those of the processor the gateway runs for a
+  function: in front of a server they do not apply, and are refused.
+- [test/extproc/passthrough](test/extproc/passthrough/run.sh) runs a real Envoy against
+  a processor directly and through the gateway, and compares what the client gets.
+
+### WebSocket
+
+For a process that is a WebSocket server already. A connection is relayed as the bytes
+it is made of, on any path: the handshake is between the client and the server, with the
+subprotocol and the extensions they agree on (compression included), and so are pings
+and the closing handshake with its status and reason. A request that asks for no upgrade
+is relayed like any HTTP request.
+
+```yaml
+workload: {kind: server, command: ["python3", "server.py"], http: "http://127.0.0.1:9090", maxInFlight: 64}
+interfaces:
+  - {kind: websocket, websocket_addr: ":9001"}
+```
+
+- A connection is one call for as long as it is open: one span, and a place among the
+  calls in flight. `workload.maxInFlight` is therefore the number of clients connected at
+  the same time; one more is answered 503 with `busy`. At a stop, open connections are
+  waited for until `drainTimeout` and then cut.
+- The gateway reads the head of each frame as it passes, to count: the span has
+  `dh.websocket.messages.received` and `.sent`, `dh.websocket.bytes.received` and
+  `.sent` (payload bytes as they are on the wire, so compressed when the two ends
+  compress), and `dh.websocket.close_code` when the connection ended with a closing
+  handshake. The counters `dh.websocket.messages` and `dh.websocket.message.bytes` grow
+  while a session lasts. A realtime session of the `openai` interface is counted the
+  same way.
+- `chunk_bytes`, `max_bytes`, `trim_bytes`, `processing_interval` and `is_stream` shape
+  the events of a function, and `max_clients` bounds its clients: in front of a server
+  they do not apply, and are refused.
+- [test/websocket_passthrough](test/websocket_passthrough/run.sh) puts the gateway in
+  front of a server written with the `websockets` package and compares a client's view
+  of both.
+
 ## Health, telemetry and logs
 
 - **Health**, on port 8082: `GET /ready`, `GET /live` and `GET /startup` answer with the
@@ -827,7 +938,7 @@ See CONTRIBUTING for contribution instructions.
 
 ```bash
 make dhgateway            # the static binary, in .bin/
-make test                 # Go tests, the tests of the Python worker, the handler API
+make test                 # Go tests, the tests of the Python worker, the handler API, the worker protocol
 make test-gateway-cgo     # the builds that need native libraries: TVM and H.264
 make test-openai          # the openai interface with the official Python client
 make bench                # benchmarks
@@ -837,11 +948,11 @@ make bench                # benchmarks
 |---|---|
 | [cmd/dhgateway](cmd/dhgateway) | the command, and its end-to-end tests |
 | [pkg/iface](pkg/iface), [pkg/sink](pkg/sink) | the interfaces and the sinks |
-| [pkg/workload](pkg/workload), [pkg/pipeline](pkg/pipeline) | the Python worker pool, the server and TVM workloads; what is applied to every call |
+| [pkg/workload](pkg/workload), [pkg/pipeline](pkg/pipeline) | the pool of workers (Python, or any other of the worker protocol), the server and TVM workloads; what is applied to every call |
 | [pkg/iface/relay](pkg/iface/relay) | the HTTP and gRPC relays of the interfaces in front of a server |
 | [py/dhserverless](py/dhserverless) | the Python worker |
 | [docs/design/serverless-gateway.md](docs/design/serverless-gateway.md), [docs/spec/worker-protocol.md](docs/spec/worker-protocol.md) | the design, and the protocol between gateway and worker |
-| [test/](test/README.md) | scenarios, the behaviour, conformance, openai and openinference suites, the sidecar test, benchmarks, the cgo image |
+| [test/](test/README.md) | scenarios, the behaviour, conformance, worker conformance, openai and openinference suites, the sidecar test, benchmarks, the cgo image |
 
 The gateway replaced a processor built on Nuclio. Functions written for it keep their
 `handler(context, event)` and `init_context`; what changed for a deployment is listed in

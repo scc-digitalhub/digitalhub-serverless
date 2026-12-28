@@ -124,7 +124,9 @@ func New(opts Options) (*Server, error) {
 		Kind: Kind, Name: opts.Name, Address: opts.Address,
 		Upstream: opts.Upstream, Pipeline: opts.Pipeline, MaxBodySize: opts.MaxBodySize,
 		Describe: s.describe, WriteError: writeError,
-		Logger: opts.Logger, MeterProvider: opts.MeterProvider,
+		// a realtime session over WebSocket: its messages are counted
+		ObserveWebSocket: true,
+		Logger:           opts.Logger, MeterProvider: opts.MeterProvider,
 	})
 	if err != nil {
 		return nil, err

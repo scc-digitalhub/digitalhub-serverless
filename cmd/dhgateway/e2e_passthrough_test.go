@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/extproc/extproctest"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/openai/openaitest"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/openinference"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/obs"
@@ -46,6 +47,7 @@ import (
 //	DH_TEST_UPSTREAM        the address to serve HTTP at, or unix:///path
 //	DH_TEST_UPSTREAM_KIND   openai (default): the scripted OpenAI server
 //	                        openinference: a model server, REST there and gRPC at DH_TEST_UPSTREAM_GRPC
+//	                        extproc: an external processor of Envoy, gRPC at DH_TEST_UPSTREAM
 //	DH_TEST_UPSTREAM_DELAY  how long it takes to start listening, as "300ms"
 //	DH_TEST_UPSTREAM_LOADS  how long, after it listens, its model is not listed
 //
@@ -64,8 +66,18 @@ func serveUpstream() {
 		os.Exit(0)
 	}()
 
-	if os.Getenv("DH_TEST_UPSTREAM_KIND") == "openinference" {
+	switch os.Getenv("DH_TEST_UPSTREAM_KIND") {
+	case "openinference":
 		serveModel(address, os.Getenv("DH_TEST_UPSTREAM_GRPC"))
+		select {}
+	case "extproc":
+		// an external processor of Envoy, over gRPC only
+		listener, err := net.Listen("tcp", address)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "upstream:", err)
+			os.Exit(9)
+		}
+		extproctest.Serve(listener)
 		select {}
 	}
 
@@ -529,7 +541,7 @@ health: {address: "127.0.0.1:HEALTH_PORT"}
 
 func TestConfigurationsOfAServerWorkload(t *testing.T) {
 	valid, _ := filepath.Abs(filepath.Join("..", "..", "pkg", "config", "testdata", "valid"))
-	for _, name := range []string{"openai-vllm.yaml", "openai-sidecar.yaml", "openinference-passthrough.yaml"} {
+	for _, name := range []string{"openai-vllm.yaml", "openai-sidecar.yaml", "openinference-passthrough.yaml", "extproc-passthrough.yaml", "websocket-passthrough.yaml"} {
 		if code, out := runCommand(t, "validate", "--config", filepath.Join(valid, name)); code != 0 {
 			t.Errorf("%s: %d %s", name, code, out)
 		}
@@ -555,9 +567,25 @@ func TestConfigurationsOfAServerWorkload(t *testing.T) {
 			`workload: {kind: python, handler: "h:h"}` + "\ninterfaces: [{kind: openinference, translate: true}]",
 			"translate and validate apply to a server workload",
 		},
-		"an interface of a later phase": {
-			`workload: {kind: server, grpc: "127.0.0.1:9001"}` + "\ninterfaces: [{kind: extproc, type: preprocessor, port: 9001}]",
-			"not implemented yet (phase 6 of the plan)",
+		"a kind of processor where the server is the processor": {
+			`workload: {kind: server, grpc: "127.0.0.1:9001"}` + "\ninterfaces: [{kind: extproc, type: preprocessor, port: 5051}]",
+			"type does not apply in front of a server workload",
+		},
+		"extproc without a gRPC address": {
+			`workload: {kind: server, http: "http://127.0.0.1:8085"}` + "\ninterfaces: [{kind: extproc, port: 5051}]",
+			"the extproc interface relays gRPC to the workload, which has no workload.grpc",
+		},
+		"websocket without an HTTP address": {
+			`workload: {kind: server, grpc: "127.0.0.1:9001"}` + "\ninterfaces: [{kind: websocket, websocket_addr: \":9001\"}]",
+			"the websocket interface relays the connections to the workload, which has no workload.http",
+		},
+		"the window of a function in front of a server": {
+			`workload: {kind: server, http: "http://127.0.0.1:8085"}` + "\ninterfaces: [{kind: websocket, websocket_addr: \":9001\", is_stream: true}]",
+			"is_stream shape the events of a function",
+		},
+		"a bound of clients in front of a server": {
+			`workload: {kind: server, http: "http://127.0.0.1:8085"}` + "\ninterfaces: [{kind: websocket, websocket_addr: \":9001\", max_clients: 3}]",
+			"workload.maxInFlight bounds them",
 		},
 	} {
 		path := filepath.Join(t.TempDir(), "dh-gateway.yaml")

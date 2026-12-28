@@ -1,0 +1,5 @@
+# A WebSocket server in another container of the pod: its connections are relayed.
+version: 1
+workload: {kind: server, http: "http://127.0.0.1:9090", maxInFlight: 64}
+interfaces:
+  - {kind: websocket, websocket_addr: ":9001"}

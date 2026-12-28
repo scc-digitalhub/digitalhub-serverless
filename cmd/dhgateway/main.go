@@ -156,7 +156,16 @@ func supported(cfg *config.Config) error {
 		}
 		checked.Close(context.Background()) // nolint: errcheck
 	case config.KindWorker:
-		return errors.New("workload kind worker is not implemented yet (phase 6 of the plan)")
+		if workload.Address == "" {
+			break
+		}
+		// an external worker: one connection, to an address of the pod
+		if err := worker.CheckAddress(workload.Address, workload.AllowRemote); err != nil {
+			return fmt.Errorf("invalid configuration:\n  at /workload: %v", err)
+		}
+		if workload.Workers > 1 {
+			return errors.New("invalid configuration:\n  at /workload/workers: it is the number of processes the gateway starts from workload.command; a worker at workload.address is reached on one connection, and says itself how many events it takes at a time")
+		}
 	}
 	relayed := workload.Kind == config.KindServer
 	for index, iface := range cfg.Interfaces {
@@ -182,16 +191,24 @@ func supported(cfg *config.Config) error {
 			case configuration.EnableGRPC && !configuration.Translate && workload.GRPC == "":
 				err = errors.New("the gRPC port is relayed to the workload, which has no workload.grpc: set it, set enable_grpc to false, or set translate to true to serve gRPC in front of the REST API of the workload")
 			}
-		case config.InterfaceExtProc, config.InterfaceWebSocket:
-			if relayed {
-				err = fmt.Errorf("the %s interface in front of a server workload is not implemented yet (phase 6 of the plan)", iface.Kind)
-				break
+		case config.InterfaceExtProc:
+			switch {
+			case !relayed:
+				_, err = extproc.NewConfiguration(iface.Decode)
+			case workload.GRPC == "":
+				err = errors.New("the extproc interface relays gRPC to the workload, which has no workload.grpc")
+			default:
+				_, err = extproc.NewPassThroughConfiguration(iface.Decode)
 			}
-			if iface.Kind == config.InterfaceWebSocket {
+		case config.InterfaceWebSocket:
+			switch {
+			case !relayed:
 				_, err = websocket.NewConfiguration(iface.Decode)
-				break
+			case workload.HTTP == "":
+				err = errors.New("the websocket interface relays the connections to the workload, which has no workload.http")
+			default:
+				_, err = websocket.NewPassThroughConfiguration(iface.Decode)
 			}
-			_, err = extproc.NewConfiguration(iface.Decode)
 		case config.InterfaceMJPEG:
 			var configuration *mjpeg.Configuration
 			if configuration, err = mjpeg.NewConfiguration(iface.Decode); err == nil {
@@ -384,7 +401,7 @@ func runService(ctx context.Context, cfg *config.Config, env []string, gates *ob
 		}
 	default:
 		var pool *worker.Pool
-		pool, exitCode = startPython(ctx, cfg, env, gates, logger, fatal)
+		pool, exitCode = startWorkers(ctx, cfg, env, gates, logger, fatal)
 		if pool != nil {
 			workload, maxInFlight = pool, pool.Capacity()
 		}
@@ -617,6 +634,22 @@ func startInterface(cfg *config.Config, iface config.Interface, workload core.Wo
 		return server, addresses, nil
 
 	case config.InterfaceExtProc:
+		if upstream, relayed := workload.(core.GRPCUpstream); relayed {
+			// a server workload is the processor: its streams are relayed
+			configuration, err := extproc.NewPassThroughConfiguration(iface.Decode)
+			if err != nil {
+				return nil, "", fmt.Errorf("%w: %v", errInvalidInterface, err)
+			}
+			configuration.Name = iface.Name
+			server, err := extproc.NewPassThrough(extproc.PassThroughOptions{Configuration: configuration, Upstream: upstream, Pipeline: gateway, Logger: logger})
+			if err != nil {
+				return nil, "", err
+			}
+			if err := server.Start(); err != nil {
+				return nil, "", err
+			}
+			return server, server.Addr(), nil
+		}
 		configuration, err := extproc.NewConfiguration(iface.Decode)
 		if err != nil {
 			return nil, "", fmt.Errorf("%w: %v", errInvalidInterface, err)
@@ -632,6 +665,23 @@ func startInterface(cfg *config.Config, iface config.Interface, workload core.Wo
 		return server, server.Addr(), nil
 
 	case config.InterfaceWebSocket:
+		if upstream, relayed := workload.(core.HTTPUpstream); relayed {
+			// a server workload is the WebSocket server: its connections
+			// are relayed
+			configuration, err := websocket.NewPassThroughConfiguration(iface.Decode)
+			if err != nil {
+				return nil, "", fmt.Errorf("%w: %v", errInvalidInterface, err)
+			}
+			configuration.Name = iface.Name
+			server, err := websocket.NewPassThrough(websocket.PassThroughOptions{Configuration: configuration, Upstream: upstream, Pipeline: gateway, Logger: logger})
+			if err != nil {
+				return nil, "", err
+			}
+			if err := server.Start(); err != nil {
+				return nil, "", err
+			}
+			return server, server.Addr(), nil
+		}
 		configuration, err := websocket.NewConfiguration(iface.Decode)
 		if err != nil {
 			return nil, "", fmt.Errorf("%w: %v", errInvalidInterface, err)
@@ -800,14 +850,30 @@ func startServer(ctx context.Context, cfg *config.Config, env []string, gates *o
 	return workload, 0
 }
 
-// startPython starts the pool of Python workers and waits until they are
-// ready. It returns the pool, or nil and the exit code of the gateway.
-func startPython(ctx context.Context, cfg *config.Config, env []string, gates *obs.Gates, logger *slog.Logger, fatal chan<- int) (*worker.Pool, int) {
+// startWorkers starts the workers of the worker protocol and waits until
+// they are ready: the processes of a Python function, those of the command
+// of a worker, or the connection to a worker that someone else runs. It
+// returns the pool, or nil and the exit code of the gateway.
+func startWorkers(ctx context.Context, cfg *config.Config, env []string, gates *obs.Gates, logger *slog.Logger, fatal chan<- int) (*worker.Pool, int) {
 	workload := cfg.Workload
-	// the function logs at the level of the gateway
-	env = supervisor.SetEnv(worker.PythonEnv(env), "DH_LOG_LEVEL", cfg.Log.Level)
+	// the workers log at the level of the gateway
+	env = supervisor.SetEnv(env, "DH_LOG_LEVEL", cfg.Log.Level)
+	var command func(workerID int) []string
+	external := false
+	switch {
+	case workload.Kind == config.KindPython:
+		env = supervisor.SetEnv(worker.PythonEnv(env), "DH_LOG_LEVEL", cfg.Log.Level)
+		command = worker.PythonWorkerCommand(env, workload.Handler, workload.Concurrency)
+	case workload.Address != "":
+		external = true
+	default:
+		// the same command for every worker: which one it is, it is told
+		// in the first frame
+		command = func(int) []string { return workload.Command }
+	}
 	pool := worker.NewPool(worker.Options{
-		Command:     worker.PythonWorkerCommand(env, workload.Handler, workload.Concurrency),
+		Command:     command,
+		Address:     workload.Address,
 		Env:         env,
 		Workers:     workload.Workers,
 		InitTimeout: workload.InitTimeout.Or(0),
@@ -818,6 +884,18 @@ func startPython(ctx context.Context, cfg *config.Config, env []string, gates *o
 			if ctx.Err() != nil {
 				// the gateway is stopping: workers that leave are not a failure
 				return
+			}
+			if external {
+				// what is started is the connection: the worker is not
+				// the gateway's to start
+				switch {
+				case state.Connected > 0:
+					gates.Set(obs.GateStarted, obs.GatePassed, "connected to "+workload.Address)
+				case gates.Started():
+					gates.Set(obs.GateStarted, obs.GateFailed, state.Detail)
+				default:
+					gates.Set(obs.GateStarted, obs.GatePending, state.Detail)
+				}
 			}
 			switch {
 			case state.Ready == state.Total:
@@ -846,10 +924,14 @@ func startPython(ctx context.Context, cfg *config.Config, env []string, gates *o
 		defer cancel()
 		pool.Close(closeCtx) // nolint: errcheck
 		var initErr *worker.InitError
+		var notReady *worker.NotReadyError
 		switch {
 		case errors.As(err, &initErr):
 			logger.Error("the function could not be initialised", "worker_id", initErr.WorkerID, "error", initErr.Message, "traceback", initErr.Traceback)
 			return nil, core.ExitInitFailed
+		case errors.As(err, &notReady):
+			logger.Error("the worker was not ready in time", "address", workload.Address, "after", notReady.After.String(), "detail", notReady.Detail)
+			return nil, core.ExitStart
 		case ctx.Err() != nil:
 			return nil, 0 // asked to stop while starting
 		default:

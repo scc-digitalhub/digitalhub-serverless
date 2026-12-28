@@ -14,7 +14,10 @@ can be used as a `worker` workload.
 Design context: [serverless-gateway.md](../design/serverless-gateway.md), section
 6.6.1. Jobs do not use this protocol (section 6.6.5).
 
-Test vectors: [worker-protocol-vectors.json](worker-protocol-vectors.json).
+Test vectors: [worker-protocol-vectors.json](worker-protocol-vectors.json). A worker is
+checked against this document with the conformance suite of
+[test/worker](../../test/worker/README.md), which also has a second implementation, in Go,
+to read next to the reference one.
 
 ## 1. Connection
 
@@ -27,6 +30,13 @@ One connection carries frames in both directions.
 
 The gateway opens one connection per worker process. Standard output and standard error
 of the worker are not part of the protocol: the worker logs there.
+
+The frames and their sequence are the same in the two modes. What differs is whose the
+worker is, and so what the end of a connection means: section 8.
+
+The protocol has no authentication and no encryption. An external worker listens on a
+Unix socket or on a loopback address, where only the gateway of its pod reaches it; the
+gateway refuses any other address unless its configuration allows it.
 
 ## 2. Frame
 
@@ -84,7 +94,10 @@ gateway                                   worker
 4. For each event the worker sends exactly one of: a `response`; one or more `chunk`
    frames followed by `end`; an `error`. Frames of different events may interleave.
 5. `drain` announces that no more events follow. `stop` asks the worker to exit. End of
-   stream from the gateway means the same as `stop` with no deadline.
+   stream from the gateway means the same as `stop` with no deadline for a managed
+   worker; an external one goes back to waiting for a connection (section 8).
+
+The worker sends nothing before `hello`.
 
 ## 4. Frames from the gateway
 
@@ -209,8 +222,10 @@ Initialisation failed. The worker exits after sending it.
 
 The gateway announces its version in `hello`, the worker its own in `ready`. Version 1
 workers and gateways accept only version 1: on a mismatch the gateway closes the
-connection and reports the worker as failed. Additions that an old peer can ignore
-(new header members, new `status` stages) do not change the version.
+connection and reports the worker as failed. A worker that gets a `hello` of a version it
+does not speak does not send `ready`: it sends `fatal`, or closes the connection.
+Additions that an old peer can ignore (new header members, new `status` stages) do not
+change the version.
 
 ## 7. Failure rules
 
@@ -223,8 +238,49 @@ connection and reports the worker as failed. Additions that an old peer can igno
 | Worker exits | restarts it according to the workload's `restart` setting | – |
 
 A worker exits with status 0 after `stop` or end of stream, and non-zero after `fatal`.
+For an external worker, "exits" in the table above reads "closes the connection": see
+below.
 
-## 8. What a Python function sees
+## 8. External workers
+
+An external worker is a process that someone else starts and stops: another container of
+the pod, typically. It listens, and the gateway connects to it. Its life is not the
+gateway's, and neither side ends with the other.
+
+**The worker**
+
+- listens on the address it is given, and serves one connection at a time. The next
+  gateway is accepted when the connection of the one before has ended.
+- answers each `hello` with `ready`. It initialises once, at the first `hello` or before
+  it, and is ready at once for the connections that follow. `status` frames are as
+  optional as in the managed mode.
+- when a connection ends, gives up what was in flight on it and waits for the next. An
+  event of the connection that ended is never answered on another one: a gateway that
+  restarted may use the same `id`s again.
+- closes a connection on which it gets a malformed frame, or anything that is not a
+  `hello` first, and goes on listening: whatever connected was not a gateway.
+- exits when whoever runs it stops it. `dhserverless` finishes the event it is handling
+  and then exits on SIGTERM, with status 0. A `stop` frame is honoured as in the managed
+  mode, but the gateway does not send one to a worker it did not start.
+- exits with a non-zero status when it cannot initialise, after `fatal`.
+
+**The gateway**
+
+- connects, and tries again every second until the worker is there: it may have started
+  first. The time it waits at its own start is bounded by `initTimeout`.
+- sends `hello` with `worker_id` 0 and takes the `concurrency` of each `ready` as it
+  comes: it may differ after a restart of the worker.
+- when the connection is lost, fails the calls in flight as "workload unreachable"
+  (HTTP 502), reports itself not ready, and connects again, at once and then every
+  second, for as long as it takes. It stays live: that the worker is away is not a
+  reason to restart the gateway.
+- when it stops, sends `drain` and closes the connection. It does not send `stop`.
+
+The reference worker listens with
+`python -m dhserverless.worker --handler module:function --listen unix:///run/worker.sock`
+(or `tcp://127.0.0.1:7000`), in place of `--fd`.
+
+## 9. What a Python function sees
 
 `dhserverless` maps frames to the handler API as existing functions expect it; the rules
 were recorded from the processor the gateway replaced and are kept in

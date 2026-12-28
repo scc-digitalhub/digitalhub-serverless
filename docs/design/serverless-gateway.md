@@ -665,6 +665,54 @@ Shared memory for large payloads is not part of this design. With raw bodies, a
 Unix-socket copy of a 1 MB frame is small next to the handler. It can be added behind the
 same protocol if benchmarks show the need.
 
+As implemented in phase 6 (`pkg/workload/worker`, `kind: worker`):
+
+- **One pool for both modes.** What is at the other end of a link is either a process
+  the gateway started or a connection to a worker it did not: the calls, their
+  cancellation and the frame limits are the same code. A managed worker is `command`,
+  started `workers` times, each with its connection as file descriptor 3 and its
+  `worker_id` in `hello`.
+- **How many calls a worker takes** is what it says in `ready`. `maxInFlight` defaults
+  to the sum over the workers, as it does for Python.
+- **An external worker** is reached on one connection. The gateway connects, and tries
+  again every second while nothing listens: it may have started first. The first wait
+  is bounded by `initTimeout`, after which the gateway exits with 126 and the log has
+  what it was waiting for. A worker that says `fatal`, speaks another version of the
+  protocol, or closes the connection before `ready` does not end the wait: its own
+  container starts it again, and the gateway connects again. Why the last attempt was
+  of no use is the detail of `workload.initialized` meanwhile.
+- **Gates.** `workload.started` is the connection: `pending` with "connecting to …"
+  and the error, `passed` with "connected to …", `failed` when a gateway that was ready
+  loses it. `workload.initialized` is `ready`, with the stages of `status` frames as its
+  detail before it.
+- **When the connection is lost** the calls in flight fail with `upstream`, the gateway
+  is not ready, and it connects again, at once and then every second, for as long as it
+  takes. It stays live, as section 6.6.6 has it for an external workload.
+- **At a stop** the gateway sends `drain` and closes the connection. It does not send
+  `stop`: the worker is not its to end, and a gateway that restarts finds the function
+  still loaded (0.4 s to ready in the end-to-end test, with an `init_context` of 0.5 s
+  that does not run again).
+- **Addresses** are held to the rule of a server's: a Unix socket or a loopback address
+  unless `allowRemote`. The protocol has no authentication and no encryption.
+  `workers` above 1 is refused with `address`.
+- **The reference worker listens** with `--listen unix:///path` or `tcp://host:port` in
+  place of `--fd`. It loads the function at the first `hello`, so that the gateway sees
+  the stages, and once: later connections get `ready` at once. An async function keeps
+  one event loop through all its connections, the one `init_context` ran on. What is in
+  flight when a connection ends is given up and never answered on the next one. On
+  SIGTERM it finishes the event it is handling and exits with 0; when idle, at once.
+- **The specification** has a section for external workers (section 8 of
+  [worker-protocol.md](../spec/worker-protocol.md)), and says what it left open before:
+  a worker sends nothing before `hello`, and does not answer a `hello` of another
+  version with `ready`.
+- **Conformance.** `test/worker` drives a worker as the gateway does, with a codec of
+  its own, and checks it section by section of the specification: 17 checks, against
+  the reference worker and against a second one in Go written from the document alone
+  (`test/worker/sampleworker`), each managed and listening, each with one event at a time
+  and with four. `DH_WORKER_COMMAND` and `DH_WORKER_ADDRESS` point it at another worker.
+  Writing it found a defect of the reference worker's new mode: a connection that it
+  meant to close after a malformed frame stayed open, held by a buffered reader.
+
 #### 6.6.2 Events to a `server` workload: not supported
 
 Delivering events to a plain HTTP server (one POST per frame, phase or message) is not
@@ -786,6 +834,38 @@ As implemented in phase 5 (`pkg/iface/relay`, used by the three interfaces):
   mistakes and not a guard. Over gRPC the message is decoded to be checked, which takes
   several times its size: one over 512 MiB, the limit of a REST request, is refused
   with `RESOURCE_EXHAUSTED`.
+
+As implemented in phase 6, for `extproc` and `websocket`:
+
+- **`extproc`** in front of a server is the gRPC frame relay of `openinference`, with
+  one addition: an interface can be shown the first bytes of every message of a call,
+  in both directions, and add attributes to the span when the call ends. Of each
+  message the gateway reads which phase it is of, which is the number of the first
+  member of `ProcessingRequest` or `ProcessingResponse` that names one, and nothing of
+  the headers and bodies. A stream is one call: its span has the messages each way, the
+  count of each phase Envoy asked about, and whether the processor answered the request
+  itself (`immediate_response`). The counter `dh.extproc.messages` has direction and
+  phase. Health and reflection are relayed like any call. `type` and
+  `processingOptions` are refused: the server is the processor. `maxConcurrentStreams`
+  and `gracefulShutdownTimeout` keep their meaning, the second as a shorter wait than
+  `drainTimeout` and unset by default.
+- **`websocket`** in front of a server is the HTTP relay, with its upgrades: the bytes
+  of the connection are copied both ways, so the handshake, the subprotocol, the
+  extensions (compression among them), pings and the closing handshake are between the
+  client and the server. The frame relay of the plan is this, and not a WebSocket
+  ended on each side: that would negotiate extensions twice and frame messages anew.
+  What the interface adds is a reader of frame heads on the bytes as they pass. It
+  counts complete messages and the bytes of their payloads, as they are on the wire,
+  in each direction, and notes the status of a close frame. Bytes that are not frames
+  of the protocol stop the reading, not the relay. The counters `dh.websocket.messages`
+  and `dh.websocket.message.bytes` grow during a session, which may last hours; the
+  span has the totals when it ends.
+- **A connection is a call** for as long as it is open, as section 6.8 has it for
+  upgrades: `workload.maxInFlight` is the bound on clients, and `max_clients`, like the
+  attributes that shape events, is refused in front of a server. A request without an
+  upgrade is relayed like any other: the gateway answers no path itself.
+- **The same reader counts the messages of `/realtime`** on the `openai` interface.
+  The plain `http` interface does not read upgraded connections.
 
 #### 6.6.4 In-process (`tvm`)
 
@@ -1113,8 +1193,10 @@ OpenTelemetry Go module carries for generative AI:
   gateway error, `client_closed`, or `internal` for a defect of the gateway.
 - The token usage is the metric the conventions define, `gen_ai.client.token.usage`,
   though it is measured at the server side of the call.
-- `/realtime` is relayed as an upgraded connection, whose frames the gateway does not
-  read: the duration of the session is recorded, the count of messages is not.
+- `/realtime` is relayed as an upgraded connection. The duration of the session is
+  recorded and, since phase 6, its messages and their bytes in each direction, read from
+  the heads of the frames as they pass (`dh.websocket.messages.received` and `.sent` on
+  the span, the counter `dh.websocket.messages`; section 6.6.3).
 - The time to the first token of a stream is taken at its first event that carries
   output. An event that has a `type` is read by it alone, and carries output when the
   type ends with `delta`: `response.created` repeats the request, whose metadata and
@@ -1501,7 +1583,7 @@ workload:
   grpc: 127.0.0.1:9001
 
   # admission and deadlines, for every kind except command
-  maxInFlight: 0                      # default: workers × concurrency (python); 0 = unlimited
+  maxInFlight: 0                      # default: workers × concurrency (python, worker); 0 = unlimited
   queueTimeout: 10s
   timeout: 0s                         # per call; 0 = none
   initTimeout: 0s
@@ -1592,6 +1674,8 @@ drainTimeout: 20s
 | `dh.gateway.wait.duration` | histogram, time waiting for admission |
 | `dh.gateway.rejected` | counter, by reason (`busy`, `timeout`, `upstream`, `shutdown`, `too_large`) |
 | `dh.gateway.observe.skipped` | counter, bodies that could not be observed |
+| `dh.websocket.messages`, `dh.websocket.message.bytes` | counters, by direction: the messages of relayed WebSocket connections (`websocket` in front of a server, `/realtime` of `openai`) |
+| `dh.extproc.messages` | counter, by direction and phase: the messages of relayed external processor streams |
 | `dh.events.dropped` | counter, media frames dropped: replaced by a newer one before the workload could take them |
 | `dh.job.duration` | histogram, with the exit code |
 | `dh.workload.restarts` | counter |
@@ -2024,16 +2108,46 @@ wait for the first message of a gRPC call is under the `timeout`, the event path
 `openinference` is serialised as before, and an answer that `translate` cannot read is
 `INTERNAL`.
 
-What is left of the design of this phase, and not done: the count of messages of
-`/realtime`, which comes with the frame relay of `websocket` in phase 6, and a route
-template for the `http` interface. `gen_ai.provider.name` and content capture were added
-after the phase, as sections 6.5 and 6.7.1 describe. The `extproc` and `websocket` interfaces in front of a server are
-phase 6, and are refused at startup with a message that says so.
+What is left of the design of this phase, and not done: a route template for the `http`
+interface. `gen_ai.provider.name` and content capture were added after the phase, as
+sections 6.5 and 6.7.1 describe. The count of messages of `/realtime`, and the `extproc`
+and `websocket` interfaces in front of a server, came with phase 6.
 
 ### Phase 6: external workers, remaining pass-through (about 1 week)
 
-- [ ] External worker-protocol connections (`unix://`, `tcp://`); worker conformance test.
-- [ ] `extproc` and `websocket` stream paths.
+- [x] External worker-protocol connections (`unix://`, `tcp://`); worker conformance test.
+      `kind: worker` as a whole: started by the gateway from `command`, or connected to
+      at `address`, with reconnection (section 6.6.1). The reference worker listens with
+      `--listen`. The specification has a section for external workers. `test/worker` is
+      the conformance suite, with a second worker in Go.
+- [x] `extproc` and `websocket` stream paths (section 6.6.3), and with the second the
+      count of the messages of `/realtime` that phase 5 left.
+
+Validated, besides the unit and end-to-end tests:
+
+- the conformance suite against both workers, managed and listening, on macOS and Linux;
+- a real Envoy (1.31) with an external processor reached directly and through the
+  gateway: the client gets the same answers, bodies of 60 kB and eight requests at once
+  included, and the messages are counted by phase (`test/extproc/passthrough`);
+- a WebSocket server of the `websockets` package behind the gateway, with compression,
+  pings in both directions, a message of 4 MiB, 500 messages sent at once and a close
+  status of the server's own: the client sees the same directly and through the gateway,
+  and the count of messages is exact (`test/websocket_passthrough`);
+- a Python function as an external worker, with a gateway that restarts in front of it
+  (end-to-end test);
+- `http-echo-1k` after the changes to the worker: 25 900 requests/s, p50 0.29 ms, as in
+  phases 1 to 3.
+
+Not done:
+
+- `rpc.server.duration` of section 6.10 is not recorded, on either path: the duration
+  of a gRPC call is on its span and in `dh.gateway.upstream.duration`.
+- An external worker was run next to the gateway as a process, not in two containers:
+  the sidecar test of phase 5 has a server in that place, not a worker.
+- No benchmark of the two new stream paths. The reader of WebSocket frames is on only
+  for `websocket` and `openai`; the `http` interface relays upgrades without it.
+- A worker of a third language. The suite and the sample worker are what such a worker
+  is written against.
 
 ### Phase 7: efficiency and adoption (about 2 weeks)
 

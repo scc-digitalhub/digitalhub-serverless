@@ -462,6 +462,12 @@ func TestTheRealtimeAPIIsRelayed(t *testing.T) {
 	if got := s.points("gen_ai.server.request.duration"); got["gen_ai.operation.name=realtime"] != "1" {
 		t.Errorf("Duration of the session: %v", got)
 	}
+	// the messages of the session are counted: one from the client, two
+	// from the server, and a client that left without the closing handshake
+	if span["dh.websocket.messages.received"] != "1" || span["dh.websocket.messages.sent"] != "2" ||
+		span["dh.websocket.bytes.received"] != "26" || span["dh.websocket.closed"] != "false" {
+		t.Errorf("Messages of the session: %v", span)
+	}
 }
 
 func TestAnErrorOfTheServerIsTheServers(t *testing.T) {

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/obs"
+	"github.com/scc-digitalhub/digitalhub-serverless/test/worker/sampleworker"
 )
 
 // These tests run the dhgateway executable as a container would: a
@@ -28,7 +29,11 @@ import (
 var gatewayBinary string
 
 func TestMain(m *testing.M) {
-	// the test executable is also the server the gateway is put in front of
+	// the test executable is also a worker that is not Python
+	if opts, is := sampleworker.FromEnvironment(); is {
+		os.Exit(sampleworker.Run(opts))
+	}
+	// and the server the gateway is put in front of
 	if os.Getenv("DH_TEST_UPSTREAM") != "" {
 		serveUpstream()
 		return
@@ -466,10 +471,10 @@ func TestValidateCommand(t *testing.T) {
 		t.Errorf("Expected 125 naming the unknown key, got %d: %s", code, out)
 	}
 	// valid by the schema, but not in this version yet
-	later := filepath.Join(t.TempDir(), "worker.yaml")
-	os.WriteFile(later, []byte("version: 1\nworkload: {kind: worker, command: [/app/worker]}\ninterfaces: [{kind: http}]\n"), 0o644) // nolint: errcheck
+	later := filepath.Join(t.TempDir(), "preload.yaml")
+	os.WriteFile(later, []byte("version: 1\nworkload: {kind: python, handler: \"h:h\", preload: true}\ninterfaces: [{kind: http}]\n"), 0o644) // nolint: errcheck
 	if code, out := runCommand(t, "validate", "--config", later); code != 125 || !strings.Contains(out, "not implemented yet") {
-		t.Errorf("Expected 125 for a workload kind of a later phase, got %d: %s", code, out)
+		t.Errorf("Expected 125 for what a later phase brings, got %d: %s", code, out)
 	}
 	if code, _ := runCommand(t, "validate", "--config", "/no/such/file.yaml"); code != 125 {
 		t.Errorf("Expected 125 for a missing file, got %d", code)

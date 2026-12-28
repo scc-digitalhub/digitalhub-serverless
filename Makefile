@@ -44,13 +44,13 @@ build: dhgateway
 #
 
 # Unit and end-to-end tests of the gateway, the tests of the Python worker,
-# the behaviour of the handler API, and the transparency of the gateway in
-# front of a server.
+# the behaviour of the handler API, the transparency of the gateway in front
+# of a server, and the conformance of the workers to the worker protocol.
 .PHONY: test
 test:
 	DH_TEST_PYTHON=$(PYTHON) go test ./cmd/dhgateway/ ./pkg/...
 	cd py && $(PYTHON) -m pytest -q tests
-	DH_TEST_PYTHON=$(PYTHON) go test ./test/behaviour/ ./test/conformance/
+	DH_TEST_PYTHON=$(PYTHON) go test ./test/behaviour/ ./test/conformance/ ./test/worker/
 
 # The openai interface with the official Python client, against a scripted
 # server directly and through the gateway. PYTHON needs the packages of

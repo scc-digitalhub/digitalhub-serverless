@@ -8,6 +8,13 @@
 The gateway starts one such process per worker and gives it one end of a
 socket pair as file descriptor 3. See docs/spec/worker-protocol.md.
 
+    python -m dhserverless.worker --handler module:function --listen unix:///run/worker.sock
+
+A worker that the gateway does not start listens instead, on a Unix socket
+or on tcp://host:port, and the gateway connects to it: one connection at a
+time, and another when that one has ended. The handler is loaded when the
+first gateway says hello, once for the life of the process.
+
 There are two ways of serving. A plain function that handles one event at a
 time, the usual case, is served by a blocking loop: read an event, call the
 handler, write the answer. An ``async def`` handler, or a concurrency above
@@ -74,6 +81,14 @@ class Worker(object):
         self.handler = None
         #: Largest frame the gateway accepts; it says so in hello.
         self.max_frame = protocol.MAX_FRAME_SIZE
+        #: init_context of the handler module, once it is loaded, and whether
+        #: it has run: it runs once, however many connections are served.
+        self.init_context = None
+        self.initialised = False
+        #: What outlives a connection of a worker that listens: the loop that
+        #: awaits for a plain handler, the threads of plain handlers.
+        self.loop = None
+        self.executor = None
 
     def load(self, send):
         """Import the handler and build the context. send(header) reports progress.
@@ -152,6 +167,15 @@ class Channel(object):
         header = protocol.decode_header(self._read(header_length))
         return header, (self._read(body_length) if body_length else b"")
 
+    def close(self):
+        """Close the connection. The socket alone would stay open for as long
+        as the reader made of it does."""
+        try:
+            self._reader.close()
+        except OSError:
+            pass
+        self._socket.close()
+
     def buffered(self):
         """Return, and consume, what was read from the socket and not yet used.
         The socket is left non-blocking, for an event loop to take over."""
@@ -161,37 +185,73 @@ class Channel(object):
             pending = self._reader.peek(1)
         except BlockingIOError:
             pending = b""
-        return self._reader.read(len(pending)) if pending else b""
+        ahead = self._reader.read(len(pending)) if pending else b""
+        # the reader is done with: while it lives, closing the socket would
+        # not close the connection
+        self._reader.close()
+        return ahead
+
+
+class Stopped(BaseException):
+    """The worker was asked to stop while it had nothing in flight."""
+
+
+class Control(object):
+    """How a worker that listens is stopped by a signal: at once when it has
+    nothing in flight, and after the event it is handling otherwise."""
+
+    def __init__(self):
+        self.stopping = False
+        self.busy = False
+
+    def stop(self, *_):
+        self.stopping = True
+        if not self.busy:
+            raise Stopped()
 
 
 class BlockingServer(object):
     """Serves a plain handler, one event at a time, without an event loop."""
 
-    def __init__(self, worker, channel):
+    def __init__(self, worker, channel, control=None):
         self._worker = worker
         self._channel = channel
         self._send = channel.send
-        self._loop = None  # made when a handler returns something to await
+        self._control = control
+        #: Whether the gateway asked the worker to stop, with a stop frame.
+        self.stopped = False
 
     def _await(self, awaitable):
-        if self._loop is None:
-            self._loop = asyncio.new_event_loop()
-        return self._loop.run_until_complete(awaitable)
+        worker = self._worker
+        if worker.loop is None:  # made when a handler returns something to await
+            worker.loop = asyncio.new_event_loop()
+        return worker.loop.run_until_complete(awaitable)
 
     def serve(self, init_context):
-        """Run init_context, then answer events. Returns the exit status."""
+        """Run init_context, unless it has run, then answer events. Returns
+        the exit status."""
         worker = self._worker
-        try:
-            if init_context is not None:
-                result = init_context(worker.context)
-                if inspect.isawaitable(result):
-                    self._await(result)
-        except BaseException as error:  # SystemExit and KeyboardInterrupt included: the worker cannot serve
-            self._send(worker.fatal(error))
-            return EXIT_INIT_FAILED
+        control = self._control
+        if not worker.initialised:
+            try:
+                if init_context is not None:
+                    result = init_context(worker.context)
+                    if inspect.isawaitable(result):
+                        self._await(result)
+            except Stopped:
+                raise
+            except BaseException as error:  # SystemExit and KeyboardInterrupt included: the worker cannot serve
+                try:
+                    self._send(worker.fatal(error))
+                except OSError:
+                    pass  # the gateway is gone: the log has what failed
+                return EXIT_INIT_FAILED
+            worker.initialised = True
         self._send(worker.ready())
 
         while True:
+            if control is not None and control.stopping:
+                return EXIT_OK
             try:
                 header, body = self._channel.read_frame()
             except EOFError:
@@ -201,8 +261,16 @@ class BlockingServer(object):
                 return EXIT_PROTOCOL
             kind = header["t"]
             if kind == "event":
-                self._handle(header, body)
+                if control is None:
+                    self._handle(header, body)
+                    continue
+                control.busy = True
+                try:
+                    self._handle(header, body)
+                finally:
+                    control.busy = False
             elif kind == "stop":
+                self.stopped = True
                 return EXIT_OK
             # a handler that runs cannot be cancelled; drain and unknown types need no action
 
@@ -257,34 +325,67 @@ class AsyncServer(object):
         self._tasks = {}
         self._running = set()  # ids of the events whose handling has begun
         self._cancelled = set()  # ids cancelled before their handling began
+        #: Whether the gateway asked the worker to stop, with a stop frame.
+        self.stopped = False
 
     async def _send(self, header, body=b""):
         for piece in _frame(header, body):
             self._writer.write(piece)
         await self._writer.drain()
 
-    async def serve(self, reader, writer, init_context):
-        """Run init_context on the loop that serves, then answer events.
-        Returns the exit status."""
+    async def serve(self, reader, writer, init_context, greeted=True, stopping=None):
+        """Run init_context on the loop that serves, unless it has run, then
+        answer events. Returns the exit status.
+
+        A worker that listens serves one connection after another on the same
+        loop: for those after the first, greeted is false, and the hello of
+        the gateway is read here. stopping is a future that is done when the
+        worker was asked to stop by a signal: what is in flight is finished,
+        and nothing more is read."""
         worker = self._worker
         self._writer = writer
-        try:
-            self._executor = concurrent.futures.ThreadPoolExecutor(
+        if not greeted:
+            try:
+                header, _ = await protocol.read_frame(reader, protocol.MAX_FRAME_SIZE)
+            except (asyncio.IncompleteReadError, protocol.ProtocolError, ConnectionError) as error:
+                worker.logger.error("No hello from the gateway: %s", error)
+                return EXIT_PROTOCOL
+            refusal = worker.check_hello(header)
+            if refusal:
+                await self._send(refusal)
+                return EXIT_PROTOCOL
+        if worker.executor is None:
+            worker.executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=worker.concurrency, thread_name_prefix="handler"
             )
-            if init_context is not None:
-                result = init_context(worker.context)
-                if inspect.isawaitable(result):
-                    await result
-        except BaseException as error:  # SystemExit and KeyboardInterrupt included: the worker cannot serve
-            await self._send(worker.fatal(error))
-            return EXIT_INIT_FAILED
+        self._executor = worker.executor
+        if not worker.initialised:
+            try:
+                if init_context is not None:
+                    result = init_context(worker.context)
+                    if inspect.isawaitable(result):
+                        await result
+            except BaseException as error:  # SystemExit and KeyboardInterrupt included: the worker cannot serve
+                try:
+                    await self._send(worker.fatal(error))
+                except (ConnectionError, OSError):
+                    pass  # the gateway is gone: the log has what failed
+                return EXIT_INIT_FAILED
+            worker.initialised = True
         await self._send(worker.ready())
 
         while True:
             try:
-                header, body = await protocol.read_frame(reader, worker.max_frame)
-            except asyncio.IncompleteReadError:
+                if stopping is None:
+                    header, body = await protocol.read_frame(reader, worker.max_frame)
+                else:
+                    reading = asyncio.ensure_future(protocol.read_frame(reader, worker.max_frame))
+                    await asyncio.wait({reading, stopping}, return_when=asyncio.FIRST_COMPLETED)
+                    if not reading.done():
+                        reading.cancel()
+                        break
+                    header, body = reading.result()
+            except (asyncio.IncompleteReadError, ConnectionError):
                 break  # the gateway closed the connection: same as stop
             except protocol.ProtocolError as error:
                 worker.logger.error("Invalid frame from the gateway: %s", error)
@@ -306,12 +407,27 @@ class AsyncServer(object):
                 elif self._handler_is_async:
                     task.cancel()  # only an async handler can be interrupted
             elif kind == "stop":
+                self.stopped = True
                 break
             # drain needs no action: the gateway stops sending events; unknown types are ignored
 
         if self._tasks:
-            await asyncio.wait(list(self._tasks.values()), timeout=5)
+            if stopping is not None and stopping.done():
+                # asked to stop by a signal, the worker finishes what it has,
+                # as long as it takes: who stops it bounds the time
+                await asyncio.wait(list(self._tasks.values()))
+            elif stopping is None or self.stopped:
+                await asyncio.wait(list(self._tasks.values()), timeout=5)
+            # else the connection of a worker that listens ended: nobody is
+            # left to answer, and the next gateway is not kept waiting
         return EXIT_OK
+
+    def abandon(self):
+        """Give up what is still in flight on a connection that has ended:
+        nobody is left to answer. A plain handler that runs cannot be
+        interrupted; what it returns is dropped."""
+        for task in list(self._tasks.values()):
+            task.cancel()
 
     async def _handle(self, header, body):
         worker = self._worker
@@ -399,7 +515,7 @@ def serve(connection, handler_reference, worker_id, concurrency=1):
         return EXIT_PROTOCOL
     channel.max_frame = worker.max_frame
     try:
-        init_context = worker.load(channel.send)
+        init_context = worker.init_context = worker.load(channel.send)
     except BaseException as error:  # SystemExit and KeyboardInterrupt included: the worker cannot serve
         channel.send(worker.fatal(error))
         return EXIT_INIT_FAILED
@@ -424,20 +540,182 @@ def serve(connection, handler_reference, worker_id, concurrency=1):
     return asyncio.run(run())
 
 
+def open_listener(address):
+    """Listen where address says: unix:///path/of/socket or tcp://host:port.
+    Returns the socket and, for a Unix socket, its path."""
+    if address.startswith("unix://"):
+        path = address[len("unix://") :]
+        if not path.startswith("/"):
+            raise ValueError("the path of a Unix socket must be absolute, as in unix:///run/worker.sock: %r" % address)
+        try:
+            os.unlink(path)  # what a worker before this one left
+        except FileNotFoundError:
+            pass
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(path)
+        listener.listen(1)
+        return listener, path
+    if address.startswith("tcp://"):
+        host, separator, port = address[len("tcp://") :].rpartition(":")
+        if not separator or not host or not port.isdigit():
+            raise ValueError("a TCP address is tcp://host:port: %r" % address)
+        listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((host.strip("[]"), int(port)))
+        listener.listen(1)
+        return listener, None
+    raise ValueError("an address is unix:///path or tcp://host:port: %r" % address)
+
+
+def serve_listening(listener, handler_reference, concurrency=1):
+    """Serve the gateways that connect, one at a time, until the worker is
+    stopped: by a signal, or by a stop frame. Returns the exit status.
+
+    A connection that ends is not the end of the worker: the gateway may be
+    the one that restarted. What was in flight on it is given up, and the
+    next connection is waited for. The handler is loaded, and init_context
+    run, when the first gateway says hello, so that it sees the progress."""
+    worker = Worker(handler_reference, 0, concurrency)
+    control = Control()
+    signal.signal(signal.SIGTERM, control.stop)
+    signal.signal(signal.SIGINT, control.stop)
+    loaded = False
+    try:
+        while not control.stopping:
+            connection, _ = listener.accept()
+            control.busy = True  # nothing of a connection is left half made
+            channel = Channel(connection)
+            control.busy = False
+            if control.stopping:
+                break
+            try:
+                header, _ = channel.read_frame()
+            except (EOFError, OSError, protocol.ProtocolError) as error:
+                # whatever connected, it is not a gateway: the worker stays
+                worker.logger.error("No hello from the gateway: %s", error)
+                channel.close()
+                continue
+            refusal = worker.check_hello(header)
+            if refusal:
+                try:
+                    channel.send(refusal)
+                except OSError:
+                    pass
+                channel.close()
+                continue
+            channel.max_frame = worker.max_frame
+
+            def report(header, channel=channel):
+                try:
+                    channel.send(header)
+                except OSError:
+                    pass  # the gateway left while the handler loads: the next one is told
+
+            if not loaded:
+                try:
+                    worker.init_context = worker.load(report)
+                except Stopped:
+                    raise
+                except BaseException as error:  # the worker cannot serve
+                    report(worker.fatal(error))
+                    return EXIT_INIT_FAILED
+                loaded = True
+
+            if not inspect.iscoroutinefunction(worker.handler) and worker.concurrency == 1:
+                server = BlockingServer(worker, channel, control)
+                try:
+                    status = server.serve(worker.init_context)
+                except OSError:
+                    status = EXIT_OK  # the gateway is gone, in the middle of a frame
+                finally:
+                    channel.close()
+                if status == EXIT_INIT_FAILED:
+                    return status
+                if server.stopped:
+                    return EXIT_OK
+                continue
+            # an event loop for the life of the worker: what init_context
+            # made on it serves every connection
+            return asyncio.run(_serve_listening_async(listener, worker, connection, channel.buffered()))
+    except Stopped:
+        pass
+    return EXIT_OK
+
+
+async def _serve_listening_async(listener, worker, connection, ahead):
+    loop = asyncio.get_running_loop()
+    stopping = loop.create_future()
+
+    def stop():
+        if not stopping.done():
+            stopping.set_result(None)
+
+    loop.add_signal_handler(signal.SIGTERM, stop)
+    loop.add_signal_handler(signal.SIGINT, stop)
+    listener.setblocking(False)
+    greeted = True
+    while True:
+        reader, writer = await asyncio.open_connection(sock=connection, limit=worker.max_frame)
+        if ahead:
+            reader.feed_data(ahead)
+            ahead = b""
+        server = AsyncServer(worker)
+        try:
+            status = await server.serve(reader, writer, worker.init_context, greeted=greeted, stopping=stopping)
+        finally:
+            server.abandon()
+            writer.close()
+        if status == EXIT_INIT_FAILED:
+            return status
+        if stopping.done() or server.stopped:
+            return EXIT_OK
+        accepting = asyncio.ensure_future(loop.sock_accept(listener))
+        await asyncio.wait({accepting, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        if not accepting.done():
+            accepting.cancel()
+            return EXIT_OK
+        connection, _ = accepting.result()
+        greeted = False
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="dhserverless.worker", description=__doc__.splitlines()[0])
     parser.add_argument("--handler", required=True, help="module:function")
     parser.add_argument("--fd", type=int, default=3, help="file descriptor of the connection to the gateway")
+    parser.add_argument(
+        "--listen",
+        metavar="ADDRESS",
+        help="unix:///path or tcp://host:port to listen on for the gateway, in place of --fd: "
+        "for a worker that the gateway does not start",
+    )
     parser.add_argument("--worker-id", type=int, default=0)
     parser.add_argument("--concurrency", type=int, default=1, help="events handled at the same time")
     arguments = parser.parse_args(argv)
 
-    # the gateway decides when the worker stops: an interrupt of the terminal's
-    # process group must not kill it before in-flight events are answered
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
     # the home directory holds the handler, as the current directory does
     if "" not in sys.path:
         sys.path.insert(0, "")
+    if arguments.listen:
+        try:
+            listener, path = open_listener(arguments.listen)
+        except (ValueError, OSError) as error:
+            sys.stderr.write("dhserverless.worker: cannot listen on %s: %s\n" % (arguments.listen, error))
+            leave(EXIT_PROTOCOL)
+        Logger(worker_id="0").info("Worker listening on %s", arguments.listen)
+        try:
+            status = serve_listening(listener, arguments.handler, arguments.concurrency)
+        finally:
+            listener.close()
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        leave(status)
+
+    # the gateway decides when the worker stops: an interrupt of the terminal's
+    # process group must not kill it before in-flight events are answered
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     connection = socket.socket(fileno=arguments.fd)
     status = serve(connection, arguments.handler, arguments.worker_id, arguments.concurrency)
     leave(status)
