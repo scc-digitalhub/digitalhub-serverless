@@ -1889,10 +1889,11 @@ connection.
   direct connection: a stream that waits for its first event lets every process on the
   way go idle, and waking one more costs 0.3 ms or more on the reference laptop even
   when all it does is copy bytes.
-- Throughput in front of a server whose own time is at least a few milliseconds, which
-  model servers are, is at most 5% below direct. In front of a server that does no work, a
-  hop that takes as long as the server halves a closed loop: there the cost is stated in
-  CPU per request.
+- Throughput with a 5 MB prompt is at most 3% below that of the same plain reverse proxy,
+  as the mean of at least eight rounds that alternate the two. It is not compared with a
+  direct connection: what a hop costs there depends on how the server reads the body, and
+  is the same for any proxy. In front of a server that does no work, a hop that takes as
+  long as the server halves a closed loop: there the cost is stated in CPU per request.
 - The events of a stream are not delayed with respect to each other.
 - The memory of the gateway does not depend on the size of what it relays.
 

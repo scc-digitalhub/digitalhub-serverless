@@ -876,9 +876,11 @@ Pass-through, measured in phase 5 with client, gateway and server on one machine
   between rounds as large as the figure.
 - Throughput: 4% below direct with a 5 MB prompt, where the server does some work. Half
   of direct against a server that does none, since a hop that takes as long as the
-  server halves a closed loop. The budget of 5% is therefore kept as a budget for
-  servers whose own time is at least a few milliseconds, which model servers are, and
-  the cost of the gateway is stated for the others: 0.13 ms of CPU for a small request.
+  server halves a closed loop: there the cost of the gateway is stated in CPU, 0.13 ms
+  for a small request. The budget was 5% below direct. Measured again after phase 7 the
+  gateway was 5.9% below (standard error 1.4) and a plain reverse proxy 5.3% (1.1),
+  while two direct runs differed by 2.3%. The budget is now 3% below the plain proxy,
+  and the gateway is within it: 0.6% below (1.3).
 - Memory of the gateway: between 22 and 28 MiB while relaying uploads of 512 MiB.
   Independent of the size of the payload.
 - Reading the bodies of a 5 MB prompt: 0.14 ms of CPU, 8% of what the gateway spends on

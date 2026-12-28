@@ -391,9 +391,8 @@ Pass-through, against the server reached directly:
   more and 0.06 ms of CPU, with the heads of the frames read to count them.
 - The 5 MB prompt and the first event of a stream measured higher than in phase 5
   (+0.61 against +0.27 ms, +0.80 against +0.58 ms), with the direct figures unchanged.
-  The relay of bodies and of streams was not changed between the two phases. The
-  difference was not investigated: it is reported as measured, and a second run would
-  say whether it is the variation between runs.
+  The relay of bodies and of streams was not changed between the two phases. Both were
+  looked into afterwards: see the two sections that follow.
 - The last two rows were taken a few minutes after the others, in the same session, and
   added to the files.
 
@@ -428,6 +427,42 @@ difference is the mean over the rounds, with its standard error.
 - On busy connections the gateway is faster than the plain proxy. The likely reason is
   that the proxy allocates a buffer for each body, where the gateway reuses them; it was
   not tested. The proxy is a control for the streams, not a target to match.
+
+## The throughput of a 5 MB prompt
+
+`openai-chat-image-5m` was then measured in eight rounds of 5 s, with the targets in an
+order that changed every round, and the direct connection twice in each round to see
+what two equal runs differ by: [direct](results/image-5m-direct-darwin-arm64.json) (the
+first eight entries are the first run of each round, the last eight the second),
+[proxy](results/image-5m-proxy-darwin-arm64.json) and
+[gateway](results/image-5m-gateway-darwin-arm64.json). Mean over the rounds, with its
+standard error:
+
+| | Throughput |
+|---|---|
+| Direct | 598 req/s, p50 6.60 ms |
+| Plain proxy | 566 req/s, p50 6.93 ms |
+| Gateway | 563 req/s, p50 6.95 ms |
+| Gateway against direct | −5.9 ± 1.4% |
+| Plain proxy against direct | −5.3 ± 1.1% |
+| Gateway against plain proxy | −0.6 ± 1.3% |
+| Second direct run against the first | −2.3 ± 0.7% |
+
+- **The loss is that of any proxy.** The gateway is within the 3% below the plain proxy
+  that the design allows. A limit much tighter than that could not be checked: the
+  standard error of eight rounds is 1.3%.
+- **The older limit, 5% below direct, could not be decided here.** Two equal runs differ
+  by almost half of it.
+- **Nothing in the relay of the body stands out.** In a separate probe, not part of this
+  command, which changed target every second, a process that only copies bytes was
+  3.4 ± 0.4% below direct, the plain proxy 3.3 ± 0.7% and the gateway 3.0 ± 0.4%. Not
+  reading the bodies (`observe: route`) and copying them in pieces of 256 KB in place of
+  32 KB made no difference to the throughput.
+- **What a hop costs against direct depends on how the server reads.** The mock server
+  parses the prompt while it arrives, which hides most of the time the body takes. In
+  the same probe, a server that read the whole body and then waited 5 ms lost 19 ± 3%
+  behind the gateway, 18 ± 5% behind the process that copies bytes and 22 ± 2% behind
+  the plain proxy.
 
 ## Not covered
 

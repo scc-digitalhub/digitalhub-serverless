@@ -1,0 +1,124 @@
+{
+  "target": "proxy",
+  "label": "image-5m-proxy-darwin-arm64",
+  "started": "2026-12-28T20:50:51Z",
+  "machine": {
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 14,
+    "go": "go1.27.1"
+  },
+  "settings": {
+    "duration": "5s",
+    "warmup": "1s",
+    "log_level": "info",
+    "model_mb": 500,
+    "job_runs": 3
+  },
+  "scenarios": [
+    {
+      "name": "openai-chat-image-5m",
+      "description": "openai pass-through: chat completion whose prompt carries a 5 MB inline image, not streamed",
+      "concurrency": 4,
+      "body_bytes": 5243049,
+      "requests": 2909,
+      "requests_per_sec": 581.8,
+      "p50_ms": 6.769,
+      "p90_ms": 7.295,
+      "p99_ms": 9.668,
+      "max_ms": 19.893,
+      "cpu_ms_per_request": 1.674
+    },
+    {
+      "name": "openai-chat-image-5m",
+      "description": "openai pass-through: chat completion whose prompt carries a 5 MB inline image, not streamed",
+      "concurrency": 4,
+      "body_bytes": 5243049,
+      "requests": 2856,
+      "requests_per_sec": 571.2,
+      "p50_ms": 6.952,
+      "p90_ms": 7.538,
+      "p99_ms": 8.183,
+      "max_ms": 9.877,
+      "cpu_ms_per_request": 1.74
+    },
+    {
+      "name": "openai-chat-image-5m",
+      "description": "openai pass-through: chat completion whose prompt carries a 5 MB inline image, not streamed",
+      "concurrency": 4,
+      "body_bytes": 5243049,
+      "requests": 2868,
+      "requests_per_sec": 573.6,
+      "p50_ms": 6.914,
+      "p90_ms": 7.513,
+      "p99_ms": 8.176,
+      "max_ms": 9.569,
+      "cpu_ms_per_request": 1.736
+    },
+    {
+      "name": "openai-chat-image-5m",
+      "description": "openai pass-through: chat completion whose prompt carries a 5 MB inline image, not streamed",
+      "concurrency": 4,
+      "body_bytes": 5243049,
+      "requests": 2731,
+      "requests_per_sec": 546.2,
+      "p50_ms": 7.256,
+      "p90_ms": 7.787,
+      "p99_ms": 9.008,
+      "max_ms": 16.45,
+      "cpu_ms_per_request": 1.765
+    },
+    {
+      "name": "openai-chat-image-5m",
+      "description": "openai pass-through: chat completion whose prompt carries a 5 MB inline image, not streamed",
+      "concurrency": 4,
+      "body_bytes": 5243049,
+      "requests": 2861,
+      "requests_per_sec": 572.2,
+      "p50_ms": 6.913,
+      "p90_ms": 7.488,
+      "p99_ms": 8.794,
+      "max_ms": 11.834,
+      "cpu_ms_per_request": 1.692
+    },
+    {
+      "name": "openai-chat-image-5m",
+      "description": "openai pass-through: chat completion whose prompt carries a 5 MB inline image, not streamed",
+      "concurrency": 4,
+      "body_bytes": 5243049,
+      "requests": 2783,
+      "requests_per_sec": 556.6,
+      "p50_ms": 7.13,
+      "p90_ms": 7.757,
+      "p99_ms": 8.929,
+      "max_ms": 11.115,
+      "cpu_ms_per_request": 1.757
+    },
+    {
+      "name": "openai-chat-image-5m",
+      "description": "openai pass-through: chat completion whose prompt carries a 5 MB inline image, not streamed",
+      "concurrency": 4,
+      "body_bytes": 5243049,
+      "requests": 2752,
+      "requests_per_sec": 550.4,
+      "p50_ms": 7.178,
+      "p90_ms": 7.758,
+      "p99_ms": 9.003,
+      "max_ms": 16.026,
+      "cpu_ms_per_request": 1.766
+    },
+    {
+      "name": "openai-chat-image-5m",
+      "description": "openai pass-through: chat completion whose prompt carries a 5 MB inline image, not streamed",
+      "concurrency": 4,
+      "body_bytes": 5243049,
+      "requests": 2880,
+      "requests_per_sec": 576,
+      "p50_ms": 6.865,
+      "p90_ms": 7.497,
+      "p99_ms": 8.362,
+      "max_ms": 10.392,
+      "cpu_ms_per_request": 1.712
+    }
+  ]
+}
