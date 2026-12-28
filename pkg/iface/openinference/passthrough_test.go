@@ -178,7 +178,7 @@ func passThroughWith(t *testing.T, server *modelServer, attributes string, optio
 		t.Fatal(err)
 	}
 	calls := &counted{Pipeline: gateway}
-	relayed, err := NewPassThrough(Options{Configuration: configuration, Workload: server, Pipeline: calls})
+	relayed, err := NewPassThrough(PassThroughOptions{Configuration: configuration, HTTP: server, GRPC: server, Pipeline: calls})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -880,7 +880,7 @@ func TestTheInterfaceMustFitTheModelServer(t *testing.T) {
 		{&modelServer{withoutGRPC: true, transport: &http.Transport{}, rest: "127.0.0.1:1"}, ``, "set translate to true"},
 		{&modelServer{withoutHTTP: true}, `"enable_rest": false, "translate": true`, "translate turns gRPC calls into REST requests"},
 	} {
-		_, err := NewPassThrough(Options{Configuration: configuration(c.attributes), Workload: c.server, Pipeline: gateway})
+		_, err := NewPassThrough(PassThroughOptions{Configuration: configuration(c.attributes), HTTP: c.server, GRPC: c.server, Pipeline: gateway})
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: got %v, want %q", c.attributes, err, c.want)
 		}

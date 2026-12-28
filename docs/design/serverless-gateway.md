@@ -2433,7 +2433,16 @@ commands and the life of a run, `interfaces.go`, `workloads.go`):
   default `queueTimeout` it asks for; and the protocol whose readiness check a server
   behind it is held to. `main.go` and `workloads.go` no longer branch on the kind of
   an interface; `main.go` asks only whether the configuration is a job. To add a kind:
-  its package, one entry in the table, its part of the schema.
+  its package, one entry in the table, its part of the schema, its name among the
+  constants of `pkg/config`, and the least configuration of it in the test that holds
+  the table and the schema together, which fails until it is there.
+- **What is known of a kind outside the table** is one thing: `pkg/config` applies
+  `DH_HTTP_PORT` to the interfaces of kind `http`. It does so to the configuration as
+  read, before the schema is asked, so that the value is validated with the rest. The
+  bound of a body that becomes an event, which `pkg/config` also held, is now the
+  check of `http` in the table: it asks whether the workload takes events, not which
+  kind it is. `config.Parse` alone no longer applies it; the gateway does, in
+  `validate` and at the start, with the message and the path it had.
 - **`job` has no `start`**, and its description says why: it is not started and
   stopped next to others, the gateway runs it and ends with it. `rtsp` and `mjpeg` are
   marked as reading a source. Sinks are chosen where they were, by the code the two
@@ -2446,30 +2455,47 @@ commands and the life of a run, `interfaces.go`, `workloads.go`):
   `http` in front of any server and the check then says that `workload.http` is
   missing. Each interface is started on the path its description picks from the
   abilities; the upstream objects are taken from the started workload once, in one
-  place, and a workload that lacks what its configuration promises is reported as a
-  fault of the gateway.
+  place, and handed to every interface that relays, `openinference` included. A
+  workload that lacks what its configuration promises, an upstream or the taking of
+  tensors, is reported there as a fault of the gateway: without that, a model that did
+  not take tensors would be served through events and nothing would say so.
 - **The schema and the table** are held together by
   `TestTheSchemaAndTheTableAgreeOnEveryPair`: for each of the 40 pairs, the least
   configuration the schema could take is validated, and the answer compared with
   `serves`. Another test checks that both name the same kinds. Making `openai` serve a
   function in the table fails the first.
-- **Defaults.** `queueTimeoutOf` is the longest wait an interface of the configuration
-  asks for, 10 s when none does; `readinessOf` is the protocol of the first kind, in
-  the order of the table, that names one and is in the configuration. `openinference`
-  comes before `openai` there, which keeps what the code did.
+- **Defaults.** A kind may ask for a `queueTimeout` longer or shorter than the 10 s
+  of the gateway. The workload has one queue for all its interfaces, so
+  `queueTimeoutOf` is the longest of their waits, each being what its kind asks for
+  and 10 s for a kind that asks for nothing: a kind that asks for 5 s gets them when
+  no other interface asks for more. `readinessOf` is the protocol of the first kind,
+  in the order of the table, that names one and is in the configuration.
+  `openinference` comes before `openai` there, which keeps what the code did.
 - **The reporter** has four things a workload can say: the state of a gate, whether it
   has been started, that it exited and is not started again, and that it does not come
   back. All three ways of starting use it.
 
-What changed in behaviour, and it is small: a gate is no longer set once the gateway is
-stopping, whatever way the workload was started. A server already did this for all its
-gates and the workers for all but one; a model loaded into the gateway did not.
+What changed in behaviour, and it is small:
+
+- A gate of the workload is no longer set once the gateway is stopping, whatever way
+  the workload was started. A server already did this for all its gates and the
+  workers for all but one; a model loaded into the gateway did not. The gates the
+  gateway sets itself are not concerned: a SIGTERM while a model loads does not end
+  the load, and `interfaces.listening` still passes after it, with the gate of the
+  model left at "loading the model". The gateway drains at once then.
+- A configuration with two mistakes may have the other one reported first. The bound
+  of an event's body is checked with the interfaces, after the workload and after the
+  names of the interfaces, where it used to come before them. Which configurations
+  are valid has not changed.
 
 How it was checked, beyond the suites: a gateway built from the commit before and one
 built after were asked to `validate` 573 configurations, each workload against each
 interface with varied attributes and the files of the repository. They gave the same
 exit code and the same text for all but one, where the schema library lists three
-unknown properties in an order that changes from run to run of the same binary.
+unknown properties in an order that changes from run to run of the same binary. After
+the review of the phase the same was done with 693: the exit codes are the same for
+all, and the text for 667. The other 26 have two mistakes each, one of them the bound
+of a body, and now report the other.
 
 Not done: the two switches over the kinds of workload that remain, in `checkWorkload`
 and in what starts a service, are not a table. There are three ways to start five kinds,

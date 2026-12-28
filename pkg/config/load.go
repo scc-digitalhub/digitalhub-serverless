@@ -30,7 +30,10 @@ const (
 	DefaultHTTPPort      = 8080
 	DefaultMaxBodySize   = 4 << 20
 	// MaxEventBodySize is the largest body an event can carry to a worker: a
-	// frame of the worker protocol, less the room of its header.
+	// frame of the worker protocol, less the room of its header. The gateway
+	// holds the maxBodySize of an http interface to it when the workload
+	// takes events; Parse does not, since it does not say what a workload
+	// can do.
 	MaxEventBodySize = (64 - 1) << 20
 )
 
@@ -234,22 +237,6 @@ func (c *Config) applyDefaults() error {
 			return fmt.Errorf("invalid configuration:\n  at /interfaces/%d: the name %q is used by another interface", index, iface.Name)
 		}
 		names[iface.Name] = true
-		// an http body reaches a worker as one frame
-		eventPath := c.Workload.Kind == KindPython || c.Workload.Kind == KindWorker
-		if iface.Kind == InterfaceHTTP && eventPath {
-			var attributes HTTPInterface
-			if err := iface.Decode(&attributes); err != nil {
-				return fmt.Errorf("invalid configuration:\n  at /interfaces/%d: %w", index, err)
-			}
-			if attributes.MaxBodySize != nil && *attributes.MaxBodySize <= 0 {
-				return fmt.Errorf("invalid configuration:\n  at /interfaces/%d/maxBodySize: a request body is read into memory to become an event, so it needs a limit: at least 1, at most %d (63Mi)",
-					index, MaxEventBodySize)
-			}
-			if attributes.MaxBodySize != nil && *attributes.MaxBodySize > MaxEventBodySize {
-				return fmt.Errorf("invalid configuration:\n  at /interfaces/%d/maxBodySize: %d bytes is more than a worker can be sent, at most %d (63Mi)",
-					index, *attributes.MaxBodySize, MaxEventBodySize)
-			}
-		}
 	}
 	return nil
 }

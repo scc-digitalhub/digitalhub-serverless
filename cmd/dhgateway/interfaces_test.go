@@ -4,14 +4,21 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/config"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/obs"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/workload/server"
 )
 
@@ -87,6 +94,10 @@ func TestTheSchemaAndTheTableNameTheSameKinds(t *testing.T) {
 		// a job is run, the others are started
 		if (kind.start == nil) != (kind.name == config.InterfaceJob) {
 			t.Errorf("The kind %s: start is %v", kind.name, kind.start != nil)
+		}
+		// two kinds read a source, and nothing listens for them
+		if reads := kind.name == config.InterfaceRTSP || kind.name == config.InterfaceMJPEG; kind.reads != reads {
+			t.Errorf("The kind %s is said to read a source: %v", kind.name, kind.reads)
 		}
 	}
 	if !slices.Equal(sorted(described), sorted(interfaces)) {
@@ -208,5 +219,169 @@ func TestWhatAnInterfaceAsksOfTheGateway(t *testing.T) {
 		if got := serverOptions(cfg, nil).Protocol; got != c.readiness {
 			t.Errorf("%s: the options of the server have %q", name, got)
 		}
+	}
+}
+
+func TestTheBodyOfAnEventIsBounded(t *testing.T) {
+	// A body that becomes an event is read into memory and sent to a worker
+	// in one frame. What matters is that the workload takes events, not
+	// which kind it is; a body that is relayed has no such bound.
+	for name, c := range map[string]struct{ workload, size, want string }{
+		"a function, what a frame holds": {leastWorkloads[config.KindPython], `"63Mi"`, ""},
+		"a function, the default":        {leastWorkloads[config.KindPython], ``, ""},
+		"a function, too much":           {leastWorkloads[config.KindPython], `"200Mi"`, "209715200 bytes is more than a worker can be sent, at most 66060288 (63Mi)"},
+		"a function, no limit":           {leastWorkloads[config.KindPython], `0`, "a request body is read into memory to become an event, so it needs a limit: at least 1, at most 66060288 (63Mi)"},
+		"a worker, too much":             {leastWorkloads[config.KindWorker], `"200Mi"`, "209715200 bytes is more than a worker can be sent, at most 66060288 (63Mi)"},
+		"a worker, no limit":             {leastWorkloads[config.KindWorker], `0`, "a request body is read into memory to become an event, so it needs a limit"},
+		"a server, any size":             {leastWorkloads[config.KindServer], `"200Mi"`, ""},
+		"a server, no limit":             {leastWorkloads[config.KindServer], `0`, ""},
+	} {
+		// another interface first: the message names the one at fault
+		limited := `{"kind": "http"}`
+		if c.size != "" {
+			limited = `{"kind": "http", "maxBodySize": ` + c.size + `}`
+		}
+		document := `{"version": 1, "workload": ` + c.workload + `, "interfaces": [{"kind": "http", "name": "other", "port": 8090}, ` + limited + `]}`
+		cfg, err := config.Parse([]byte(document), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		err = supported(cfg)
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: %v", name, err)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), "invalid configuration:\n  at /interfaces/1/maxBodySize: "+c.want)):
+			t.Errorf("%s: the check says %v", name, err)
+		}
+	}
+}
+
+func TestAKindMayAskForAShorterWaitThanTheDefault(t *testing.T) {
+	// as if http asked for five seconds
+	for index := range interfaceKinds {
+		if interfaceKinds[index].name == config.InterfaceHTTP {
+			interfaceKinds[index].queueTimeout = 5 * time.Second
+			defer func() { interfaceKinds[index].queueTimeout = 0 }()
+		}
+	}
+	for interfaces, want := range map[string]time.Duration{
+		`{"kind": "http"}`: 5 * time.Second,
+		`{"kind": "http"}, {"kind": "http", "name": "other", "port": 8090}`: 5 * time.Second,
+		// the workload has one queue: an interface that asks for nothing has the default, and the longest wait is the wait
+		`{"kind": "http"}, {"kind": "extproc", "port": 5051}`: 10 * time.Second,
+		`{"kind": "extproc", "port": 5051}, {"kind": "http"}`: 10 * time.Second,
+		`{"kind": "http"}, {"kind": "openinference"}`:         60 * time.Second,
+		`{"kind": "openinference"}, {"kind": "extproc"}`:      60 * time.Second,
+		`{"kind": "extproc"}`:                                 10 * time.Second,
+	} {
+		cfg, err := config.Parse([]byte(`{"version": 1, "workload": `+leastWorkloads[config.KindServer]+`, "interfaces": [`+interfaces+`]}`), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", interfaces, err)
+		}
+		if got := queueTimeoutOf(cfg); got != want {
+			t.Errorf("%s: a call waits %s for capacity, not %s", interfaces, got, want)
+		}
+	}
+}
+
+// bare is a workload that is nothing but a workload.
+type bare struct{}
+
+func (bare) Invoke(context.Context, *core.Event) (*core.Response, error) {
+	return nil, core.ErrUnsupported
+}
+func (bare) Ready(context.Context) error { return nil }
+func (bare) Close(context.Context) error { return nil }
+
+// upstreams is a workload that has both upstreams of a server.
+type upstreams struct{ bare }
+
+func (upstreams) Transport() http.RoundTripper { return http.DefaultTransport }
+func (upstreams) BaseURL() *url.URL            { return &url.URL{Scheme: "http", Host: "127.0.0.1:9000"} }
+func (upstreams) Conn() *grpc.ClientConn       { return nil }
+
+// typed is a workload that takes tensors.
+type typed struct{ bare }
+
+func (typed) Infer(context.Context, *core.InferRequest) (*core.InferResponse, error) {
+	return nil, core.ErrUnsupported
+}
+
+func TestAnInterfaceIsStartedWithWhatTheWorkloadIsSaidToHave(t *testing.T) {
+	parse := func(workload string) *config.Config {
+		cfg, err := config.Parse([]byte(`{"version": 1, "workload": `+workload+`, "interfaces": [{"kind": "openinference"}]}`), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	// A workload that lacks what its configuration says it has is a fault
+	// of the gateway: it is said, and no interface is started on a path the
+	// configuration did not ask for.
+	for name, c := range map[string]struct {
+		workload string
+		started  core.Workload
+		want     string
+	}{
+		"no HTTP upstream":       {`{"kind": "server", "http": "http://127.0.0.1:9000"}`, bare{}, "a server workload has no HTTP upstream"},
+		"no gRPC upstream":       {`{"kind": "server", "grpc": "127.0.0.1:9001"}`, bare{}, "a server workload has no gRPC upstream"},
+		"no tensors":             {leastWorkloads[config.KindTVM], bare{}, "a tvm workload does not take tensors"},
+		"a function":             {leastWorkloads[config.KindPython], bare{}, ""},
+		"a server with both":     {leastWorkloads[config.KindServer], upstreams{}, ""},
+		"a model in the gateway": {leastWorkloads[config.KindTVM], typed{}, ""},
+	} {
+		_, err := newBacking(parse(c.workload), c.started, nil, 1, nil)
+		if (c.want == "") != (err == nil) || (err != nil && err.Error() != c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// only what the configuration names is handed on
+	with, err := newBacking(parse(`{"kind": "server", "http": "http://127.0.0.1:9000"}`), upstreams{}, nil, 3, nil)
+	if err != nil || with.http == nil || with.grpc != nil || with.lanes != 3 || with.platform != config.KindServer || !with.can.relays {
+		t.Errorf("A server with an HTTP address only is given %+v, %v", with, err)
+	}
+}
+
+func TestAWorkloadReportsNothingOnceTheGatewayIsStopping(t *testing.T) {
+	state := func(gates *obs.Gates, name string) obs.GateState {
+		for _, gate := range gates.Status().Gates {
+			if gate.Name == name {
+				return gate.State
+			}
+		}
+		t.Fatalf("no gate %s", name)
+		return ""
+	}
+	gates := obs.NewGates(nil)
+	ctx, stop := context.WithCancel(context.Background())
+	fatal := make(chan int, 1)
+	report := reporter{ctx: ctx, gates: gates, fatal: fatal}
+
+	report.gate(obs.GateInitialized, obs.GatePending, "loading")
+	if got := state(gates, obs.GateInitialized); got != obs.GatePending {
+		t.Errorf("While the gateway runs, the gate is %s", got)
+	}
+	if report.started() {
+		t.Error("The workload is said to have been started")
+	}
+
+	// A workload that leaves while the gateway stops has not failed: what
+	// it says of its gates from then on is not taken.
+	stop()
+	report.gate(obs.GateInitialized, obs.GateFailed, "the worker exited")
+	report.gate(obs.GateStarted, obs.GatePassed, "")
+	if state(gates, obs.GateInitialized) != obs.GatePending || state(gates, obs.GateStarted) != obs.GateWaiting {
+		t.Errorf("Gates were set while the gateway was stopping: %+v", gates.Status().Gates)
+	}
+
+	// that it exited is still heard, once, and without waiting for a reader
+	report.exited(3)
+	report.exited(4)
+	if code := <-fatal; code != 3 || len(fatal) != 0 {
+		t.Errorf("The exit code is %d, with %d more waiting", code, len(fatal))
+	}
+	report.lost("the worker does not come back")
+	if gates.Live() {
+		t.Error("A workload that does not come back leaves the gateway live")
 	}
 }

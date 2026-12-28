@@ -108,13 +108,23 @@ func newBacking(cfg *config.Config, workload core.Workload, gateway *pipeline.Ga
 		}
 		with.grpc = upstream
 	}
+	if with.can.tensors {
+		// An interface that serves tensors asks the workload it is given
+		// for them, call by call, and makes an event of a call when the
+		// workload does not take them: that must not be how a workload
+		// that is said to take tensors is served.
+		if _, has := workload.(core.TensorInvoker); !has {
+			return with, fmt.Errorf("a %s workload does not take tensors", cfg.Workload.Kind)
+		}
+	}
 	return with, nil
 }
 
 // interfaceKind describes one kind of interface: which workloads it can be
 // put in front of, what is checked of its attributes, how it is started, and
-// what it asks of the rest of the gateway. Everything the gateway knows of a
-// kind outside the package of the kind is here.
+// what it asks of the rest of the gateway. What the gateway knows of a kind
+// outside the package of the kind is here, with the exceptions that
+// interfaceKinds lists.
 type interfaceKind struct {
 	name string
 	// serves reports whether the kind can be put in front of a workload that
@@ -135,8 +145,10 @@ type interfaceKind struct {
 	// nothing listens.
 	reads bool
 	// queueTimeout is how long a call waits for capacity where an interface
-	// of this kind is, when the configuration does not say. Zero is the
-	// default of the gateway.
+	// of this kind is, when the configuration does not say: longer or
+	// shorter than the default of the gateway, which zero stands for. The
+	// workload has one queue for all its interfaces: with several, the
+	// longest of their waits is the wait (queueTimeoutOf).
 	queueTimeout time.Duration
 	// readiness is the protocol whose own check a server behind this kind is
 	// held to, when the configuration names no check. Empty for none.
@@ -148,7 +160,15 @@ type interfaceKind struct {
 const defaultQueueTimeout = 10 * time.Second
 
 // interfaceKinds is every kind of interface this gateway is built with, in
-// one place. A kind is added here, in the schema, and nowhere else.
+// one place. A kind is added here and in the schema. Besides those two it
+// has its name among the constants of pkg/config, and the least
+// configuration of it in the test that holds this table and the schema
+// together, which fails until it is there.
+//
+// One thing about a kind is known elsewhere: pkg/config applies DH_HTTP_PORT
+// to the interfaces of kind http. It does so to the configuration as it was
+// read, before the schema is asked, so that the value is validated with the
+// rest; nothing here has run by then.
 //
 // The order matters in one respect: when interfaces of several kinds that
 // name a readiness check are in front of one server, the kind that comes
@@ -161,7 +181,7 @@ var interfaceKinds = []interfaceKind{
 	{
 		name:   config.InterfaceHTTP,
 		serves: func(can abilities) bool { return can.events || can.relays },
-		check:  checkHTTP,
+		check:  checkEvents,
 		start:  startHTTP,
 	},
 	{
@@ -236,22 +256,42 @@ func checkInterfaces(cfg *config.Config) error {
 		case kind.check != nil:
 			err = kind.check(iface, can)
 		}
-		if err != nil {
+		var located *attributeError
+		switch {
+		case errors.As(err, &located):
+			return fmt.Errorf("invalid configuration:\n  at /interfaces/%d/%s: %v", index, located.attribute, located.err)
+		case err != nil:
 			return fmt.Errorf("invalid configuration:\n  at /interfaces/%d: %v", index, err)
 		}
 	}
 	return nil
 }
 
+// attributeError is what a check finds wrong with one attribute of an
+// interface: the message says where, as the messages of the schema do.
+type attributeError struct {
+	attribute string
+	err       error
+}
+
+func (e *attributeError) Error() string { return e.attribute + ": " + e.err.Error() }
+
 // queueTimeoutOf is how long a call waits for capacity when the
-// configuration does not say: the longest wait an interface of the
-// configuration asks for.
+// configuration does not say: the longest of the waits of its interfaces,
+// each of which is what its kind asks for, and the default of the gateway
+// for a kind that asks for nothing. A kind may ask for less than the
+// default, and gets it when no other interface asks for more.
 func queueTimeoutOf(cfg *config.Config) time.Duration {
-	timeout := defaultQueueTimeout
+	var timeout time.Duration
 	for _, iface := range cfg.Interfaces {
-		if kind, known := interfaceKindOf(iface.Kind); known {
-			timeout = max(timeout, kind.queueTimeout)
+		wait := defaultQueueTimeout
+		if kind, known := interfaceKindOf(iface.Kind); known && kind.queueTimeout > 0 {
+			wait = kind.queueTimeout
 		}
+		timeout = max(timeout, wait)
+	}
+	if timeout == 0 {
+		return defaultQueueTimeout
 	}
 	return timeout
 }
@@ -312,6 +352,27 @@ func listening[S interface {
 func checkHTTP(iface config.Interface, can abilities) error {
 	if can.relays && !can.http {
 		return fmt.Errorf("the %s interface relays HTTP to the workload, which has no workload.http", iface.Kind)
+	}
+	return nil
+}
+
+// checkEvents is the check of the http kind: that of checkHTTP, and the
+// bounds of a body that becomes an event. A body that is relayed has none.
+func checkEvents(iface config.Interface, can abilities) error {
+	if !can.events {
+		return checkHTTP(iface, can)
+	}
+	var attributes config.HTTPInterface
+	if err := iface.Decode(&attributes); err != nil {
+		return err
+	}
+	switch limit := attributes.MaxBodySize; {
+	case limit == nil:
+	case *limit <= 0:
+		return &attributeError{"maxBodySize", fmt.Errorf("a request body is read into memory to become an event, so it needs a limit: at least 1, at most %d (63Mi)",
+			config.MaxEventBodySize)}
+	case *limit > config.MaxEventBodySize:
+		return &attributeError{"maxBodySize", fmt.Errorf("%d bytes is more than a worker can be sent, at most %d (63Mi)", *limit, config.MaxEventBodySize)}
 	}
 	return nil
 }
@@ -391,10 +452,6 @@ func startOpenInference(iface config.Interface, with backing) (service, string, 
 		return nil, "", invalid(err)
 	}
 	configuration.Name = iface.Name
-	options := openinference.Options{
-		Configuration: configuration, Workload: with.workload, Pipeline: with.pipeline,
-		Platform: with.platform, Logger: with.logger,
-	}
 	var made interface {
 		service
 		Start() error
@@ -403,9 +460,16 @@ func startOpenInference(iface config.Interface, with backing) (service, string, 
 	}
 	if with.can.relays {
 		// in front of a server the protocol is relayed, not served
-		made, err = openinference.NewPassThrough(options)
+		made, err = openinference.NewPassThrough(openinference.PassThroughOptions{
+			Configuration: configuration, HTTP: with.http, GRPC: with.grpc, Pipeline: with.pipeline, Logger: with.logger,
+		})
 	} else {
-		made, err = openinference.New(options)
+		// the workload is asked for what it knows of its model, and takes
+		// tensors when it can: newBacking has seen that it does
+		made, err = openinference.New(openinference.Options{
+			Configuration: configuration, Workload: with.workload, Pipeline: with.pipeline,
+			Platform: with.platform, Logger: with.logger,
+		})
 	}
 	if err != nil {
 		return nil, "", err

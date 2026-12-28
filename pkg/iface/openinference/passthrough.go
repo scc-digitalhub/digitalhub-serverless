@@ -26,6 +26,7 @@ import (
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/relay"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 	pb "github.com/scc-digitalhub/digitalhub-serverless/pkg/proto/inference/v2"
 )
 
@@ -51,9 +52,21 @@ type PassThrough struct {
 	serving      sync.WaitGroup
 }
 
-// NewPassThrough returns an interface that is not listening yet. The
-// workload of opts must serve what the interface is asked to expose.
-func NewPassThrough(opts Options) (*PassThrough, error) {
+// PassThroughOptions configure the interface in front of a server.
+type PassThroughOptions struct {
+	Configuration *Configuration
+	// HTTP and GRPC are the upstreams of the workload, as the other
+	// interfaces that relay are given them. Either is nil when the workload
+	// does not serve it; what the interface is asked to expose must be
+	// there.
+	HTTP     core.HTTPUpstream
+	GRPC     core.GRPCUpstream
+	Pipeline pipeline.Pipeline
+	Logger   *slog.Logger
+}
+
+// NewPassThrough returns an interface that is not listening yet.
+func NewPassThrough(opts PassThroughOptions) (*PassThrough, error) {
 	if opts.Configuration == nil || opts.Pipeline == nil {
 		return nil, fmt.Errorf("openinference interface: a configuration and a pipeline are required")
 	}
@@ -62,9 +75,8 @@ func NewPassThrough(opts Options) (*PassThrough, error) {
 	}
 	configuration := opts.Configuration
 	p := &PassThrough{configuration: configuration, logger: opts.Logger}
-	httpUpstream, _ := opts.Workload.(core.HTTPUpstream)
+	httpUpstream, grpcUpstream := opts.HTTP, opts.GRPC
 	servesHTTP := httpUpstream != nil && httpUpstream.BaseURL() != nil
-	grpcUpstream, _ := opts.Workload.(core.GRPCUpstream)
 	servesGRPC := grpcUpstream != nil && grpcUpstream.Conn() != nil
 
 	if configuration.EnableREST {

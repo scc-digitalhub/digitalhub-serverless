@@ -126,20 +126,6 @@ func TestParseNamesEveryUnknownProperty(t *testing.T) {
 	}
 }
 
-func TestParseCapsTheBodySizeOfEvents(t *testing.T) {
-	config := "version: 1\nworkload: {kind: python, handler: 'h:h'}\ninterfaces: [{kind: http, maxBodySize: SIZE}]\n"
-	if _, err := Parse([]byte(strings.Replace(config, "SIZE", "63Mi", 1)), noEnv); err != nil {
-		t.Errorf("63Mi fits a frame: %v", err)
-	}
-	// too large for a frame, and no limit at all
-	for _, size := range []string{"200Mi", "0"} {
-		_, err := Parse([]byte(strings.Replace(config, "SIZE", size, 1)), noEnv)
-		if err == nil || !strings.Contains(err.Error(), "/interfaces/0/maxBodySize") {
-			t.Errorf("Expected a maxBodySize of %s to be refused for a worker, got: %v", size, err)
-		}
-	}
-}
-
 func TestParseRejectsDuplicateInterfaceNames(t *testing.T) {
 	_, err := Parse([]byte("version: 1\nworkload: {kind: python, handler: 'h:h'}\ninterfaces: [{kind: http}, {kind: http, port: 8081}]\n"), noEnv)
 	if err == nil || !strings.Contains(err.Error(), "used by another interface") {
