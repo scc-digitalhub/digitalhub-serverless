@@ -1046,11 +1046,12 @@ make bench                # benchmarks
 | [pkg/iface/relay](pkg/iface/relay) | the HTTP and gRPC relays of the interfaces in front of a server |
 | [py/dhserverless](py/dhserverless) | the Python worker |
 | [docs/design/serverless-gateway.md](docs/design/serverless-gateway.md), [docs/spec/worker-protocol.md](docs/spec/worker-protocol.md) | the design, and the protocol between gateway and worker |
+| [docs/design/serverless-gateway-plan.md](docs/design/serverless-gateway-plan.md) | the implementation plan, its status, what changed from the earlier processor, known gaps |
 | [test/](test/README.md) | scenarios, the behaviour, conformance, worker conformance, openai and openinference suites, the sidecar test, benchmarks, the cgo image |
 
 The gateway replaced a processor built on Nuclio. Functions written for it keep their
 `handler(context, event)` and `init_context`; what changed for a deployment is listed in
-section 8 of the design document.
+section 3 of the [plan and status](docs/design/serverless-gateway-plan.md) document.
 
 ## Security Policy
 

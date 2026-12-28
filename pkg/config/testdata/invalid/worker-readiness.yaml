@@ -1,0 +1,5 @@
+# A worker says itself when it is ready: it has no checks to configure.
+version: 1
+workload: {kind: worker, command: ["/app/worker"], readiness: {httpGet: /health}}
+interfaces:
+  - {kind: http}

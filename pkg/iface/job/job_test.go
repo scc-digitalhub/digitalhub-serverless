@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
 )
@@ -102,4 +103,65 @@ func TestRunGivesTheTraceToTheWorkload(t *testing.T) {
 	if exitCode != "3" {
 		t.Errorf("Expected the exit code on the span, got %q", exitCode)
 	}
+}
+
+func TestRunContinuesTheTraceItIsStartedIn(t *testing.T) {
+	const (
+		traceID = "0af7651916cd43dd8448eb211c80319c"
+		spanID  = "b7ad6b7169203331"
+		both    = `echo "$TRACEPARENT|${TRACESTATE-unset}" > "$OUT"`
+	)
+	run := func(t *testing.T, parent, state string) (sdktrace.ReadOnlySpan, string) {
+		t.Helper()
+		t.Setenv("TRACEPARENT", parent)
+		t.Setenv("TRACESTATE", state)
+		recorder := tracetest.NewSpanRecorder()
+		previous := otel.GetTracerProvider()
+		otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
+		defer otel.SetTracerProvider(previous)
+		_, out := script(t, Options{Name: "job"}, both)
+		if len(recorder.Ended()) == 0 {
+			return nil, out
+		}
+		return recorder.Ended()[0], out
+	}
+
+	t.Run("a parent", func(t *testing.T) {
+		span, out := run(t, "00-"+traceID+"-"+spanID+"-01", "vendor=1")
+		if span == nil {
+			t.Fatal("Expected a span")
+		}
+		if span.SpanContext().TraceID().String() != traceID || span.Parent().SpanID().String() != spanID {
+			t.Errorf("The job is not in the trace it was started in: %v, parent %v", span.SpanContext(), span.Parent())
+		}
+		if out != "00-"+traceID+"-"+span.SpanContext().SpanID().String()+"-01|vendor=1\n" {
+			t.Errorf("The workload did not get the span of the job: %q", out)
+		}
+	})
+	t.Run("a parent that is not sampled", func(t *testing.T) {
+		span, out := run(t, "00-"+traceID+"-"+spanID+"-00", "")
+		if span != nil || !strings.HasPrefix(out, "00-"+traceID+"-") || !strings.HasSuffix(out, "-00|\n") {
+			t.Errorf("Expected no span, and the decision passed on: %v %q", span, out)
+		}
+	})
+	t.Run("a parent that cannot be read", func(t *testing.T) {
+		span, out := run(t, "nonsense", "vendor=1")
+		if span == nil || span.Parent().IsValid() {
+			t.Fatalf("Expected a trace of its own, got %v", span)
+		}
+		if !strings.Contains(out, span.SpanContext().TraceID().String()) || !strings.HasSuffix(out, "|\n") {
+			t.Errorf("Expected the new trace without the state of the other: %q", out)
+		}
+	})
+	t.Run("telemetry off", func(t *testing.T) {
+		parent := "00-" + traceID + "-" + spanID + "-01"
+		t.Setenv("TRACEPARENT", parent)
+		t.Setenv("TRACESTATE", "vendor=1")
+		previous := otel.GetTracerProvider()
+		otel.SetTracerProvider(noop.NewTracerProvider())
+		defer otel.SetTracerProvider(previous)
+		if _, out := script(t, Options{Name: "job"}, both); out != parent+"|vendor=1\n" {
+			t.Errorf("Expected the parent as it came, got %q", out)
+		}
+	})
 }

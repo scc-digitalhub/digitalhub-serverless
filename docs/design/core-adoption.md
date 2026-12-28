@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 # Proposal for Core: the gateway in front of containers and model servers
 
 Status: proposal, 2026-12-28. Phase 7 of the
-[serverless gateway design](serverless-gateway.md). What it says of Core is read from
+[plan](serverless-gateway-plan.md) of the [serverless gateway](serverless-gateway.md). What it says of Core is read from
 the `main` branch of `digitalhub-core` at commit `e56c923` (2026-12-23), which is past
 release 0.16.0: section 2 lists what was read.
 
@@ -23,7 +23,7 @@ The function runtimes are another change, and the first one. `python`, `openinfe
 `guardrail` and `hydra` are functions, and this repository runs a function under the
 gateway since the switch of phase 4. Core's `main` still writes a Nuclio
 `function.yaml` for all four and starts `/opt/nuclio/processor`. What Core has to
-change for them is section 8 of the design. `tvm+serve` needs nothing: its serving
+change for them is section 3 of the [plan](serverless-gateway-plan.md). `tvm+serve` needs nothing: its serving
 image is built here and starts the gateway itself, from the variables Core sets today.
 
 For a container and for a model server, Core would put `dhgateway` in front of the
@@ -58,7 +58,7 @@ Against an inference of tens of milliseconds to seconds, none of it shows.
 
 | Runtime (task) | What runs in the pod | Interface | Readiness | Fit |
 |---|---|---|---|---|
-| `vllmserve-text`, `-speech`, `-pooling` (`+serve`) | vLLM, OpenAI-compatible HTTP on 8000 | `openai` | `httpGet: /health`, `models: [<served name>, <adapters>]` | **First to adopt** (decision D7 of the design). Everything the engine serves is relayed, `/tokenize`, `/pooling`, `/score` and `/metrics` included |
+| `vllmserve-text`, `-speech`, `-pooling` (`+serve`) | vLLM, OpenAI-compatible HTTP on 8000 | `openai` | `httpGet: /health`, `models: [<served name>, <adapters>]` | **First to adopt** (decision D7 of the plan). Everything the engine serves is relayed, `/tokenize`, `/pooling`, `/score` and `/metrics` included |
 | `sglangserve` (`+serve`) | SGLang, OpenAI-compatible HTTP on 30000 | `openai` | `httpGet: /health`, `models: [<served name>]` | Good: the same shape as vLLM, one command with `--host`, `--port` and `--served-model-name` |
 | `teiserve` (`+serve`) | Text Embeddings Inference, HTTP on 3000 | `openai` | `httpGet: /health` | Good. `/v1/embeddings` is read for its model and its usage; the engine's own `/embed`, `/rerank` and `/predict` are relayed with route-level telemetry. No `models:` unless the engine is seen to list them |
 | `ollamaserve` (`+serve`) | Ollama on 11434, started by a script of Core's that pulls the model and gives it an alias | `openai` | `models: [<alias>:latest]`, and a warm-up request | Good, with two things for Core to settle: the script names the server's port, and the engine lists a model by name and tag (section 4). The engine's own `/api/*` is relayed with route-level telemetry |
@@ -357,7 +357,7 @@ whether the same field should turn both on is Core's to say.
 4. **Ollama**, once the port of its script is settled.
 5. **`container+serve`**, as an option of the run.
 
-This is the order of decision D7 of the design for the OpenAI engines. The function
+This is the order of decision D7 of the plan for the OpenAI engines. The function
 runtimes come before all of it (section 1), and `huggingfaceserve` is not in it.
 
 Each step is done when the checks of section 7 pass on a cluster, with the gateway on

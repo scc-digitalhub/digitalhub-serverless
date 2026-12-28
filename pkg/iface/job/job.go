@@ -29,6 +29,13 @@ import (
 // InputEnvVar names the file that holds the input of the job.
 const InputEnvVar = "DH_JOB_INPUT"
 
+// The trace context of a process, in the W3C format of the HTTP headers. The
+// gateway reads its parent from them and gives the workload its own span.
+const (
+	traceparentEnvVar = "TRACEPARENT"
+	tracestateEnvVar  = "TRACESTATE"
+)
+
 // Options describe a job.
 type Options struct {
 	// Name is the name of the interface.
@@ -71,13 +78,22 @@ func Run(ctx context.Context, opts Options) int {
 	}
 
 	begin := time.Now()
-	spanCtx, span := otel.Tracer(pipeline.ScopeName).Start(ctx, "job",
+	// who started the job may have put it in a trace of its own
+	parent := propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{
+		"traceparent": supervisor.GetEnv(env, traceparentEnvVar), "tracestate": supervisor.GetEnv(env, tracestateEnvVar),
+	})
+	spanCtx, span := otel.Tracer(pipeline.ScopeName).Start(parent, "job",
 		trace.WithSpanKind(trace.SpanKindInternal),
 		trace.WithAttributes(attribute.String("dh.interface", "job"), attribute.String("dh.interface.name", opts.Name)))
 	carrier := propagation.MapCarrier{}
 	propagation.TraceContext{}.Inject(spanCtx, carrier)
 	if traceparent := carrier.Get("traceparent"); traceparent != "" {
-		env = supervisor.SetEnv(env, "TRACEPARENT", traceparent)
+		env = supervisor.SetEnv(env, traceparentEnvVar, traceparent)
+		// the state belongs to the parent: one that came with a parent that
+		// could not be read is not given to the workload next to another
+		if state := carrier.Get("tracestate"); state != supervisor.GetEnv(env, tracestateEnvVar) {
+			env = supervisor.SetEnv(env, tracestateEnvVar, state)
+		}
 	}
 
 	runner := &command.Runner{Argv: opts.Argv, Env: env, Dir: opts.Dir, Timeout: opts.Timeout, Logger: logger}

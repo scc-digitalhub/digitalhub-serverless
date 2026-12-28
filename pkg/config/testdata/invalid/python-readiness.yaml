@@ -1,0 +1,5 @@
+# A Python function is ready when init_context has returned: it has no checks to configure.
+version: 1
+workload: {kind: python, handler: "handler:handler", readiness: {httpGet: /health}}
+interfaces:
+  - {kind: http}

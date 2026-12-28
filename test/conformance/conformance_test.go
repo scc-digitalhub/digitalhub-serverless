@@ -4,7 +4,7 @@
 // Package conformance checks that the gateway is transparent where it
 // relays: the same client is run against a reference server directly and
 // through the gateway, and what it observes must be the same. It is the
-// transparency suite of docs/design/serverless-gateway.md, section 10, and
+// transparency suite of docs/design/serverless-gateway.md, section 8, and
 // runs the dhgateway executable, as a container would.
 package conformance
 

@@ -338,7 +338,7 @@
     },
     "readiness": {
       "type": "object",
-      "description": "Checks that decide the workload.initialized and workload.warm gates.",
+      "description": "Checks of a server, which decide the workload.initialized and workload.warm gates. Other workloads say themselves when they are ready.",
       "properties": {
         "httpGet": {
           "type": "string",
@@ -568,11 +568,11 @@
         "maxInFlight": {
           "type": "integer",
           "minimum": 0,
-          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, what the workers say they take for worker, unlimited otherwise."
+          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency."
         },
         "queueTimeout": {
           "$ref": "#/$defs/duration",
-          "description": "How long a call waits for capacity before it is rejected as busy. Default 10s."
+          "description": "How long a call waits for capacity before it is rejected as busy. Default 10s, or 60s with an openinference interface."
         },
         "timeout": {
           "$ref": "#/$defs/duration",
@@ -585,9 +585,6 @@
         "stallTimeout": {
           "$ref": "#/$defs/duration",
           "description": "How long a worker may take nothing of what the gateway writes to it before it is taken for frozen and given up: restarted, or connected to again. A worker that runs blocking code where it should read, as an async function that blocks its loop does, reads nothing for as long as that code runs. 0 means never. Default 20s."
-        },
-        "readiness": {
-          "$ref": "#/$defs/readiness"
         },
         "prepare": {
           "$ref": "#/$defs/prepare"
@@ -638,11 +635,11 @@
         "maxInFlight": {
           "type": "integer",
           "minimum": 0,
-          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, what the workers say they take for worker, unlimited otherwise."
+          "description": "Calls in flight at the same time. 0 means unlimited. Default: with command, the sum of what the workers say they take; with address, unlimited here, and the worker is still given no more than it says it takes."
         },
         "queueTimeout": {
           "$ref": "#/$defs/duration",
-          "description": "How long a call waits for capacity before it is rejected as busy. Default 10s."
+          "description": "How long a call waits for capacity before it is rejected as busy. Default 10s, or 60s with an openinference interface."
         },
         "timeout": {
           "$ref": "#/$defs/duration",
@@ -655,9 +652,6 @@
         "stallTimeout": {
           "$ref": "#/$defs/duration",
           "description": "How long a worker may take nothing of what the gateway writes to it before it is taken for frozen and given up: restarted, or connected to again. A worker that runs blocking code where it should read, as an async function that blocks its loop does, reads nothing for as long as that code runs. 0 means never. Default 20s."
-        },
-        "readiness": {
-          "$ref": "#/$defs/readiness"
         },
         "prepare": {
           "$ref": "#/$defs/prepare"
@@ -719,11 +713,11 @@
         "maxInFlight": {
           "type": "integer",
           "minimum": 0,
-          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, what the workers say they take for worker, unlimited otherwise."
+          "description": "Calls in flight at the same time. 0 means unlimited. Default 0."
         },
         "queueTimeout": {
           "$ref": "#/$defs/duration",
-          "description": "How long a call waits for capacity before it is rejected as busy. Default 10s."
+          "description": "How long a call waits for capacity before it is rejected as busy. Default 10s, or 60s with an openinference interface."
         },
         "timeout": {
           "$ref": "#/$defs/duration",
@@ -798,7 +792,7 @@
         },
         "modelDir": {
           "type": "string",
-          "description": "Directory of the compiled model. Default: the TVM_MODEL_DIR environment variable."
+          "description": "Directory of the compiled model. Default: the TVM_MODEL_DIR environment variable, else /shared/model."
         },
         "numThreads": {
           "type": "integer",
@@ -813,22 +807,15 @@
         "maxInFlight": {
           "type": "integer",
           "minimum": 0,
-          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers × concurrency for python, what the workers say they take for worker, unlimited otherwise."
+          "description": "Calls in flight at the same time. 0 means unlimited. Default: workers."
         },
         "queueTimeout": {
           "$ref": "#/$defs/duration",
-          "description": "How long a call waits for capacity before it is rejected as busy. Default 10s."
+          "description": "How long a call waits for capacity before it is rejected as busy. Default 60s."
         },
         "timeout": {
           "$ref": "#/$defs/duration",
           "description": "Deadline of each call. 0 means none. Default 0."
-        },
-        "initTimeout": {
-          "$ref": "#/$defs/duration",
-          "description": "Time the workload has to pass its readiness gates at start. 0 means no limit. Default 0."
-        },
-        "readiness": {
-          "$ref": "#/$defs/readiness"
         }
       },
       "required": [

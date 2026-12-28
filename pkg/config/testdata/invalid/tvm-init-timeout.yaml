@@ -1,0 +1,5 @@
+# The load of a model into the gateway cannot be interrupted: it has no initTimeout.
+version: 1
+workload: {kind: tvm, initTimeout: 1m}
+interfaces:
+  - {kind: openinference, model_name: model}

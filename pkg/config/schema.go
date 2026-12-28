@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package config holds the configuration contract of the gateway
-// (dh-gateway.yaml). In phase 0 it is the JSON schema only; the reader and the
-// validate command arrive with phase 1.
+// (dh-gateway.yaml): its JSON schema, and the reader that applies the
+// environment overrides and checks a file against the schema.
 package config
 
 import _ "embed"

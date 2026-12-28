@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 # Benchmarks
 
 `bench` measures the serverless gateway on one machine with the scenarios of the
-[design](../../docs/design/serverless-gateway.md), section 10. The same command measured
+[design](../../docs/design/serverless-gateway.md), section 8. The same command measured
 the Nuclio-based processor the gateway replaced, on the same machine; those results are
 kept in `results/` as the baseline, and the tables below compare the two. The processor
 is no longer in this repository (its last commit is `c5132a0`), so its figures cannot be
@@ -279,7 +279,7 @@ server share the machine.
 | `pt-openinference-rest` | 7 251 req/s, p50 1.08 ms, p99 1.72 ms | 3 986 req/s, p50 2.02 ms, p99 2.72 ms, 0.88 CPU ms/req | p50 +0.94 ms |
 | `pt-openinference-grpc` | 7 430 req/s, p50 1.08 ms, p99 1.53 ms | 4 498 req/s, p50 1.72 ms, p99 2.89 ms, 0.61 CPU ms/req | p50 +0.64 ms |
 
-Against the budget of the design (section 10):
+Against the budget of the design (section 8):
 
 - **Added latency of a small request: within it.** 0.11 ms at the median for 1 KB, where
   the budget is 0.3 ms.
@@ -390,7 +390,7 @@ Pass-through, against the server reached directly:
 
 - TVM: the runtime needs its native libraries and a cgo build. This covers
   `openinference` with TVM in-process and with the Rust runtime behind pass-through,
-  which is the comparison that decision D8 of the design waits for. The pass-through
+  the two deployments that decision D8 of the design names. The pass-through
   scenarios measure the relay in front of a mock model server instead.
 - Pull time of the images: it depends on the network and the registry, and measuring it
   means removing the image from the local store. The compressed size, which is what a

@@ -8,30 +8,22 @@ SPDX-License-Identifier: Apache-2.0
 
 | | |
 |---|---|
-| Status | Phases 0 to 8 of the plan (section 9) are implemented: the gateway has replaced the Nuclio-based processor in this repository, relays to servers that already speak a protocol (`http`, `openai`, `openinference`, `extproc`, `websocket`), runs workers that are not Python or not its own, and can fork the workers of a Python function from one process that loaded it. Nothing has been run under Core yet. |
-| Scope | `digitalhub-serverless`: gateway, Python worker, images |
-| Changes elsewhere | DigitalHub Core runners, launcher script and handler templates are aligned to the new contract (sections 4 and 8) |
-
-**Reading this document after phase 4.** It was written before the work and is kept as
-the record of the design. "Today", "today's processor" and "as today" mean the
-Nuclio-based processor that the gateway replaced; section 3 describes it. Its code is no
-longer in this repository: the last commit that has it is `c5132a0`, and the files of it
-named below are to be read there. The user-facing reference is the
-[README](../../README.md).
+| Scope | `digitalhub-serverless`: the gateway, the Python worker, the images |
+| Normative with this document | the [configuration schema](../../pkg/config/dh-gateway.schema.json) and the [worker protocol](../spec/worker-protocol.md) |
+| User reference | [README](../../README.md) |
+| Plan, status and history | [serverless-gateway-plan.md](serverless-gateway-plan.md) |
 
 ## 1. Summary
 
-The processor in this repository is built on the Nuclio framework. This document proposes
-to replace it with a small Go **gateway** that sits in front of an executable
-**workload**:
+The serverless gateway, `dhgateway`, is a small Go program that sits in front of an
+executable **workload** and serves it to the network, to a media source or to a job run:
 
 - The gateway implements a set of **interfaces**: `job`, `http`, `openai`,
-  `openinference`, `extproc`, `websocket`, `rtsp`, `mjpeg` (with sinks). Apart from
-  `openai`, these are today's triggers.
+  `openinference`, `extproc`, `websocket`, `rtsp`, `mjpeg` (the last three with sinks).
 - The workload is whatever runs the user logic. It is reached in one of these ways:
-  1. the **worker protocol**: a child process started by the gateway and driven over a
-     socket. A Python function is a workload of this kind, served by a lightweight Python
-     worker shipped with the gateway;
+  1. the **worker protocol**: a process driven over a socket, which the gateway starts or
+     connects to. A Python function is a workload of this kind, served by a lightweight
+     Python worker shipped with the gateway;
   2. **pass-through**: the workload already speaks the interface's protocol (HTTP, OpenAI
      APIs, OpenInference REST/gRPC, Envoy ext_proc, WebSocket) and the gateway relays it
      without transforming it;
@@ -43,41 +35,32 @@ to replace it with a small Go **gateway** that sits in front of an executable
   protocol, the gateway is transparent and adds only these. For a plain function, the
   gateway and the Python worker implement the protocol on its behalf.
 
-The architecture is that of a processor with triggers and runtimes, plus a pass-through
-path and an open worker protocol, and with a much smaller scope: one upstream, same pod,
-no platform features.
+The scope is deliberately small: one workload, in the same pod, and no platform features.
 
-Nothing of Nuclio's naming, paths or configuration schema is kept. The contract with
-DigitalHub Core is redefined in section 4 and Core is aligned to it. What is kept is what
-users wrote: the Python handler entry points and the members of `context` and `event`.
-
-Section 7 reviews the design: its strong points, its weak points and how each weak point
-is mitigated.
+Section 4 is the contract with DigitalHub Core and with user functions, section 6 the
+design and its specification. Section 7 reviews the design: its strong points, its weak
+points and how each weak point is mitigated. Section 9 lists the decisions.
 
 ## 2. Goals and non-goals
 
 **Goals**
 
-1. Remove `github.com/nuclio/nuclio`, `nuclio-sdk-go`, `nuclio/zap`, the Nuclio build
-   images and the `nuclio-sdk` Python package. No Nuclio names in configuration, paths,
-   environment variables or code.
-2. Keep what each interface does today: event content, response handling, error codes,
-   media pipelines and sinks.
-3. Keep the Python handler API that user functions rely on: `init_context(context)`,
-   `handler(context, event)`, and the members of `context` and `event` (section 4.3).
-4. Let a workload that already implements an interface's protocol run behind the gateway
+1. Serve a plain Python function through any of the interfaces, with a handler API of two
+   entry points: `init_context(context)` and `handler(context, event)` (section 4.3).
+2. Let a workload that already implements an interface's protocol run behind the gateway
    unchanged, gaining only the common functions. This includes OpenAI-compatible servers.
-5. Implement the common functions once, in Go, for every workload kind.
-6. Be more efficient than today for Python functions, jobs and TVM, and add a bounded,
-   measured overhead for pass-through (section 10).
-7. Be operable standalone: health, OTLP telemetry, structured logs, signals.
-8. Give Core a small contract: one configuration file with a published schema, a
+3. Implement the common functions once, in Go, for every workload kind.
+4. Be efficient for Python functions, jobs and TVM, and add a bounded, measured overhead
+   for pass-through (section 8).
+5. Be operable standalone: health, OTLP telemetry, structured logs, signals.
+6. Give Core a small contract: one configuration file with a published schema, a
    relocatable layer, a Python worker with no dependencies to install.
+7. Depend on no serverless framework, and carry no names of one in configuration, paths,
+   environment variables or code.
 
 **Non-goals**
 
-- Compatibility with Nuclio's `function.yaml`, `/opt/nuclio` layout, flags or wrapper
-  protocol.
+- Compatibility with the configuration, layout, flags or wrapper protocol of Nuclio.
 - A service mesh or API gateway. No routing between services, load balancing, retries,
   TLS termination, authentication, rate limiting per client. The gateway has exactly one
   workload, next to it in the same pod.
@@ -87,113 +70,61 @@ is mitigated.
   Python function that wants to expose such an API uses the `http` interface.
 - Runtimes for other languages. Other languages are served through the worker protocol,
   or pass-through; the gateway ships a worker only for Python.
-- Event sources Core never emits (cron, Kafka, Kinesis, PubSub, EventHub, v3io, MQTT,
-  NATS, RabbitMQ), an admin API, `context.platform.call_function`, platform metric sinks.
+- Event sources that Core does not emit (cron, Kafka, Kinesis, PubSub, EventHub, v3io,
+  MQTT, NATS, RabbitMQ), an admin API, `context.platform.call_function`, platform metric
+  sinks.
 
-## 3. Current state
+## 3. Design drivers
 
-### 3.1 What we use from Nuclio
+What the design answers to. Each driver is a property the gateway must have, with the
+choice that gives it.
 
-Imports from Nuclio across `pkg/` (excluding tests):
-
-| Package | Uses | Role |
+| Driver | Choice | Section |
 |---|---|---|
-| `nuclio/pkg/functionconfig` | 29 | trigger and function configuration types |
-| `nuclio/logger`, `nuclio/zap` | 37 | logging |
-| `nuclio/pkg/processor/runtime` | 28 | runtime configuration, `AbstractRuntime` (tvm) |
-| `nuclio/pkg/processor/worker` | 23 | worker allocator |
-| `nuclio/pkg/processor/trigger` | 21 | `AbstractTrigger`, `AllocateWorkerAndSubmitEvent`, `SubmitEventToWorker` |
-| `nuclio-sdk-go` | 20 | `Event` interface, `Response`, error types |
-| `nuclio/errors` | 20 | error wrapping |
-| `nuclio/pkg/processor/controlcommunication` | 2 | job "complete" message |
-| `nuclio/pkg/processor/trigger/cron` | 2 | `cron.Event` reused as job event |
-
-`cmd/processor/app/processor.go` also registers every
-Nuclio runtime and trigger, the webadmin server, the health server and the metric sinks.
-
-### 3.2 Inefficiencies
-
-Each item below was checked in the code.
-
-1. **One Python process per worker, each running `init_context`**, and one pool per
-   trigger. With two workers the model is loaded twice and `run.start_execution()` is
-   called twice; two triggers double it again. In practice Core's services run **one**
-   worker today: Core writes `maxWorkers: 2`, but the standalone processor of Nuclio
-   1.14.2 reads only `numWorkers` (the conversion lives in Nuclio's platform layer, which
-   is not in the processor), and starts one. Verified by starting the processor with each
-   key. This repository's README and test configurations use `maxWorkers` too.
-2. **Costly response encoding.** Events reach Python as msgpack. Responses come back as
-   JSON with a base64 body (`nuclio_sdk/response.py`). Python log records travel over the
-   same socket as JSON.
-3. **A job is an event.** The job trigger builds an event, waits for a worker from a pool,
-   submits the event over the socket, reads the response and reports completion through a
-   control-message broker
-   (`pkg/processor/trigger/job/trigger.go`). The processor then sleeps
-   5 s before exiting. Measured on a laptop, a job whose handler does nothing takes 16 s
-   from start to exit: 1 s, then 10 s waiting for the wrapper process to end until a
-   timeout expires, then the 5 s sleep. Whether the 10 s wait also happens in the
-   released Linux image is not verified. Core's job template does not use the event: it
-   reads the run from `RUN_ID`.
-4. **Large binary.** About 58 MB stripped (`.bin/processor-*`), pulled with the layer
-   image on every pod start.
-5. **Extra build stages and dependencies.** `handler-builder-python-onbuild` and `uhttpc`
-   come from Nuclio. The wrapper needs its own Python requirements (`nuclio.txt`) in the
-   environment.
-6. **Workarounds for the worker model.** The extproc trigger keeps per-worker arrays
-   (`events`, `activeContexts`, `timeouts`, `answering`) to map timeouts to requests.
-7. **Port clash.** Webadmin listens on `:8081`, the MJPEG sink's default port.
-8. **Telemetry in Python.** The processor produces no HTTP spans or metrics. The layer
-   ships a Python helper for it,
-   `pkg/processor/runtime/python/py/observable_executor.py`,
-   which a handler has to call itself; what it measures costs handler time and misses the
-   time spent waiting for a worker.
-9. **TVM tensors take a JSON round trip.** For gRPC, the OpenInference trigger converts
-   the request to the REST JSON form
-   (`pkg/processor/trigger/openinference/grpc.go`, `ModelInfer`), the TVM
-   runtime parses that JSON back into numbers
-   (`pkg/processor/runtime/tvm/runtime.go`, `ProcessEvent`), and the
-   same happens in reverse for the response, all inside one process.
-10. **Everything must be an event.** A workload that already serves HTTP, an OpenAI API or
-    OpenInference cannot sit behind the processor; it runs without the common functions.
+| A model is loaded as few times as possible: each Python process that runs `init_context` holds its own copy | one pool of workers for all interfaces, several calls per process (`concurrency`), and workers forked from one process that loaded the function (`preload`) | 6.6.1 |
+| Payloads are large (images, tensors, audio) | bodies travel as raw bytes, never encoded; tensors reach TVM without a JSON form | 6.6.1, 6.6.4 |
+| A job is a process, not a message | run to completion: start, wait, exit with its code | 6.6.5 |
+| The gateway is mounted into images of any base | a static binary and a worker of standard-library Python, in a relocatable layer | 4.1 |
+| A workload that already speaks a protocol must not be turned into an event handler | pass-through relays, which do not decode what they carry | 6.6.3 |
+| What a call costs must be visible without code in the function | telemetry in the gateway, which also sees the time spent waiting for a worker | 6.5, 6.10 |
+| Loading takes minutes, and must not look like a failure nor receive traffic | named readiness gates, and ports that open after them | 6.6.7 |
+| A live source does not wait for a function | a buffer of the latest item, and no queue behind it | 6.7.4 |
 
 ## 4. Contract with DigitalHub Core
 
-This section defines the new contract. Section 8 lists what changes for Core compared
-with today.
-
 ### 4.1 Layer, binary and command line
 
-The layer image stays `FROM scratch` and is mounted as an image volume. It is
+The layer image is `FROM scratch` and is mounted as an image volume. It is
 **relocatable**: the gateway finds the other files relative to its own executable, so the
 mount path is Core's choice. `/opt/dh` is used in this document.
 
 | Path under the layer root | Content |
 |---|---|
 | `bin/dhgateway` | the gateway (static binary) |
-| `bin/uv`, `bin/uvx` | as today |
+| `bin/uv`, `bin/uvx` | the installer that Core's launcher script uses |
 | `python/dhserverless/` | the Python worker, as source, standard library only |
-| `whl/` | wheels for the DigitalHub SDK and runtimes, as today |
-| `requirements/common.txt` | DigitalHub SDK and runtime requirements, as today |
+| `whl/` | wheels for the DigitalHub SDK and runtimes |
+| `requirements/common.txt` | DigitalHub SDK and runtime requirements |
 
 There is no requirements file for the worker: it has nothing to install. The gateway adds
 `<root>/python` to `PYTHONPATH` of the Python processes it starts.
 
 | Command | Use |
 |---|---|
-| `dhgateway run [--config <file>]` | run. Config path from the flag, else `DH_CONFIG`, else `/etc/dh/dh-gateway.yaml` |
-| `dhgateway healthcheck` | probe the local health endpoint, exit 0 or 1 (Docker `HEALTHCHECK`) |
-| `dhgateway validate --config <file>` | validate a config file against the schema and the support matrix, exit 0 or 125 |
+| `dhgateway run [--config <file>]` | run. The file is given by the flag, else by `DH_CONFIG`, else it is `/etc/dh/dh-gateway.yaml` |
+| `dhgateway validate [--config <file>]` | check a configuration, found in the same way, against the schema and the support matrix; exit 0 or 125 |
+| `dhgateway healthcheck [--address <addr>] [--path <path>]` | ask the local health endpoint, `/ready` unless `--path` says otherwise; exit 0 or 1 (Docker `HEALTHCHECK`). The address is the flag, else `DH_HEALTH_ADDR`, else `:8082`: the configuration file is not read |
 | `dhgateway version` | version, build tags (for example `tvm`) |
 
-The gateway is the container command. Core's launcher script no longer wraps it: the
-script keeps its content (virtual environment, requirements installation) but is run by
-the gateway as the workload's **prepare** step, before the workload starts (decision D12,
-section 6.6.6). The health endpoint is therefore up while packages install.
+The gateway is the container command. Core's launcher script does not wrap it: the script
+creates the virtual environment and installs the requirements, and the gateway runs it as
+the workload's **prepare** step, before the workload starts (decision D12, section
+6.6.6). The health endpoint is therefore up while packages install.
 
 ### 4.2 Configuration file
 
 One YAML file, with a JSON schema published with each release. Full reference in
-section 6.9. What Core writes for the common cases:
+section 6.9. The common cases:
 
 ```yaml
 # Python service
@@ -216,54 +147,42 @@ interfaces:
 version: 1
 workload:
   kind: server
-  command: ["vllm", "serve", "/models/my-model", "--port", "8000"]
+  command: ["vllm", "serve", "/models/my-model", "--host", "127.0.0.1", "--port", "8000"]
   http: http://127.0.0.1:8000
 interfaces:
   - {kind: openai, port: 8080}
 ```
 
-Interface attributes (`openinference`, `extproc`, `websocket`, `rtsp`, `mjpeg`, sinks)
-keep the names documented in [README.md](../../README.md). They are this repository's
-own. They move one level up: there is no `attributes:` wrapper.
+The attributes of an interface (`openinference`, `extproc`, `websocket`, `rtsp`, `mjpeg`)
+and of a sink are documented in the [README](../../README.md). They sit next to `kind`:
+there is no `attributes:` wrapper.
 
 ### 4.3 Python handler API
 
-Kept, because it is what user functions and Core's templates are written against:
-
 - `PYTHONPATH` includes the home directory; `handler.py` and `main.py` live there.
-- `init_context(context)` is optional and runs once per Python process.
+- `init_context(context)` is optional and runs once per Python process, or once for all
+  workers with `preload` (section 6.6.1).
+- `after_fork(context)` is optional and runs once in each worker, after `init_context` and
+  before the first event. It runs in every mode, jobs included.
 - `handler(context, event)` can be `def` or `async def`.
 - Environment: `PROJECT_NAME`, `RUN_ID`, Core credentials, user envs and secrets.
 
 | Object | Members |
 |---|---|
-| `context` | `logger.{debug,info,warn,error}` and their `*_with(msg, **kw)` forms, `Response`, `user_data`, `worker_id` (a string, `"0"` for the first worker), attributes set by `init_context` |
-| `event` | `id`, `trigger.{kind,name}`, `method`, `path`, `url`, `headers` (canonical names), `fields` (a dictionary), `content_type`, `body`, `size`, `timestamp`, `get_header()` |
+| `context` | `logger.{debug,info,warn,error}` and their `*_with(msg, **kw)` forms, with `warning` as an alias of `warn`; `Response`; `user_data`; `worker_id` (a string, `"0"` for the first worker); `trigger`, `trigger_name`; attributes set by `init_context`. `platform.call_function` raises `NotImplementedError` |
+| `event` | `id`, `trigger.{kind,name}`, `method`, `path`, `url`, `headers` (canonical names; their values are `bytes` with `extproc`), `fields` (a dictionary), `content_type`, `body`, `size`, `timestamp`, `get_header()` |
 | `event.body` | `bytes`; `None` for a request without a body. Decoded with `json.loads` when `content_type` is exactly `application/json` and the body parses: any JSON value, a string included. A charset parameter, an invalid body or an empty body leave it as `bytes`. |
-| return value | `str` → 200 `text/plain`; `dict` → 200 `application/json`; `(status, body)` with a `str` body as text and any other body as JSON; `Response(body, headers, content_type, status_code)`, default content type `text/plain`, a `dict` body encoded as JSON; `bytes` → 200 `text/plain`; any other value → its `str()`; exception → 500 `text/plain` with the message and the traceback |
+| return value | `str` → 200 `text/plain`; `dict` or `list` → 200 `application/json`; `(status, body)` with a `str` or `bytes` body as `text/plain` and any other body as JSON; `Response(body, headers, content_type, status_code)`, default content type `text/plain`, a `dict` or `list` body encoded as JSON; `bytes` → 200 `text/plain`; a generator, plain or `async`, → a streamed response; any other value → its `str()`; exception → 500 `text/plain` with the message and the traceback |
 | no free worker | 503 with an empty body |
 
-These rules are not taken from documentation: they are **recorded from today's processor**
-by [test/behaviour](../../test/behaviour/README.md) and the gateway is tested against the
-recording. New in the gateway: a `warning` alias on the logger; a generator return value is
-streamed. Two results are deliberately not reproduced: a returned `list` is sent as JSON
-(today the first element is sent as text, an accident of the wrapper's batching), and a job
-fails only on a status outside 2xx (today on any status other than 200).
+These rules are held by recorded cases in
+[test/behaviour](../../test/behaviour/README.md), against which the gateway is tested.
 
 The types are owned by `dhserverless`. The gateway neither needs nor installs
-`nuclio_sdk`, and no alias for it is shipped (decision D2). Code that imports it at run
-time fails at import, where the package is absent, until it is changed. One caveat: the
-DigitalHub Python runtime package (`digitalhub-runtime-python` 0.16.2b1) still declares
-`nuclio-sdk` as a dependency, so the package is present wherever the SDK is installed,
-the full image included. That goes away when the SDK drops the dependency; nothing here
-should rely on it.
-
-- Core's templates: `guardrail-handler.py` imports it at module level; the others only
-  under `TYPE_CHECKING`. All are switched to `dhserverless`.
-- The test and integration handlers of this repository are switched with their interface.
-- User functions that import `nuclio_sdk` change the import to `dhserverless`, or add
-  `nuclio-sdk` to their own requirements. The second works because a returned object is
-  accepted by shape (`status_code`, `body`), not by class.
+`nuclio_sdk`, and ships no alias for it (decision D2). A function that imports it changes
+the import to `dhserverless`, or adds `nuclio-sdk` to its own requirements. The second
+works because a returned object is accepted by shape (`status_code`, `body`), not by
+class.
 
 ### 4.4 Ports, health and exit codes
 
@@ -271,24 +190,30 @@ should rely on it.
 |---|---|
 | 8080 | default for `http`, `openai`, OpenInference REST |
 | 9000 | default for OpenInference gRPC |
-| as configured | `extproc`, `websocket`, media sinks |
-| 8082 | health: `GET /startup`, `GET /ready`, `GET /live` (section 6.6.7). The only endpoint the gateway answers itself. |
+| as configured | `extproc`, `websocket`, listening sinks |
+| 8082 | health: `GET /startup`, `GET /ready`, `GET /live` (section 6.6.7) |
 
-Services: SIGTERM or SIGINT stops accepting work, finishes in-flight work and exits
-within the grace period (default 30 s).
+In front of a server, the health port is the only endpoint the gateway answers itself.
+Where the gateway implements the protocol for a function or a TVM model, it also answers
+the parts that are not inference: server and model health and metadata on `openinference`,
+gRPC health and reflection on `extproc`.
+
+Services: SIGTERM or SIGINT stops accepting work, waits for what is in flight up to
+`drainTimeout` (20 s by default) and exits (section 6.8). The grace period of the pod has
+to be longer than that.
 
 Jobs: the exit code of the gateway is the result of the run.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | the workload ended successfully |
-| 1 | Python: the handler raised, or returned a status outside 2xx |
-| 2 | Python: import or `init_context` failed |
-| other | `command` workloads: the command's own exit code, unchanged |
+| 0 | the workload ended successfully, or the service was stopped |
+| 1 | a Python job whose handler raised, or returned a status outside 2xx. A service that could not start for a reason of its own, such as a port that is taken, or whose workload exited with 0 and is not restarted |
+| 2 | the function could not be loaded: import or `init_context` failed, a managed worker said `fatal`, or `initTimeout` passed for either. Also a TVM model that could not be loaded |
 | 124 | `timeout` of the job interface exceeded |
-| 125 | invalid gateway configuration |
-| 126 | the prepare step failed, or the workload could not be started |
-| 128 + n | the workload was killed by signal n |
+| 125 | invalid gateway configuration, or an error in the command line |
+| 126 | the prepare step failed, the workload could not be started, or a server or an external worker was not ready within `initTimeout` |
+| 128 + n | the workload was killed by signal n. A Python job that ends on SIGTERM, and a stop during the prepare step, give 143 |
+| other | the code of a `command` workload, unchanged, or of a managed server that exited and is not restarted |
 
 ## 5. Options considered
 
@@ -304,7 +229,7 @@ Jobs: the exit code of the gateway is the result of the run.
 
 | Concept | Meaning |
 |---|---|
-| **Interface** | A protocol the gateway exposes or consumes on behalf of the workload. Was "trigger". |
+| **Interface** | A protocol the gateway exposes or consumes on behalf of the workload. |
 | **Workload** | The executable that holds the user logic. One per gateway, shared by all interfaces. |
 | **Binding** | How the gateway reaches the workload: worker protocol, pass-through, in-process, run to completion. |
 | **Event path** | The interface turns its input into discrete, buffered events and calls the workload once per event. |
@@ -319,12 +244,12 @@ Jobs: the exit code of the gateway is the result of the run.
  job ───────────►│  supervisor (start, wait, exit code) ──────────────┤          │
                  │  health :8082 · config                             │          │
                  └────────────────────────────────────────────────────┼──────────┘
-     ┌───────────────────┬───────────────────┬────────────────┬───────┴────────┬──────────────┐
-     ▼                   ▼                   ▼                ▼                ▼              ▼
- worker protocol    worker protocol     HTTP event       pass-through     run to          in-process
- managed pool       external process    binding          (HTTP, OpenAI,   completion      (tvm, cgo)
- (Python function)  (unix/tcp socket)   (any HTTP        v2, ext_proc,    (Python job,
-                                         server)          WebSocket)       any command)
+     ┌───────────────────┬────────────────────────────┬──────────────┴─┬──────────────┐
+     ▼                   ▼                            ▼                ▼              ▼
+ worker protocol    worker protocol              pass-through     run to          in-process
+ managed pool       external process             (HTTP, OpenAI,   completion      (tvm, cgo)
+ (Python function)  (unix/tcp socket)            v2, ext_proc,    (Python job,
+                                                 WebSocket)       any command)
 ```
 
 ### 6.2 Support matrix
@@ -338,10 +263,10 @@ process run to completion), `tvm` (in-process).
 | `job` | `python`: run the handler once, exit | – | run to completion | – |
 | `http` | buffered event | reverse proxy, streaming | – | – |
 | `openai` | – | reverse proxy + GenAI telemetry | – | – |
-| `openinference` | v2 JSON event (as today) | REST proxy; gRPC frame relay; gRPC→REST translation | – | typed tensors |
-| `extproc` | phase events (as today) | gRPC stream relay | – | – |
-| `websocket` | message events (as today) | frame relay | – | – |
-| `rtsp`, `mjpeg` | frame / chunk events | error | – | – |
+| `openinference` | v2 JSON event | REST proxy; gRPC frame relay; gRPC→REST translation | – | typed tensors |
+| `extproc` | phase events | gRPC stream relay | – | – |
+| `websocket` | message events | HTTP relay with upgrade | – | – |
+| `rtsp`, `mjpeg` | frame / chunk events | – | – | – |
 
 - `rtsp` and `mjpeg` are source adapters, not proxies: the gateway is the client of the
   media source and turns the stream into events. There is no protocol to pass through,
@@ -350,26 +275,29 @@ process run to completion), `tvm` (in-process).
   reach it by building events is a configuration error, reported at startup.
 - `job` is a lifecycle, not a protocol: no listener, no event, no pool. It cannot be
   combined with other interfaces.
-- Only combinations with a named use case are implemented, in the order of section 9.
-  Unsupported combinations fail at startup (exit 125) with a clear error.
+- Only combinations with a named use case are supported. The others fail at startup, and in
+  `dhgateway validate`, with exit code 125 and an error that names the interface and the
+  workload kind.
 
 ### 6.3 Package layout
 
 ```
-cmd/dhgateway/                   main, subcommands (run, healthcheck, validate, version)
+cmd/dhgateway/                 subcommands and the life of a run (main.go), the table of
+                               interface kinds (interfaces.go), workloads (workloads.go)
 pkg/config/                    config file reader, schema, validation
 pkg/core/                      Event, Response, Workload + capability interfaces, errors
-pkg/pipeline/                  admission, deadlines, telemetry, access log, body observers
-pkg/workload/worker/           worker protocol: codec, managed pool, external dialer
-pkg/workload/server/           HTTP and gRPC upstreams for pass-through
+pkg/pipeline/                  admission, deadlines, telemetry, access log, content capture
+pkg/workload/worker/           worker protocol: codec, managed pool, preload, external link
+pkg/workload/server/           HTTP and gRPC upstreams for pass-through, readiness checks
 pkg/workload/command/          run to completion
-pkg/workload/tvm/              existing runtime (build tag, cgo)
-pkg/supervisor/                managed child processes, signals, readiness probes
+pkg/workload/tvm/              TVM runtime (build tag, cgo)
+pkg/supervisor/                prepare step, child processes, signals, reaping
 pkg/iface/{job,http,openai,openinference,extproc,websocket,rtsp,mjpeg}/
+pkg/iface/relay/               the HTTP and gRPC relays of the pass-through interfaces
 pkg/iface/media/               latest-item buffer and rolling window of rtsp, mjpeg, websocket
 pkg/sink/{rtsp,mjpeg,websocket,webhook}/          where the answers of a media interface go
-pkg/obs/                       health server, OTel setup, logging
-pkg/proto/inference/v2/        unchanged
+pkg/obs/                       health server and gates, OTel setup, logging
+pkg/proto/inference/v2/        the Open Inference protocol
 py/dhserverless/               Python worker (reference worker-protocol implementation)
 ```
 
@@ -377,7 +305,7 @@ py/dhserverless/               Python worker (reference worker-protocol implemen
 
 Every workload implements `Workload`. A workload can also implement optional capabilities.
 An interface asks for the capability it needs and, where it has an event path, falls back
-to `Invoke`. This is the pattern `TensorMetadataProvider` already uses today.
+to `Invoke`.
 
 ```go
 package core
@@ -392,7 +320,7 @@ type Event struct {
     Headers     map[string]string
     Fields      map[string]any      // query params, frame_num, timestamps, ...
     ContentType string
-    Body        []byte
+    Body        []byte              // must not change once the event was handed over
     Timestamp   time.Time
 }
 
@@ -401,7 +329,9 @@ type Response struct {
     ContentType string
     Headers     map[string]string
     Body        []byte
-    Stream      <-chan []byte // non-nil for streamed responses
+    Stream      <-chan []byte   // non-nil for streamed responses
+    StreamErr   func() error    // after Stream is closed: whether it ended early
+    StreamCut   <-chan struct{} // closed when the workload itself cuts the stream
 }
 
 // Workload: mandatory.
@@ -431,7 +361,7 @@ type TensorInvoker interface {
     Infer(ctx context.Context, req *InferRequest) (*InferResponse, error)
 }
 
-// TensorMetadataProvider: kept from today's openinference trigger.
+// TensorMetadataProvider: the tensors a model declares. Used by openinference.
 type TensorMetadataProvider interface {
     ModelTensors() (inputs, outputs []TensorDef)
 }
@@ -447,19 +377,40 @@ var (
     ErrUpstream = errors.New("gateway: workload unreachable or died") // 502 / UNAVAILABLE
     ErrShutdown = errors.New("gateway: shutting down")               // 503 / UNAVAILABLE
     ErrTooLarge = errors.New("gateway: event too large")              // 413 / RESOURCE_EXHAUSTED
+
+    ErrUnsupported = errors.New("gateway: workload does not accept events") // Invoke of a workload without an event path
 )
 ```
 
-Interfaces are registered by kind with a factory that receives its configuration, the
-workload and the pipeline. The per-trigger `event.go` implementations of the SDK's event interface
-are replaced by building a `core.Event` directly.
+The bytes of `Event.Body` must not change, nor be reused, after the event was handed to a
+workload, also once `Invoke` has returned: a call that ends early leaves the rest of its
+frame to be written after it (section 6.6.1).
 
-As implemented, the kinds are not registered by their packages: they are listed in one
-table, `interfaceKinds` in `cmd/dhgateway/interfaces.go`, with for each kind what it
-needs of a workload, the check of its attributes and the function that starts it (phase
-8 of the plan; through phase 7 two switches in `main.go` named every kind). The packages
-of the interfaces and of the workloads do not name each other's kinds, and meet through
-the types above.
+**The table of interface kinds.** Every kind the gateway is built with is described in one
+list, `interfaceKinds` in `cmd/dhgateway/interfaces.go`. Kinds do not register themselves:
+what a gateway contains is readable in one file, and there is no order of initialisation
+to depend on. A description has:
+
+- the name of the kind, and whether it reads a source in place of listening;
+- `serves`: from what a workload can do, whether the kind can be put in front of it;
+- `check`: what the schema cannot say of the attributes;
+- `start`, which `job` does not have: the gateway runs a job and ends with it;
+- the defaults of its protocol: the `queueTimeout` it asks for, and the readiness check a
+  server behind it is held to when the configuration names none. With several interfaces,
+  `queueTimeout` is the longest of their waits, and the readiness check that of the first
+  kind in the table that names one.
+
+What a workload can do is computed from its **configuration**, not asked of a running
+workload, so `dhgateway validate` and the start use the same answer: `python` takes events
+and can be run to completion, `worker` takes events, `command` runs to completion, `tvm`
+takes typed tensors, `server` is relayed to on the upstreams its configuration names. The
+schema states the support matrix too; it is written by hand and normative, and a test
+holds it and the table together for every pair of kinds.
+
+The packages of the interfaces and of the workloads do not name each other's kinds, and
+meet through the types above. All ways of starting a workload report its state through one
+reporter: the state of a gate, that it was started, that it exited and is not started
+again, that it does not come back.
 
 ### 6.5 Pipeline: the common functions
 
@@ -470,8 +421,9 @@ same code.
 ```go
 type Call struct {
     Interface, Name string            // "openinference", interface name
-    Operation       string            // route or RPC name, low cardinality
+    Operation       string            // method or RPC name, low cardinality
     Attributes      []attribute.KeyValue
+    StatusAttribute string            // span attribute that receives the status
     Carrier         propagation.TextMapCarrier // incoming and outgoing trace context
     RequestObserver, ResponseObserver BodyObserver // stream path only
 }
@@ -516,11 +468,18 @@ For each call the pipeline does, in order:
 6. **Content capture** (opt-in, `OTEL_TRACING_CONTENT`): request and response bodies as
    span attributes, capped at a configurable size (default 8 KiB), on either path.
 
-Media interfaces put a one-slot "latest frame" buffer in front of `TryInvoke`: a frame
-that arrives while the workload is busy replaces the pending one (`dh.events.dropped`).
-`processing_factor` keeps working as today. Section 6.7.4 has the details.
+**Capacity for media.** Media interfaces put a one-slot "latest frame" buffer in front of
+`TryInvoke`: a frame that arrives while the workload is busy replaces the pending one
+(`dh.events.dropped`). Section 6.7.4 has the details.
 
-Content capture as implemented (`pkg/pipeline/content.go`):
+`TryInvoke` asks for capacity before anything is recorded of the call. A media interface
+asks at the rate of its source, and "not now" is the state of the workload, not a failure
+of the gateway: it leaves no span, is not counted in `dh.gateway.rejected` and is not in
+the access log. When the gateway has room and the workload itself has none, the call has
+a span, which ends without an error status and with `dh.gateway.declined`. What a busy
+workload costs is counted where it is known, in `dh.events.dropped`.
+
+**Content capture** (`pkg/pipeline/content.go`):
 
 - **The switch** is the environment, as the rest of the telemetry: `OTEL_TRACING_CONTENT`
   set to `true`, and `OTEL_TRACING_CONTENT_MAX_BYTES` for the limit (8Ki by default, at
@@ -553,16 +512,7 @@ Content capture as implemented (`pkg/pipeline/content.go`):
 - **Headers are not captured**, on either path, so credentials are in no span whatever
   this is set to.
 
-
-`TryInvoke` asks for capacity before anything is recorded of the call. A media interface
-asks at the rate of its source, and "not now" is the state of the workload, not a failure
-of the gateway: it leaves no span, is not counted in `dh.gateway.rejected` and is not in
-the access log. When the gateway has room and the workload itself has none, the call has
-a span, which ends without an error status and with `dh.gateway.declined`. What a busy
-workload costs is counted where it is known, in `dh.events.dropped`.
-
-This replaces `AllocateWorkerAndSubmitEvent`, `SubmitEventToWorker`, worker indexes and
-extproc's per-worker arrays. Jobs do not use the pipeline (section 6.6.5).
+Jobs do not use the pipeline (section 6.6.5).
 
 ### 6.6 Workloads
 
@@ -570,13 +520,15 @@ extproc's per-worker arrays. Jobs do not use the pipeline (section 6.6.5).
 
 The worker protocol is how the gateway drives a process that does not serve a network
 protocol of its own. It is documented and versioned so any executable can implement it;
-`dhserverless` (Python) is the reference implementation and the only one shipped.
+`dhserverless` (Python) is the reference implementation and the only one shipped. The
+normative text is [docs/spec/worker-protocol.md](../spec/worker-protocol.md), with test
+vectors; what follows is a summary.
 
 **Connection**
 
 | Mode | How |
 |---|---|
-| managed | The gateway starts `command` with a `socketpair` end inherited as fd 3. `workers` processes. No socket files, no ports. |
+| managed | The gateway starts `command` with a `socketpair` end inherited as fd 3, `workers` times. No socket files, no ports. |
 | external | The gateway dials `address` (`unix://…` or `tcp://…`). One connection; requests are multiplexed by id. |
 
 A Python function is the managed mode with a generated command:
@@ -586,11 +538,8 @@ python3 -u -m dhserverless.worker --handler handler:handler --fd 3 --worker-id <
 ```
 
 `python3` is taken from `DH_PYTHON`, else from `PATH`, in the environment left by the
-prepare step (so the virtual environment it created is used). stdout and stderr are inherited, so worker logs go straight
-to the container log.
-
-The normative text is [docs/spec/worker-protocol.md](../spec/worker-protocol.md), with
-test vectors; what follows is a summary.
+prepare step (so the virtual environment it created is used). stdout and stderr are
+inherited, so worker logs go straight to the container log.
 
 **Framing.** Designed so the Python side needs only the standard library and bodies are
 never encoded:
@@ -611,11 +560,11 @@ Gateway → worker:
 
 | `t` | Header fields | Body | Meaning |
 |---|---|---|---|
-| `hello` | `v` (protocol version), `worker_id`, `max_frame` | – | first frame |
-| `event` | `id`, `kind`, `name`, `method`, `path`, `url`, `headers`, `fields`, `content_type`, `ts`, `traceparent` | event body | event |
+| `hello` | `v` (protocol version), `worker_id`, `max_frame`, optionally `link` | – | first frame |
+| `event` | `id`, `kind`, `name`, `method`, `path`, `url`, `headers`, `fields`, `content_type`, `ts`, `has_body`, and `traceparent` when tracing is on | event body | event |
 | `cancel` | `id` | – | best effort |
 | `drain` | | – | stop taking new events |
-| `stop` | `deadline` | – | terminate |
+| `stop` | `deadline_ms` | – | terminate |
 
 Worker → gateway:
 
@@ -636,29 +585,132 @@ Why not HTTP to the worker, which would remove one binding: a standard-library P
 server is slow and does not multiplex, and a fast one is a dependency to install into
 every user image. The frame codec is about a hundred lines on each side.
 
+**The pool**
+
+- There is one pool for the whole gateway, shared by all interfaces and by both modes.
+  What is at the other end of a link is a process the gateway started or a connection to a
+  worker it did not: calls, cancellation and frame limits are the same code.
+- How many calls a worker takes at a time is what it says in `ready`. `maxInFlight`
+  defaults to `workers × concurrency` for `python` and to the sum over the workers for a
+  managed `worker`. For an external worker the pipeline has no bound unless `maxInFlight`
+  is set: the pool holds each call to what the worker takes, and the wait for a place is
+  counted in `dh.gateway.upstream.duration`, not in `dh.gateway.wait.duration`.
+- **A call is not held by the write of its event.** It returns at its deadline, or when
+  its client leaves, and the calls that wait to write after it stop waiting at their own
+  deadlines. The frame is not cut: its rest is written behind the call, and `cancel` after
+  it, so the worker and the other calls on it are untouched.
+- **A frozen worker is given up.** When a write makes no progress for
+  `workload.stallTimeout` (20 s by default, `0s` for never), the link is ended: a new
+  connection for an external worker, a new process for a managed one. An `async` function
+  that blocks its event loop takes nothing either, for as long as its code runs; with
+  other calls waiting to be written, one that blocks for longer is ended like a frozen
+  worker. Its author runs the blocking code in a thread, or raises the setting. Calls in
+  flight do not spare a worker: one frozen under calls without a deadline would never be
+  found.
+- **Streams.** A worker that takes one event at a time is paced by the reader of its
+  stream, which is flow control from the client to the handler at no cost in memory. One
+  that takes several has a queue for each stream, bounded at 8 MiB: a stream that passes
+  it is ended with an error, its client is cut, and the worker is sent `cancel`. The
+  protocol has no flow control for one event, so the choice is between this bound and
+  holding back every other answer on the connection.
+- A plain handler does not see a cancellation. It keeps its place, and its thread, until
+  it returns (weak point W18).
+
 **Process model for Python**
 
-- `workers`: number of processes. One pool for the whole gateway, shared by all
-  interfaces (today: one pool per trigger).
+- `workers`: number of processes.
 - `concurrency` (default 1): requests in flight per process. A plain function with
   `concurrency` 1, the usual case, is served by a blocking loop with no event loop and no
-  thread hand-over, which is what makes small requests cheaper than today. With a higher
-  `concurrency` plain functions run on a thread pool of that size; `async def` handlers
-  always run on the process' asyncio loop.
-- `preload` (default `false`): run `init_context` once, `gc.freeze()`, then `fork` the
-  workers so the model is shared copy-on-write. Opt-in: CUDA contexts and threads started
-  during init do not survive a fork. How it is done is in the notes of phase 7
-  (section 9).
-- `context.worker_id` is set, as a string as today. Core's serve template calls
-  `start_execution()` on worker 0 only (decision D4), so a run is started once whatever
-  the number of workers.
+  thread hand-over, which is what makes small requests cheap. With a higher `concurrency`
+  plain functions run on a thread pool of that size; `async def` handlers always run on
+  the process' asyncio loop.
+- `context.worker_id` is a string. Core's serve template calls `start_execution()` on
+  worker 0 only (decision D4), so a run is started once whatever the number of workers.
+- A worker that was serving and exits is started again at once, then with a backoff from
+  1 s to 30 s. After five failed restarts in a row the gateway is no longer live, for good.
+- `preload` (default `false`): the function is loaded once and the workers are forked from
+  the process that loaded it, so that the model is shared copy-on-write.
+
+**`preload`**
+
+- **One process holds the function.** The gateway starts one Python process, which listens
+  on a Unix socket in a private directory of the gateway, and connects to it once for each
+  worker. The process loads the function at the first connection, freezes what the
+  collector tracks (`gc.freeze()`), and forks a worker for each connection. To the pool
+  such a worker is one like any other, on the worker protocol unchanged.
+- **Why a socket and not inherited descriptors.** A worker that ends has to be replaced by
+  a new fork, on a new connection. Passing a descriptor to a running process needs
+  ancillary data on a Unix socket; connecting to a listener needs nothing, and is what an
+  external worker uses.
+- **Whose child a worker is.** The loading process's. It tells the gateway, on a pipe it
+  was started with, the process id of each worker it forked and how each ended (section 9
+  of the [worker protocol](../spec/worker-protocol.md)). The end of a worker is what the
+  loading process says and not the end of its connection, which a process that the worker
+  started may hold open. A connection that ends with nothing said of its worker for 5 s is
+  a worker that is killed and taken for gone.
+- **Restart.** A worker that ends is forked again; the function is not loaded again. When
+  the loading process ends, its workers are ended with it and the pool starts over, with
+  the usual backoff and limit. A fork that fails is the `fatal` of that one connection:
+  the other workers and the loaded function stay.
+- **What a fork does not carry.** Threads, connections, event loops and GPU contexts do
+  not survive a fork: they are made in `after_fork(context)`, which runs in each worker
+  before it is ready, on the loop that serves it when it is `async`. `init_context` must
+  be a plain function: an `async` one is refused, since what it makes belongs to an event
+  loop that the workers do not have. Threads it leaves running are reported in a warning.
+  `context.worker_id` is `"0"` in `init_context` and the worker's own from `after_fork` on.
+- **What one worker cannot do to the others.** A forked worker does not run what was
+  registered to run at exit before the fork, which releases what all workers share. It
+  runs what it registered itself.
+- **Stopping.** The loading process passes SIGTERM to its workers, which finish what they
+  have in flight, waits for them and exits with 0.
+- **A directory to write to.** The socket is made under `TMPDIR`, or `/tmp`. A pod with a
+  read-only root file system needs an `emptyDir` there.
+- `preload` on a job does nothing, and is said in a warning.
+- The saving lasts as long as the workers only read what was loaded: a buffer, an array or
+  a tensor stays shared, while small Python objects are copied little by little as their
+  reference counts change.
+
+**External workers** (`kind: worker` with `address`)
+
+- **At the start** the gateway connects, and tries again every second while nothing
+  listens: it may have started first. The first wait is bounded by `initTimeout`, after
+  which the gateway exits with 126. A worker that says `fatal`, speaks another version of
+  the protocol or closes the connection before `ready` does not end the wait: its own
+  container starts it again, and the gateway connects again. Why the last attempt was of
+  no use stays in the detail of `workload.initialized` until the worker is ready.
+- **Gates.** `workload.started` is the connection: `pending` with the address and the
+  error, `passed`, or `failed` when a gateway that was ready loses it.
+  `workload.initialized` is `ready`, with the stages of `status` frames as its detail
+  before it.
+- **When the connection is lost** the calls in flight fail with `upstream`, the gateway is
+  not ready, and it connects again, at once and then every second, for as long as it
+  takes. It stays live (section 6.6.6).
+- **At a stop** the gateway sends `drain` and closes the connection. It does not send
+  `stop`: the worker is not its to end, and a gateway that restarts finds the function
+  still loaded.
+- **Addresses** are a Unix socket or a loopback address unless `allowRemote`: the protocol
+  has no authentication and no encryption. `workers` above 1 and `restart` are refused
+  with `address`. TCP connections are probed from both sides after 10 s of silence, every
+  5 s, 3 times.
+- **The reference worker listens** with `--listen unix:///path` or `tcp://host:port` in
+  place of `--fd`, and `--socket-mode` for the mode of the socket. It loads the function
+  at the first `hello`, once: later connections get `ready` at once. What connects has 5 s
+  to say `hello`. An async function keeps one event loop through all connections, the one
+  `init_context` ran on. What is in flight when a connection ends is given up and never
+  answered on the next one. On SIGTERM it finishes the event it is handling and exits with
+  0. It warns when it listens beyond the loopback.
+- With a `concurrency` above 1, a plain handler that a closed connection left running
+  keeps its thread until it returns, while the next `ready` announces the full
+  concurrency.
 
 **Python package `dhserverless`**
 
 ```
 py/dhserverless/
-  worker.py        service loop: frames in, dispatch to asyncio/threads, frames out
+  worker.py        service loop: frames in, dispatch to asyncio/threads, frames out;
+                   listening and preload modes
   job.py           job entry point: run the handler once and exit (section 6.6.5)
+  loader.py        import of the module and resolution of its entry points
   protocol.py      framing codec
   types.py         Context, Event, Response, Logger (section 4.3)
   convert.py       return value -> response
@@ -671,151 +723,7 @@ py/dhserverless/
 
 Shared memory for large payloads is not part of this design. With raw bodies, a
 Unix-socket copy of a 1 MB frame is small next to the handler. It can be added behind the
-same protocol if benchmarks show the need.
-
-As implemented in phase 6 (`pkg/workload/worker`, `kind: worker`):
-
-- **One pool for both modes.** What is at the other end of a link is either a process
-  the gateway started or a connection to a worker it did not: the calls, their
-  cancellation and the frame limits are the same code. A managed worker is `command`,
-  started `workers` times, each with its connection as file descriptor 3 and its
-  `worker_id` in `hello`.
-- **How many calls a worker takes** is what it says in `ready`. `maxInFlight` defaults
-  to the sum over the workers, as it does for Python.
-- **An external worker** is reached on one connection. The gateway connects, and tries
-  again every second while nothing listens: it may have started first. The first wait
-  is bounded by `initTimeout`, after which the gateway exits with 126 and the log has
-  what it was waiting for. A worker that says `fatal`, speaks another version of the
-  protocol, or closes the connection before `ready` does not end the wait: its own
-  container starts it again, and the gateway connects again. Why the last attempt was
-  of no use is the detail of `workload.initialized` meanwhile.
-- **Gates.** `workload.started` is the connection: `pending` with "connecting to …"
-  and the error, `passed` with "connected to …", `failed` when a gateway that was ready
-  loses it. `workload.initialized` is `ready`, with the stages of `status` frames as its
-  detail before it.
-- **When the connection is lost** the calls in flight fail with `upstream`, the gateway
-  is not ready, and it connects again, at once and then every second, for as long as it
-  takes. It stays live, as section 6.6.6 has it for an external workload.
-- **At a stop** the gateway sends `drain` and closes the connection. It does not send
-  `stop`: the worker is not its to end, and a gateway that restarts finds the function
-  still loaded (0.4 s to ready in the end-to-end test, with an `init_context` of 0.5 s
-  that does not run again).
-- **Addresses** are held to the rule of a server's: a Unix socket or a loopback address
-  unless `allowRemote`. The protocol has no authentication and no encryption.
-  `workers` above 1 is refused with `address`.
-- **The reference worker listens** with `--listen unix:///path` or `tcp://host:port` in
-  place of `--fd`. It loads the function at the first `hello`, so that the gateway sees
-  the stages, and once: later connections get `ready` at once. An async function keeps
-  one event loop through all its connections, the one `init_context` ran on. What is in
-  flight when a connection ends is given up and never answered on the next one. On
-  SIGTERM it finishes the event it is handling and exits with 0; when idle, at once.
-- **The specification** has a section for external workers (section 8 of
-  [worker-protocol.md](../spec/worker-protocol.md)), and says what it left open before:
-  a worker sends nothing before `hello`, and does not answer a `hello` of another
-  version with `ready`.
-- **Conformance.** `test/worker` drives a worker as the gateway does, with a codec of
-  its own, and checks it section by section of the specification: 17 checks at first, against
-  the reference worker and against a second one in Go written from the document alone
-  (`test/worker/sampleworker`), each managed and listening, each with one event at a time
-  and with four. `DH_WORKER_COMMAND` and `DH_WORKER_ADDRESS` point it at another worker.
-  Writing it found a defect of the reference worker's new mode: a connection that it
-  meant to close after a malformed frame stayed open, held by a buffered reader.
-
-After the review of the phase (2026-12-28; the review documents are in the history of the repository), which found the
-connection to a worker wanting when one side is slow, silent or leaves early:
-
-- **A call is not held by the write of its event.** The call returns at its deadline,
-  or when its client leaves, and the calls that wait to write after it stop waiting at
-  their own deadlines. The frame is not cut: its rest is written behind the call, and
-  `cancel` after it, so the worker and the other calls on it are untouched. The link is
-  given up, which for an external worker means a new connection and for a managed one
-  a new process, only when a write makes no progress for 20 s (`StallTimeout`), or at
-  a stop, where what the gateway says to a worker is given two seconds. This is code
-  that managed workers share and that phase 1 wrote. (The first form of this fix gave
-  the link up as soon as a call ended with a part of its frame written. A busy worker
-  was then killed by any client that sent a large body and left; the follow-up of the
-  review found it.)
-- **Streams, on a shared connection.** The reader of the connection used to wait for
-  the reader of one stream, and every other answer behind it. A worker that takes one
-  event at a time keeps that pacing, which is flow control from the client to the
-  handler at no cost in memory. One that takes several has a queue for each stream,
-  bounded at 8 MiB (`StreamBacklog`, not in the configuration): a stream that passes
-  it is ended with an error, its client is cut, and the worker is sent `cancel`. The
-  protocol has no flow control for one event, so the choice is between this bound
-  and blocking; the specification states it.
-- **The calls in flight are not bounded at the first start** for an external worker:
-  the pool holds each call to what the worker takes now, and the pipeline has no bound
-  of its own unless `maxInFlight` is set. The wait for a place is then inside the
-  workload, and counted in `dh.gateway.upstream.duration` and not in
-  `dh.gateway.wait.duration`.
-- **States are reported in order**, under one lock, and the one that ends the wait of
-  the start is reported before the start returns.
-- **Why a connection was of no use is kept** until the worker is ready: a `fatal`, a
-  frame that is not one (which the gateway says it closed for), are in the detail
-  after the "connection refused" that follows them.
-- **TCP connections are probed** from both sides after 10 s of silence, every 5 s, 3
-  times.
-- **The reference worker that listens** gives what connected 5 s to say `hello`; is not
-  ended by a gateway that leaves while `init_context` runs, which for an async function
-  it was; stops on a signal also while it waits for a `hello`; answers an event that
-  arrived with the signal before it stops; takes the frame limit of each gateway;
-  removes only a socket at its path, and at its end only its own; takes a mode for the
-  socket; and warns when it listens beyond the loopback.
-- **Refused by `validate`:** a port that is not one, a socket path that names a
-  directory, and `restart` with `address`.
-- **`extproc`** is shown each message whole, without a copy when it came in one piece:
-  the member that names the phase is found also after a larger one.
-- **A WebSocket connection whose frames are read** keeps its half-close: a client that
-  ended its side still gets what the server answers.
-- The conformance suite has three more checks, 20 in all: a first frame that is not
-  `hello`, a gateway that leaves before `ready`, a peer that says nothing.
-
-Left as it is, and said in the specification: with a `concurrency` above 1, a plain
-handler that a closed connection left running keeps its thread until it returns, while
-the next `ready` announces the full concurrency.
-
-After the follow-up of that review, which found three defects in the fixes themselves:
-
-- The end of a call interrupts its write from another goroutine. An interruption that
-  came late, when its write was over, could end the write of the call that followed,
-  which then failed with a timeout it never asked for. Each write now has a turn, and
-  an interruption of another turn does nothing.
-- What passes the chunks of a stream on stops waiting for its reader whenever the
-  reader leaves: also after the gateway cut the stream itself, and after the worker
-  had ended it with chunks still to pass. It used to wait for good in both cases.
-- A response says when its stream was cut by the workload (`StreamCut`), and the
-  `http` interface then ends the write that waits for the client: a client that reads
-  nothing loses its connection and its place at once, as the documents said.
-- `extproc` is shown the first bytes of a message and asks for the whole only when the
-  phase is not in them: a message arrives in as many pieces as the connection
-  delivered it in, 66 for one of a megabyte, and putting it together costs its size.
-- The reference worker says it is idle before it looks whether it is to stop, at every
-  wait: a signal between the two was noted and ended nothing.
-- Why the last connection was of no use is part of the detail at any moment, also
-  while the next attempt is under way and at the end of `initTimeout`.
-
-After the second follow-up, which found those fixed and one limit left:
-
-- **`workload.stallTimeout`** (decision of 2026-12-28: configurable). A worker that
-  takes nothing of a frame for 20 s is given up. An `async` function that blocks its
-  event loop takes nothing either, for as long as its code runs: with a `concurrency`
-  above 1 and a second call that waits to be written, one that blocks for longer was
-  ended like a frozen worker. The time is now the configuration's, for `python` and
-  `worker` workloads, and `0s` is never. The README says that an `async` handler must
-  not block its loop, what happens when it does, and the two ways out: a thread, or
-  this setting. The other option of the review, not to give a managed worker up while
-  it has calls in flight within their deadlines, was not taken: a worker frozen under
-  calls without a deadline would never be found.
-- A client that cancels within 50 ms of its own deadline was ended by that deadline,
-  and the gRPC relay says so (`DEADLINE_EXCEEDED`, not `CANCELLED`): the client counts
-  its deadline from when it sent the call, the gateway from when the call arrived, so
-  the client always gives up first. Only a client that did cancel is read this way; an
-  answer of the workload that arrives in that time is relayed as it is.
-- The bytes of `Event.Body` must not change after the event was handed to a workload,
-  also once `Invoke` has returned: the rule is written on the type, since the rest of
-  a frame may be written after its call.
-- How much of a message an interface is shown is one constant of the relay
-  (`relay.HeadBytes`), which `extproc` uses.
+same protocol if measurements show the need.
 
 #### 6.6.2 Events to a `server` workload: not supported
 
@@ -832,27 +740,28 @@ core types or the pipeline has to change to add it.
 #### 6.6.3 Pass-through (`server`)
 
 For a workload that already implements the interface's protocol. The gateway relays and
-does not transform. It reads only what it needs for telemetry.
+does not transform. It reads only what it needs for telemetry. The relays are in
+`pkg/iface/relay`.
 
 | Interface | Relay | What the gateway reads |
 |---|---|---|
-| `http` | `httputil.ReverseProxy`, immediate flush, no body buffering, HTTP/1.1 and h2c, Upgrade supported | method, route template if configured, status, sizes |
+| `http` | `httputil.ReverseProxy`, immediate flush, no body buffering, HTTP/1.1 and h2c, Upgrade supported | method, path, status, sizes. The span is named by the method; the path is its attribute `url.path` |
 | `openai` | the same reverse proxy | operation from the path; model, streaming flag, token usage through body observers (section 6.7.1) |
 | `openinference` REST | the same reverse proxy | model name and version from the path |
 | `openinference` gRPC | `grpc.UnknownServiceHandler` with a pass-through codec: frames are forwarded without decoding | RPC name; `model_name`, `model_version`, `id` by scanning the first protobuf fields, without touching tensor contents |
-| `openinference` gRPC, REST-only workload | existing gRPC ⇄ REST conversion (`translate: true`) | full request (decoded anyway) |
+| `openinference` gRPC, REST-only workload | gRPC ⇄ REST conversion (`translate: true`) | full request (decoded anyway) |
 | `extproc` | the same gRPC stream relay | stream lifetime, message count per phase |
-| `websocket` | frame relay in both directions | message count and sizes |
+| `websocket` | the HTTP relay, with its upgrade | message count and sizes, from the frame heads |
 
 Options, all off by default because they need decoding or buffering:
 
-- `validate: true` on `openinference`: apply today's tensor validation before relaying.
+- `validate: true` on `openinference`: check the tensors before relaying.
 - `maxBodySize` on `http` and `openai`: enforced with a counting reader, no buffering.
 
 The gateway answers no relayed route itself: `/v2/health/*`, `/v1/models`, `/health`,
 gRPC health and reflection all reach the workload. Probes use `:8082` (section 6.10).
 
-As implemented in phase 5 (`pkg/iface/relay`, used by the three interfaces):
+**HTTP relay**
 
 - **What a request gains on its way.** The peer the gateway saw is added to
   `X-Forwarded-For`, and what a proxy before the gateway wrote in the `Forwarded` and
@@ -879,9 +788,9 @@ As implemented in phase 5 (`pkg/iface/relay`, used by the three interfaces):
 - **A defect of the gateway is not the workload's failure.** A panic in the code of an
   interface while a request is relayed is logged with its stack and answered 500
   without `X-DH-Gateway-Error`; it is not reported as `upstream`.
-- **A gRPC status without a message** is the head of the answer and its end at once. It
-  is not flushed ahead of the end, as every other head is: a client would see a stream
-  that ends without a status.
+
+**gRPC relay**
+
 - **gRPC frame relay.** One server with no service registered and a codec that does
   not decode, so every method of every service is relayed, as the bytes it came in.
   Metadata passes in both directions, binary values included; the deadline of the
@@ -895,6 +804,9 @@ As implemented in phase 5 (`pkg/iface/relay`, used by the three interfaces):
   loopback interface, and the `user-agent`, which is that of the gateway. The limits on
   the size of a message are the workload's: the relay has none, except for the message
   that `validate` decodes (below).
+- **A gRPC status without a message** is the head of the answer and its end at once. It
+  is not flushed ahead of the end, as every other head is: a client would see a stream
+  that ends without a status.
 - **Reading the first message.** An interface that reads the first message of a call
   (`openinference`, for the name and the version of the model and the `id` of the
   request, which is the span attribute `dh.request.id`) is shown it before the call is
@@ -912,6 +824,13 @@ As implemented in phase 5 (`pkg/iface/relay`, used by the three interfaces):
   Both are read from the clock, since either side may notice first. A call that the
   gateway cuts when it stops waiting at a shutdown is `shutdown`, not a client that
   cancelled.
+- A client that cancels within 50 ms of its own deadline was ended by that deadline, and
+  the relay says so (`DEADLINE_EXCEEDED`, not `CANCELLED`): the client counts its deadline
+  from when it sent the call, the gateway from when the call arrived. An answer of the
+  workload that arrives in that time is relayed as it is.
+
+**`openinference`**
+
 - **`translate`** answers the whole service from the REST API of the workload:
   `ModelInfer`, and also liveness, readiness and metadata, which the gateway does not
   answer from its own configuration. The metadata of the call becomes headers of the
@@ -939,26 +858,28 @@ As implemented in phase 5 (`pkg/iface/relay`, used by the three interfaces):
   several times its size: one over 512 MiB, the limit of a REST request, is refused
   with `RESOURCE_EXHAUSTED`.
 
-As implemented in phase 6, for `extproc` and `websocket`:
+**`extproc`**
 
-- **`extproc`** in front of a server is the gRPC frame relay of `openinference`, with
-  one addition: an interface can be shown the first bytes of every message of a call,
-  in both directions, and add attributes to the span when the call ends. Of each
-  message the gateway reads which phase it is of, which is the number of the first
-  member of `ProcessingRequest` or `ProcessingResponse` that names one, and nothing of
-  the headers and bodies. A stream is one call: its span has the messages each way, the
-  count of each phase Envoy asked about, and whether the processor answered the request
-  itself (`immediate_response`). The counter `dh.extproc.messages` has direction and
-  phase. Health and reflection are relayed like any call. `type` and
-  `processingOptions` are refused: the server is the processor. `maxConcurrentStreams`
-  and `gracefulShutdownTimeout` keep their meaning, the second as a shorter wait than
+- The interface is shown the first bytes of every message of a call, in both directions,
+  and asks for the whole only when the phase is not in them. It reads which phase a message
+  is of, which is the number of the first member of `ProcessingRequest` or
+  `ProcessingResponse` that names one, and nothing of the headers and bodies.
+- A stream is one call: its span has the messages each way, the count of each phase Envoy
+  asked about, and whether the processor answered the request itself
+  (`immediate_response`). The counter `dh.extproc.messages` has direction and phase.
+- Health and reflection are relayed like any call. `type` and `processingOptions` are
+  refused: the server is the processor. `maxConcurrentStreams` and
+  `gracefulShutdownTimeout` keep their meaning, the second as a shorter wait than
   `drainTimeout` and unset by default.
-- **`websocket`** in front of a server is the HTTP relay, with its upgrades: the bytes
-  of the connection are copied both ways, so the handshake, the subprotocol, the
+
+**`websocket`**
+
+- The bytes of the connection are copied both ways, so the handshake, the subprotocol, the
   extensions (compression among them), pings and the closing handshake are between the
-  client and the server. The frame relay of the plan is this, and not a WebSocket
-  ended on each side: that would negotiate extensions twice and frame messages anew.
-  What the interface adds is a reader of frame heads on the bytes as they pass. It
+  client and the server. A WebSocket ended on each side would negotiate extensions twice
+  and frame messages anew. A half-close is kept: a client that ended its side still gets
+  what the server answers.
+- What the interface adds is a reader of frame heads on the bytes as they pass. It
   counts complete messages and the bytes of their payloads, as they are on the wire,
   in each direction, and notes the status of a close frame. Bytes that are not frames
   of the protocol stop the reading, not the relay. The counters `dh.websocket.messages`
@@ -973,19 +894,19 @@ As implemented in phase 6, for `extproc` and `websocket`:
 
 #### 6.6.4 In-process (`tvm`)
 
-The TVM runtime stays in-process (cgo, build tag, one OS thread owning each copy of the
-Relax VM) and becomes a `Workload` that also implements `TensorInvoker` and
+The TVM runtime runs in the gateway (cgo, build tag, one OS thread owning each copy of the
+Relax VM) and is a `Workload` that also implements `TensorInvoker` and
 `TensorMetadataProvider`.
 
 - gRPC with `raw_input_contents`: the raw bytes are handed to TVM as tensors backed by the
   request buffer; outputs are returned as `raw_output_contents`. No JSON, no per-element
   conversion.
 - gRPC with typed `contents` and REST: decoded once, directly into typed tensors.
-- `Invoke` remains for the JSON form.
+- `Invoke` takes the JSON form.
 
-This removes the round trip of section 3.2 item 9. The alternative deployment, the Rust
-TVM runtime as a `server` workload behind OpenInference pass-through, needs no extra code
-and gives crash isolation at the cost of one relay hop; section 10 measures both.
+In-process is the default on every target (decision D8). The alternative deployment, the
+Rust TVM runtime as a `server` workload behind OpenInference pass-through, needs no extra
+code and gives crash isolation at the cost of one relay hop.
 
 #### 6.6.5 Run to completion (`job`)
 
@@ -997,7 +918,7 @@ delay at the end.
 dhgateway run
   └─ run the prepare step, if any (failure: exit 126)
   └─ start the workload process (stdout/stderr inherited, TRACEPARENT in the environment)
-  └─ forward SIGTERM/SIGINT; enforce the optional timeout
+  └─ forward SIGTERM/SIGINT, with 30 s to end; enforce the optional timeout, with 5 s to end
   └─ wait; record span, duration and exit code; flush telemetry
   └─ exit with the code of section 4.4
 ```
@@ -1006,7 +927,8 @@ dhgateway run
 handler:handler`. It does, in one process:
 
 1. import the handler module (failure: exit 2);
-2. build `context`; call `init_context(context)` if defined (failure: exit 2);
+2. build `context`; call `init_context(context)`, then `after_fork(context)`, if defined
+   (failure: exit 2);
 3. call `handler(context, event)` once. `event` is a job event: `trigger.kind == "job"`,
    empty body. An `async def` handler runs on the same event loop as an async
    `init_context`, as it does in a service;
@@ -1037,10 +959,10 @@ A workload is **managed** when the gateway starts it (`python`, `command`, and `
 | | Managed | External |
 |---|---|---|
 | Started by | the gateway, as a child in the same container | someone else (sidecar container, same container entrypoint) |
-| Signals | forwarded to the child's process group | not the gateway's concern |
+| Signals | sent to the child's process group | not the gateway's concern |
 | Zombies | the gateway is a child subreaper and reaps | – |
 | stdout/stderr | inherited | – |
-| Exit | service: according to `restart` (below), in-flight calls fail with `ErrUpstream`; job: the run is over | calls fail with `ErrUpstream` until the probe passes again |
+| Exit | service: according to `restart` (below), in-flight calls fail with `ErrUpstream`; job: the run is over | calls fail with `ErrUpstream` until the workload is reached again |
 | Liveness | fails after 5 consecutive failed restarts | never fails because of the workload |
 
 **Prepare step.** `workload.prepare` is a command the gateway runs once, to completion,
@@ -1061,18 +983,23 @@ script: create the virtual environment, install the requirements.
 
 `restart` says what happens when a managed service process exits:
 
-- `always`: restart it in place with backoff (1 s to 30 s). Default for the Python pool,
-  where one worker of several died.
-- `never`: drain and exit with the child's exit code, so Kubernetes restarts the container
-  and reports the reason and the restart count. Default for a managed `server`: it is the
-  whole workload, reloading it takes as long as a container restart, and today an engine
-  that dies is visible on the pod.
+- `always`: restart it in place with backoff (1 s to 30 s). Default for `python` and
+  managed `worker` workloads, where one worker of several died.
+- `never`: drain and exit with the child's exit code (1 when that is 0), so Kubernetes
+  restarts the container and reports the reason and the restart count. Default for a
+  managed `server`: it is the whole workload, and reloading it takes as long as a
+  container restart.
+
+What a managed server started goes with it. When the server has exited, the processes left
+in its group are killed before it is started again or the gateway exits: a worker that
+outlives its parent holds the port and the memory that the next server needs. A stop that
+comes while the server is being started stops it too.
 
 #### 6.6.7 Readiness
 
 Readiness is an explicit, ordered list of **gates**. The gateway is ready when every gate
 has passed. Each gate has a name, a state and a detail text; all of them are returned by
-the health endpoint, logged on every change and counted in the metrics (section 6.10).
+the health endpoint and logged on every change.
 
 | Gate | Passes when |
 |---|---|
@@ -1092,24 +1019,33 @@ waits on a model that is still loading.
   has returned (awaited when it is `async def`) and the handler is resolved. Before that
   it sends `status` frames (`importing`, `init_context`), so the detail text can say
   "init_context running in 1 of 2 workers for 42 s".
+  "init_context in 1 of 2 workers".
 - At startup `workload.initialized` needs **every** worker. Afterwards the gateway stays
   ready while at least one worker is ready, and reports the reduced capacity in the
   detail text.
-- With `preload`, `init_context` runs once in the parent; the gate passes when every
-  forked worker has reported `ready`.
+- With `preload`, `init_context` runs once in the loading process; the gate passes when
+  every forked worker has reported `ready`.
 - `init_context` raising, or `initTimeout` expiring, is not "not ready forever": the
   gateway logs the traceback and exits with code 2, so the pod shows the failure.
 - Whatever must be finished before traffic belongs in `init_context`. Work it starts in
   the background is not waited for.
 
-**OpenAI servers: ready when the models are loaded.**
+**Servers**
 
-`workload.initialized` is made of up to two checks, both repeated every `period`:
+`workload.initialized` is made of the checks the configuration names, all repeated every
+`period`. Without any, it is the check of the protocol, in the table below.
 
-1. `readiness.httpGet`: the engine's own health route answers 2xx.
-2. `readiness.models`: `GET /v1/models` answers 200 and lists every given name. Core puts
-   there the served model name and the names of the adapters. Without names the check
-   cannot say anything about models and is left out.
+- `readiness.httpGet`: a path that answers 2xx, asked as it is written, with its query.
+- `readiness.models`: for `openai`, `GET /v1/models` answers 200 and lists every given
+  name: Core puts there the served model name and the names of the adapters. For
+  `openinference`, each model says it is ready.
+- `readiness.tcp: true`: a connection, in place of the check of the protocol.
+- `readiness.grpc: true`: over gRPC what is asked over HTTP by default; for `extproc`, that
+  the gRPC connection is ready. An `openinference` server that has gRPC only is asked over
+  gRPC without it.
+
+`httpGet`, `models` and `grpc` are refused at startup when they do not fit the server or
+the interface.
 
 `workload.warm`, when `readiness.warmup` is set, sends one real request once per workload
 start and requires a 2xx answer:
@@ -1127,59 +1063,43 @@ readiness:
 "Listed" and "loaded" are not the same thing for every engine: an engine that loads
 lazily lists a model that is only on disk. The warm-up request is the one check that
 means "the model is in memory and answers" whatever the engine, at the cost of one
-inference at start. It is marked as internal and is not counted as user traffic.
+inference at start. It carries the header `X-DH-Warmup: 1` and does not pass through the
+pipeline, so it is not counted as user traffic. An answer that is not 2xx leaves the gate as it is
+(`pending` while the gateway starts, `failed` once it had been ready), and the request is
+sent again at the next period: an engine that answers 503 while it loads is waited for.
 
-**Other workloads**
+**By workload**
 
 | Workload | `workload.initialized` |
 |---|---|
-| `worker` (non-Python) | `ready` frame from every process |
-| `server` + `http` | TCP connect, or `readiness.httpGet` |
+| `python`, managed `worker` | `ready` frame from every process |
+| external `worker` | `ready` frame on the connection |
+| `server` + `http`, `openai`, `extproc` or `websocket` | a connection |
 | `server` + `openinference` | `GET /v2/health/ready` or gRPC `ServerReady`; with `readiness.models`, also `GET /v2/models/<name>/ready` |
-| `server` + `extproc` | gRPC connection ready |
 | `tvm` | model loaded into the VM |
 | job | no gates; the health endpoint reports live and ready while the job runs |
 
-`readiness.{period, timeout, failureThreshold}` tune the repeated checks. After startup,
-`failureThreshold` consecutive failures make the gateway not ready again; `workload.warm`
-is run again only after the workload restarts.
+**After the first readiness, for servers**
 
-As implemented in phase 5 (`pkg/workload/server`):
-
-- `readiness.tcp: true` asks for a connection only, in place of the check of the
-  protocol, and `readiness.grpc: true` asks over gRPC what is asked over HTTP by
-  default. A server that has gRPC only is asked over gRPC without it. With an `openai`
-  interface, whose APIs are HTTP, `readiness.grpc` is refused at startup, as `httpGet`
-  and `models` are when they do not fit the server. A path of `httpGet` is asked as it
-  is written, with its query.
-- The connection to a gRPC server is tried again at about the period of the checks,
-  and at once when a check fails: with the defaults of gRPC the wait between two
-  attempts grows to two minutes, and a server that listens late would be seen that
-  late, by the checks and by the relay alike.
-- The warm-up request carries the header `X-DH-Warmup: 1`. An answer that is not 2xx
-  leaves the gate as it is (`pending` while the gateway starts, `failed` once it had
-  been ready), and the request is sent again at the next period: an engine that answers
-  503 while it loads is waited for.
+- `readiness.{period, timeout, failureThreshold}` tune the repeated checks.
+  `failureThreshold` consecutive failures make the gateway not ready again; `workload.warm`
+  is run again only after the workload restarts.
 - An external server that can no longer be connected to is taken to have restarted:
   `workload.started` fails, with `workload.initialized` and `workload.warm`, and the
-  warm-up request is sent again when it is back. A
-  connection that is refused says so at once. One that only takes too long, as with a
-  server under load, does when `failureThreshold` of them failed in a row: a warm-up
-  request may cost an inference.
-- `initTimeout` bounds the first wait for the server, all of it: the checks, the
-  warm-up request, which is cancelled when the time is over, and the waits between
-  two starts with `restart: always`. When it passes the gateway exits with 126, and the
-  log has what did not pass. It bounds nothing after the first readiness: a server that
-  exits later is started again however long ago that was.
-- A managed server that exits before it was ever ready ends the gateway with its own
-  exit code (1 when that is 0), as one that exits later does. With `restart: always`
-  the gates go back while it is started again, `workload.warm` included: to `pending`
-  for a gateway that was never ready, to `failed` for one that was. The gateway is not
-  live after five restarts in a row that did not bring it back.
-- What a managed server started goes with it. When the server has exited, the
-  processes left in its group are killed before it is started again or the gateway
-  exits: a worker that outlives its parent holds the port and the memory that the next
-  server needs. A stop that comes while the server is being started stops it too.
+  warm-up request is sent again when it is back. A connection that is refused says so at
+  once. One that only takes too long, as with a server under load, does when
+  `failureThreshold` of them failed in a row: a warm-up request may cost an inference.
+- The connection to a gRPC server is tried again at about the period of the checks, and at
+  once when a check fails: with the defaults of gRPC the wait between two attempts grows to
+  two minutes, and a server that listens late would be seen that late.
+- With `restart: always` the gates go back while the server is started again,
+  `workload.warm` included: to `pending` for a gateway that was never ready, to `failed`
+  for one that was.
+
+**`initTimeout`** bounds the first wait, all of it: for a server, the checks, the warm-up
+request, which is cancelled when the time is over, and the waits between two starts with
+`restart: always`. When it passes, the gateway exits (section 4.4) and the log has what
+did not pass. It bounds nothing after the first readiness.
 
 **How it is exposed**
 
@@ -1187,42 +1107,44 @@ As implemented in phase 5 (`pkg/workload/server`):
 |---|---|
 | `GET /startup` | 200 once all gates have passed for the first time, then always 200. For a Kubernetes `startupProbe` with a long budget, so slow model loading does not need a loose liveness probe. |
 | `GET /ready` | 200 while all gates pass; 503 otherwise and while draining |
-| `GET /live` | 200 unless a managed workload exceeded its restart budget |
+| `GET /live` | 200 unless a managed workload exceeded its restart budget (five restarts in a row that did not bring it back) |
 
 All three return the same JSON body, so the reason is visible to a person and to Core:
 
 ```json
 {
   "ready": false,
-  "phase": "initializing",
+  "phase": "starting",
   "gates": [
     {"name": "workload.prepared", "state": "passed", "after": "37.5s"},
-    {"name": "workload.started", "state": "passed", "after": "0.4s"},
+    {"name": "workload.started", "state": "passed", "after": "400ms"},
     {"name": "workload.initialized", "state": "pending", "for": "42s",
-     "detail": "init_context running in 1 of 2 workers"},
+     "detail": "init_context in 1 of 2 workers"},
     {"name": "workload.warm", "state": "skipped"},
     {"name": "interfaces.listening", "state": "waiting"}
   ]
 }
 ```
 
-Each gate change is one log line with the time it took ("workload.initialized passed
-after 83.2s").
+- `phase` is `starting`, `ready`, `not ready`, `draining`, or `failed: <reason>`.
+- The state of a gate is `waiting`, `pending`, `passed`, `skipped` or `failed`. `after` is
+  the time a gate that was pending took to pass; `for` is how long it has been pending or
+  failed.
+- Each change is one log line, `readiness gate`, with the members `gate`, `state`,
+  `detail` and `after`.
+- Once the gateway is stopping, a workload no longer changes its gates.
 
 ### 6.7 Interfaces
-
-Interfaces keep what they do today. What changes is the call into the pipeline and, where
-it applies, the choice of path.
 
 | Interface | Event path | Stream path (pass-through) |
 |---|---|---|
 | `job` | – | – Run to completion (section 6.6.5). |
 | `http` | `net/http` with h2c. Any method and path; query to `fields`; body buffered up to `maxBodySize` (default 4 MiB). A generator return value is sent chunked. | Reverse proxy. |
 | `openai` | – | Reverse proxy with GenAI telemetry (section 6.7.1). |
-| `openinference` | Today's REST and gRPC servers, validation, conversion. Uses `TensorInvoker` when available, else the JSON event. | REST proxy, gRPC relay, optional translation. |
-| `extproc` | Today's phases and processor types (`preprocessor`, `postprocessor`, `observeprocessor`, `wrapprocessor`). Each stream has a context; worker timeouts become deadlines. Graceful stop within `gracefulShutdownTimeout`. | gRPC stream relay. Processor types do not apply. |
-| `websocket` | Today's stream and discrete processors, one for each client. Replies go to the connection that sent the message (today: the last connected client). Section 6.7.4. | Frame relay. |
-| `rtsp`, `mjpeg` | Today's pipelines, reconnect logic and sinks, with the latest-frame buffer. Section 6.7.4. | – |
+| `openinference` | REST and gRPC servers of the protocol, validation, conversion (section 6.7.3). Uses `TensorInvoker` when available, else the JSON event. A request may have up to 512 MiB; one that becomes an event, up to 63 MiB. | REST proxy, gRPC relay, optional translation. |
+| `extproc` | The phases of ext_proc and the processor types `preprocessor`, `postprocessor`, `observeprocessor`, `wrapprocessor`. Each stream has a context. Graceful stop within `gracefulShutdownTimeout` (default 15 s); at most `maxConcurrentStreams` (default 100). | gRPC stream relay. Processor types do not apply. |
+| `websocket` | Stream and discrete processors, one for each client. Replies go to the connection that sent the message. Section 6.7.4. | HTTP relay with upgrade. |
+| `rtsp`, `mjpeg` | A reader that reconnects, the latest-frame buffer, sinks. Section 6.7.4. | – |
 
 #### 6.7.1 `openai` interface
 
@@ -1255,31 +1177,40 @@ forwarded as they arrive and the observer sees a copy of each chunk; nothing is 
 and the body is never rebuilt.
 
 - JSON request: a scanner that tracks nesting depth and string state and compares
-  top-level keys only (`model`, `stream`, `max_tokens`, `temperature`). It skips over
-  values without decoding them, which matters for prompts with inline images.
+  top-level keys only (`model`, `stream`, `temperature`, and the limit of the answer:
+  `max_tokens`, `max_completion_tokens` or `max_output_tokens`). It skips over
+  values without decoding them, which matters for prompts with inline images. A `null`
+  leaves its attribute unset.
 - JSON response: the same scanner for `id`, `model`, `usage`, `choices[].finish_reason`.
-- SSE response: the time of the first event that carries output (as implemented,
-  below); then each event is checked with a byte search for `"usage"` and only matching
-  events are parsed.
-- A compressed response body is not decoded: its usage attributes are left unset and
-  `dh.gateway.observe.skipped` is incremented.
+  An answer that is not 2xx is not read.
+- SSE response: the time of the first event that carries output (below); then each event
+  is checked with a byte search for `"usage"` and only matching events are parsed.
+- An event of a stream that is longer than 256 KiB, as the last event of a response
+  that repeats the whole of it, is not held: its usage, model, id and the reasons its
+  choices ended are read as its pieces pass.
+- A compressed body, of a request or of a response, is not decoded: its attributes are
+  left unset and `dh.gateway.observe.skipped` is incremented. The counter has the
+  attributes `body` (`request` or `response`) and `reason`: `compressed`, or
+  `split_event` for a stream with an event in several data lines, which are read one by
+  one.
 - A scan error leaves the attribute unset. It never affects the relayed call.
 
-**Telemetry.** OpenTelemetry GenAI semantic conventions, pinned to one version in phase 5
-(they were still marked as in development when this was written):
+**Telemetry.** OpenTelemetry GenAI semantic conventions, version 1.41.0:
 
-- span attributes: `gen_ai.operation.name`, `gen_ai.request.model`,
-  `gen_ai.response.model`, `gen_ai.response.id`, `gen_ai.response.finish_reasons`,
+- span attributes: `gen_ai.operation.name`, `gen_ai.provider.name`,
+  `gen_ai.request.model`, `gen_ai.request.stream`, `gen_ai.request.max_tokens`,
+  `gen_ai.request.temperature`, `gen_ai.response.model`, `gen_ai.response.id`,
+  `gen_ai.response.finish_reasons`, `gen_ai.response.time_to_first_chunk`,
   `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`. The operation name uses the
   convention's value where one exists (`chat`, `text_completion`, `embeddings`) and the
   path suffix otherwise;
-- metrics: request duration, time to first token, time per output token, token usage by
-  type (section 6.10). Metric attributes use the model reported by the server, not the
-  one sent by the client, to keep cardinality bounded;
+- metrics: request duration, time to first token of streams, time per output token, token
+  usage by type (section 6.10). They carry `error.type` for a call that failed: the status
+  of the server, the reason of a gateway error, `client_closed`, or `internal` for a
+  defect of the gateway;
 - content capture is opt-in and capped, as on every interface.
 
-As implemented in phase 5, with version 1.41.0 of the conventions, the last one that the
-OpenTelemetry Go module carries for generative AI:
+The choices behind them:
 
 - The names are written out in `pkg/iface/openai/observe.go`, so that the version
   followed changes on purpose and not with a dependency. The histograms have the
@@ -1291,14 +1222,10 @@ OpenTelemetry Go module carries for generative AI:
   and writes it.
 - The span of a call is named by its operation when it starts, and by operation and
   model once the server has named the model in its answer.
-- Span attributes also carry `gen_ai.request.stream`, `gen_ai.request.max_tokens`,
-  `gen_ai.request.temperature` and `gen_ai.response.time_to_first_chunk`. Metrics carry
-  `error.type` for a call that failed: the status of the server, the reason of a
-  gateway error, `client_closed`, or `internal` for a defect of the gateway.
 - The token usage is the metric the conventions define, `gen_ai.client.token.usage`,
   though it is measured at the server side of the call.
 - `/realtime` is relayed as an upgraded connection. The duration of the session is
-  recorded and, since phase 6, its messages and their bytes in each direction, read from
+  recorded, with its messages and their bytes in each direction, read from
   the heads of the frames as they pass (`dh.websocket.messages.received` and `.sent` on
   the span, the counter `dh.websocket.messages`; section 6.6.3).
 - The time to the first token of a stream is taken at its first event that carries
@@ -1309,20 +1236,13 @@ OpenTelemetry Go module carries for generative AI:
   Events that only say the answer has begun (`response.created`, a chunk with the role
   alone) do not count. A stream in which nothing is recognised as output is timed at
   its first event.
-- A `null` in a request leaves its attribute unset.
-- An event of a stream that is longer than 256 KiB, as the last event of a response
-  that repeats the whole of it, is not held: its usage, model, id and the reasons its
-  choices ended are read as its pieces pass.
-- `dh.gateway.observe.skipped` has the attributes `body` (`request` or `response`) and
-  `reason`: `compressed`, or `split_event` for a stream with an event in several data
-  lines, which are read one by one.
 - A call the gateway refuses before relaying it, for lack of capacity or because it is
   stopping, is in `gen_ai.server.request.duration` with its `error.type`, like one that
   failed later.
-- The model in the metrics is the one the server names. This bounds the series only if
-  the server names its own model, and not the one a client asked for: llama.cpp's
-  server does, and its check asks for a made-up name to see it. An engine that repeats
-  the name of the client would need a bound in the gateway, which there is not.
+- The model in the metrics is the one the server names, not the one the client sent, to
+  keep cardinality bounded. This holds only if the server names its own model, as
+  llama.cpp's does. An engine that repeats the name of the client would need a bound in
+  the gateway, which there is not.
 - Content capture (`OTEL_TRACING_CONTENT`, section 6.5) records the bodies as they
   are, cut at the limit: the request as the client wrote it, and the answer or the
   first events of a stream. The structured form of the conventions
@@ -1337,12 +1257,12 @@ No idle timeout is applied to a stream unless `timeout` is set.
 **Token usage in streams.** A chat stream carries usage only when the client asked for it
 (`stream_options.include_usage`). The gateway does not add the option, because that would
 change the request and the response. Without it the stream's usage attributes and
-metrics are simply absent. Whether to offer an opt-in rewrite is deferred (D6).
+metrics are simply absent (decision D6).
 
 **Errors.** Errors produced by the gateway on this interface use the OpenAI error body
-(`{"error": {"message", "type", "code"}}`) with the statuses of section 6.4 and
-`X-DH-Gateway-Error`, so OpenAI client libraries report them correctly. Errors from the
-workload are relayed untouched.
+(`{"error": {"message", "type", "param": null, "code": "gateway_<reason>"}}`) with the
+statuses of section 6.4 and `X-DH-Gateway-Error`, so OpenAI client libraries report them
+correctly. Errors from the workload are relayed untouched.
 
 **Sensitive data.** `Authorization` and other credential headers are relayed and never
 logged or put on spans. Access-log lines for this interface carry no bodies and no query
@@ -1353,53 +1273,45 @@ turns body observation off and keeps only path-level telemetry); `provider` (the
 the engine, unset by default); `maxBodySize` (unset by
 default, since multimodal requests are large). Admission is unlimited by default.
 
-#### 6.7.2 Fit with Core's OpenAI-like runtimes
+#### 6.7.2 Integration profile for Core's OpenAI-like engines
 
-Checked against Core's `runtime-model-serve` and `runtime-kubeai` sources, last on the
-`main` branch at commit `e56c923` (2026-12-23). The engines Core starts itself all have
-the same shape: one container, one command, one HTTP port
-bound to `0.0.0.0`, advertised as `<service>/v1` with app protocol `openai`. That is the
-shape the `openai` interface expects, so they fit topology T1 with the layer volume:
+The engines Core starts itself all have the same shape: one container, one command, one
+HTTP port, advertised as `<service>/v1` with app protocol `openai`. That is the shape the
+`openai` interface expects, so they fit topology T1 with the layer volume. The engine's
+command is `workload.command`, bound to the loopback address:
 
-| Runtime | Core today | Behind the gateway | Readiness | Notes |
-|---|---|---|---|---|
-| vLLM (text, pooling, speech) | `python3 -m vllm.entrypoints.openai.api_server … --host 0.0.0.0 --port 8000` | same command as `workload.command`, bound to loopback | `httpGet: /health`, `models: [<served name>, <adapters>]` | `/tokenize`, `/pooling`, `/score`, `/rerank` relayed. The engine's own OTLP traces (`--otlp-traces-endpoint`) nest under the gateway span. |
-| SGLang | `/opt/sglang/bin/sglang serve … --host 0.0.0.0 --port 30000` | same | `httpGet: /health` | – |
-| TEI | `text-embeddings-router … --hostname 0.0.0.0 --port 3000` | same | `httpGet: /health` | `/v1/embeddings` recognised; native `/embed`, `/rerank`, `/predict` relayed with route-level telemetry. |
-| Ollama | `entrypoint.sh <model> <alias>`: starts the server, pulls the model, creates the alias | the script as `workload.command`, `OLLAMA_HOST` on loopback | `models: [<alias>:latest]` and a warm-up request | The server listens before the model is pulled, and lists a model, with its tag, before it is in memory. The script names the server's port for its own calls, and has to follow a change of it. Native `/api/*` (NDJSON) relayed with route-level telemetry. |
-| HuggingFace (KServe server) | Open Inference v2 on 8080, gRPC on 8081 | not adopted | – | Deprecated in Core: nothing is done for it. It would fit the `openinference` pass-through, with its OpenAI-style paths relayed at route level only, since an interface has one recogniser. |
-| KubeAI | a `Model` custom resource; pods and the `/openai/v1` proxy belong to the KubeAI operator | not applicable | – | Core does not create the pod, so it cannot put a gateway in it. KubeAI is itself the proxy. |
+| Runtime | Command and its address | Readiness | Notes |
+|---|---|---|---|
+| vLLM (text, pooling, speech) | `python3 -m vllm.entrypoints.openai.api_server … --host 127.0.0.1 --port <port>` | `httpGet: /health`, `models: [<served name>, <adapters>]` | `/tokenize`, `/pooling`, `/score`, `/rerank` relayed. The engine's own OTLP traces (`--otlp-traces-endpoint`) nest under the gateway span. |
+| SGLang | `/opt/sglang/bin/sglang serve … --host 127.0.0.1 --port <port>` | `httpGet: /health` | – |
+| TEI | `text-embeddings-router … --hostname 127.0.0.1 --port <port>` | `httpGet: /health` | `/v1/embeddings` recognised; native `/embed`, `/rerank`, `/predict` relayed: `/rerank` as a known operation, the others with route-level telemetry. |
+| Ollama | `entrypoint.sh <model> <alias>`, which starts the server, pulls the model and creates the alias; `OLLAMA_HOST` on loopback | `models: [<alias>:latest]` and a warm-up request | The server listens before the model is pulled, and lists a model, with its tag, before it is in memory. The script names the server's port for its own calls, and has to follow a change of it. Native `/api/*` (NDJSON) relayed with route-level telemetry. |
+| KubeAI | not applicable | – | A `Model` custom resource: pods and the `/openai/v1` proxy belong to the KubeAI operator, so Core cannot put a gateway in the pod. |
 
 Warm-up is set per engine (decision D11): on by default only where the engine loads the
-model lazily, which is Ollama in this list; off for vLLM, SGLang and TEI, which are
-expected to load before they listen. A run can override either way.
+model lazily, which is Ollama in this list; off for vLLM, SGLang and TEI, which load
+before they listen. A run can override either way.
 
-vLLM is the first runtime to adopt the interface; SGLang, TEI and Ollama follow once it
-is stable (decision D7).
+For each engine:
 
-What Core changes per engine:
+1. The layer is mounted and `dhgateway run` is the container command; the engine command
+   and its arguments are `workload.command`.
+2. The engine is bound to `127.0.0.1` on an internal port; the `openai` interface takes the
+   port the service exposes, so advertised URLs and feature lists are those of the engine.
+3. Container probes point at `:8082` (`/startup`, `/ready`, `/live`), and
+   `readiness.models` has the served names.
 
-1. Mount the layer and make `dhgateway run` the container command; the engine command and
-   arguments move into `workload.command`.
-2. Bind the engine to `127.0.0.1` on an internal port; the `openai` interface takes the
-   port the service exposes today, so advertised URLs and feature lists do not change.
-3. Point container probes at `:8082` (`/startup`, `/ready`, `/live`) and fill
-   `readiness.models` with the served names. Core's Java sources define no probes for
-   these pods today, so this adds a readiness signal that does not exist now.
-
-What does not change: images, model download, arguments passed by users, security
-context (the gateway is a static binary and runs as any user), `/metrics` scraping (the
-path is relayed).
+Images, model download, arguments passed by users, security context (the gateway is a
+static binary and runs as any user) and `/metrics` scraping (the path is relayed) are
+unaffected.
 
 Limits of the fit:
 
 - Engine-native APIs are relayed but not understood: no model or token attributes for
   Ollama's `/api/*` or TEI's `/embed`. Core advertises only `/v1` for these runtimes.
 - Token usage in streams depends on the engine and the client (W22). Where an engine has
-  a server option to always include usage, Core can set it; the gateway still does not
-  rewrite anything.
-- Endpoint paths and health routes above are to be confirmed against the engine versions
-  pinned in phase 5.
+  a server option to always include usage, Core can set it; the gateway does not rewrite
+  anything.
 
 #### 6.7.3 Tensors of the `openinference` interface
 
@@ -1436,7 +1348,7 @@ Python function holds, [test_tensors.py](../../py/tests/test_tensors.py) for the
   function may answer them. Python's `json` writes the bare words `NaN`, `Infinity` and
   `-Infinity` instead, which are not JSON: an answer of a function is read with them
   too. A gRPC client gets the values. A gRPC request with such a value for a function is
-  refused (`INVALID_ARGUMENT`), as today.
+  refused (`INVALID_ARGUMENT`).
 - **`BYTES`** are strings in the JSON form: the text when every element is UTF-8,
   otherwise base64 for every element, marked with the tensor parameter
   `"content_type": "base64"`. The binary forms carry the bytes, and the mark is dropped.
@@ -1455,11 +1367,6 @@ Python function holds, [test_tensors.py](../../py/tests/test_tensors.py) for the
   matching its metadata, and no value that is not finite.
 - **numpy** objects are not JSON: a function answers `array.tolist()`.
   `numpy.asarray(data, dtype=...)` reads every datatype, the three names included.
-
-Four of these rules differ from today's trigger: floats are written as floats (today
-`2`), the bare words of Python are read in an answer (today a 500), nesting must be
-regular (today only the count is checked), and an unknown REST path answers the JSON
-error of the protocol.
 
 #### 6.7.4 `mjpeg`, `rtsp`, `websocket` and the sinks
 
@@ -1498,10 +1405,12 @@ a caller that could be told "busy". They share one mechanism, in `pkg/iface/medi
 | `rtsp`, video, `video_output: h264` | the H.264 of the stream, not decoded: Annex B from the latest key frame, with the SPS and PPS before it, up to the latest frame | `video/h264`, `rtsp` | `url`, `media_type`, `frames`, `group` (a number that changes at every key frame), and `width`, `height` when the SPS gives them |
 | `websocket` | the latest message of a client or, with `is_stream`, the latest window of the bytes it sent | `application/octet-stream`, `websocket` | `connection`, which names the client |
 
-The window (`chunk_bytes`, `max_bytes`, `trim_bytes`) is the one of today: the stream is
-taken in chunks, the window holds the latest ones up to `max_bytes`, and it is due at
-the next `processing_interval` whenever a new chunk has arrived. The URL of a stream is
-given without its password, in events as in logs and telemetry.
+The window is set by `chunk_bytes`, `max_bytes` and `trim_bytes` (between 1 and
+`max_bytes`): the stream is taken in chunks, the window holds the latest ones up to
+`max_bytes`, and it is due at the next `processing_interval` (at least 1) whenever a new
+chunk has arrived. The URL of a stream is given without its password, in events as in logs
+and telemetry. A streamed answer of the function is not delivered: it is ignored, with a
+warning.
 
 **Sources**
 
@@ -1566,8 +1475,7 @@ given without its password, in events as in logs and telemetry.
   and the answer to what it sent goes back to it as one message: text when the body is
   UTF-8, binary otherwise. The answers of one client keep the order of what it sent.
 - At most `max_clients` are connected at the same time; one more is answered 503. The
-  default is the number of calls the workload takes (`workers × concurrency`), which is
-  what the number of workers of the trigger meant before.
+  default is the number of calls the workload takes (`workers × concurrency`).
 - A client that leaves cancels its call. At shutdown the port closes, the answers under
   way are sent, and the clients get a close frame with status 1001 (going away).
 - Each client is pinged every 30 s. One that shows no sign of life for 10 s after a
@@ -1586,55 +1494,20 @@ given without its password, in events as in logs and telemetry.
 | `websocket` | sends it as one message on a connection the gateway keeps open to `url` |
 | `webhook` | sends it as the body of an HTTP request to `url`, with `maxRetries` further attempts |
 
-The attributes are those of today, next to `kind`. A sink that listens fails the start of
+The attributes of a sink sit next to its `kind`. A sink that listens fails the start of
 the gateway when its port is taken. One that connects does not fail it when its
 destination is not there yet: the `websocket` sink tries again every 5 s and refuses what
 it is given meanwhile.
 
 The `rtsp` sink has one more attribute, `rtp_port`: the UDP port it sends RTP from to
 clients that ask for the UDP transport, with RTCP on the next one. It is even, 8000 by
-default as today, and 0 serves over TCP only, inside the RTSP connection, which is what
+default, and 0 serves over TCP only, inside the RTSP connection, which is what
 passes a Kubernetes Service. Two `rtsp` sinks in one gateway need different ones; the
 error of a port that is taken names the attribute.
 
-**Differences from today's triggers and sinks**
-
-- A function that is slower than its source is given the latest item. Today the MJPEG
-  reader waits for the function, frames queue in the connection to the camera, and the
-  function falls further and further behind.
-- `workers` count for media: that many frames are processed at the same time, and their
-  answers keep their order. Today one frame is processed at a time whatever the trigger
-  is given.
-- An RTSP session that ends is opened again. Today nothing happens after it, and the
-  function stays idle until the pod is restarted.
-- A stream with audio and video gives the audio interface its audio only. Today the
-  packets of the video are mixed into the window.
-- The frames of RTSP video are `image/jpeg` (today `application/octet-stream`), and
-  events carry the fields of the table above (today `rtsp` and `websocket` have none).
-- WebSocket: a window and answers for each client (today one window for all clients,
-  and every answer to the last one that connected); an answer that is not text is a
-  binary message (today always a text frame, which clients refuse).
-- Sinks are not sent an error of the function nor an empty answer (today an explicit
-  error status is sent, and `mjpeg` sends empty ones).
-- The `rtsp` sink gives its packets the time of their frame and sends audio in network
-  byte order. Today the time never advances, so a player such as ffmpeg stops after the
-  first frames, and little-endian samples go out as they are, which a client hears as
-  noise.
-- The `websocket` sink reads its connection: it answers the pings of its destination
-  and sees it close. Today a destination that pings, as Python's `websockets` does by
-  default, drops the connection every 40 s or so, and what is written until the next
-  attempt is lost.
-- The retries of the `webhook` sink end when the gateway stops; the `mjpeg` sink reports
-  a taken port at the start (today in the log only).
-- `processing_interval` must be at least 1 (0 stops today's processor) and `trim_bytes`
-  between 1 and `max_bytes` (today 0 lets the window grow without end).
-- An MJPEG stream that stalls is connected to again (today it is waited for without
-  end), and a WebSocket client that vanished loses its place (today it keeps it).
-- The UDP ports of the `rtsp` sink can be set (today 8000 and 8001 are fixed, so two
-  such sinks cannot start). The sink reads the size of a frame from its header and
-  decodes only a frame it has to crop (today every frame).
-- H.264 frames of an odd width or height keep their colour (today the planes are
-  misaligned and the JPEG is skewed, without an error).
+A JPEG goes to RTP with the time of its frame, and audio in network byte order. The
+`websocket` sink reads its connection, so it answers the pings of its destination and sees
+it close. The retries of the `webhook` sink end when the gateway stops.
 
 ### 6.8 Lifecycle
 
@@ -1643,8 +1516,8 @@ Service start:
 1. Load and validate config; fail fast (exit 125).
 2. Start the health server (not ready).
 3. Run the prepare step, if any (failure: exit 126).
-4. Start managed workloads; wait for the workload gates of section 6.6.7 (`initTimeout`,
-   default none).
+4. Start managed workloads, or connect to external ones; wait for the workload gates of
+   section 6.6.7 (`initTimeout`, default none).
 5. Start interfaces. Mark ready.
 
 Service stop (signal):
@@ -1652,9 +1525,14 @@ Service stop (signal):
 1. Mark not ready; interfaces stop accepting new work.
 2. Wait for in-flight calls, bounded by `drainTimeout` (default 20 s). An upgraded
    connection that an interface relays, such as a `/realtime` session, is a call in
-   flight: it is waited for, and cut when the time is over.
-3. Stop managed workloads (`stop` frame or SIGTERM; SIGKILL after 5 s).
+   flight: it is waited for. What is left when the time is over is cut, and has 2 s to
+   unwind.
+3. Stop managed workloads: workers by the `stop` frame, and SIGKILL after 5 s; a server by
+   SIGTERM, and SIGKILL after 10 s.
 4. Flush telemetry (2 s). Exit.
+
+The worst case is the sum of these: with the defaults, a pod with a managed server needs a
+grace period above 34 s.
 
 Job: load config, start the workload, wait, flush telemetry, exit with its code
 (section 6.6.5).
@@ -1677,7 +1555,7 @@ workload:
   # worker, server, command: the process to start (optional for worker and server)
   command: ["/app/server", "--port", "9090"]
 
-  # managed workloads: a command run to completion before the workload starts
+  # python, worker, server, command: run to completion before the workload starts
   prepare: {command: ["/bin/bash", "prepare.sh"], timeout: 0s}
 
   # worker, when not started by the gateway
@@ -1688,15 +1566,22 @@ workload:
   grpc: 127.0.0.1:9001
 
   # admission and deadlines, for every kind except command
-  maxInFlight: 0                      # default: workers × concurrency (python, worker); 0 = unlimited
+  maxInFlight: 0                      # default by kind, below; 0 = unlimited
   queueTimeout: 10s
   timeout: 0s                         # per call; 0 = none
-  initTimeout: 0s
+  initTimeout: 0s                     # python, worker, server; 0 = none
   stallTimeout: 20s                   # python, worker: no progress of a write for this long; 0 = never
-  readiness:                          # section 6.6.7
+  readiness:                          # server only; section 6.6.7
     httpGet: /health
     models: [my-model]
-    warmup: {path: /v1/chat/completions, body: {...}, timeout: 5m}
+    grpc: false                       # ask over gRPC
+    tcp: false                        # ask for a connection only
+    warmup:
+      path: /v1/chat/completions
+      method: POST                    # default
+      contentType: application/json   # default
+      body: {...}
+      timeout: 5m                     # default
     period: 1s
     timeout: 1s
     failureThreshold: 3
@@ -1716,19 +1601,20 @@ log: {level: info, accessLog: false}
 drainTimeout: 20s
 ```
 
-- `tvm` takes `modelDir` and `numThreads`, which default to today's `TVM_MODEL_DIR` and
-  `TVM_NUM_THREADS` environment variables, and `workers`, the copies of the model
-  (default 1). Each copy runs one inference at a time, so `maxInFlight` defaults to
-  `workers`.
+- `maxInFlight` defaults to `workers × concurrency` for `python`, to the sum of what the
+  workers announce for a managed `worker`, to `workers` for `tvm`, and to no limit for a
+  `server` and for an external worker.
+- `tvm` takes `modelDir` and `numThreads`, which default to the `TVM_MODEL_DIR` and
+  `TVM_NUM_THREADS` environment variables, the first then to `/shared/model`, and
+  `workers`, the copies of the model (default 1). Each copy runs one inference at a time.
 - With an `openinference` interface `queueTimeout` defaults to 60s instead of 10s: an
-  inference may take long, and clients of a model server queue for it today.
+  inference may take long, and clients of a model server expect to queue for it.
 - `extproc` requires `type` and `port`. `processingOptions`, when given, replace the
   defaults as a whole: an option left out is off.
 - A `sink` is flattened like an interface: its attributes sit next to `kind`.
 - `websocket` requires `websocket_addr`; `max_clients` is optional (section 6.7.4).
   `rtsp` requires `rtsp_url` and `mjpeg` requires `url`; `mjpeg` takes `idle_timeout`
-  and the `rtsp` sink `rtp_port`. `rtsp` with `media_type: video` needs a gateway built
-  with the `openh264` tag.
+  and the `rtsp` sink `rtp_port`.
 - The schema is [pkg/config/dh-gateway.schema.json](../../pkg/config/dh-gateway.schema.json).
   It is normative where it differs from the excerpt above, and it also encodes the
   support matrix of section 6.2.
@@ -1737,10 +1623,12 @@ drainTimeout: 20s
   anything, for use in Core's tests.
 - Environment overrides for standalone use: `DH_CONFIG`, `DH_HANDLER`, `DH_UPSTREAM`,
   `DH_HTTP_PORT`, `DH_WORKERS`, `DH_HEALTH_ADDR`, `DH_LOG_LEVEL`, `DH_METRICS_PROMETHEUS`,
-  `DH_PYTHON`. The log level also reaches the Python processes.
+  `DH_PYTHON`. `DH_HANDLER` and `DH_WORKERS` apply to a `python` workload, `DH_UPSTREAM` to
+  a `server`, where it replaces `workload.http`. The log level also reaches the Python
+  processes.
 - With no config file: `DH_HANDLER` set starts a Python function on an `http` interface;
-  `DH_UPSTREAM` set starts a pass-through `http` interface. With a file whose workload
-  is a `server`, `DH_UPSTREAM` replaces `workload.http`. The address is held to the same
+  `DH_UPSTREAM` set starts a pass-through `http` interface. A `DH_CONFIG` that names a
+  missing file is an error all the same. The address of `DH_UPSTREAM` is held to the same
   rule as in a file: loopback or a Unix socket, unless the file has `allowRemote`.
 
 ### 6.10 Health, telemetry, logging
@@ -1752,7 +1640,7 @@ drainTimeout: 20s
 | `GET /startup`, `GET /ready`, `GET /live` | the readiness gates of section 6.6.7, with a JSON body that names the gate that is pending |
 | `GET /metrics` | Prometheus text, only when enabled with `metrics.prometheus: true` or `DH_METRICS_PROMETHEUS=true` (decision D10). OTLP stays the default export. |
 
-`dhgateway healthcheck` performs the probe and exits 0 or 1; it replaces `uhttpc`.
+`dhgateway healthcheck` performs the probe and exits 0 or 1.
 
 **Telemetry**
 
@@ -1760,22 +1648,25 @@ drainTimeout: 20s
   no exporter is configured.
 - Resource: `service.name` (from `OTEL_SERVICE_NAME`, else `name`), `dh.project`,
   `dh.run.id`. Instrumentation scope: `digitalhub.serverless.gateway`.
-- One server span per call on either path, named by `Call.Operation`, with semantic
-  conventions per interface (`http.server`, `rpc.server`, GenAI for `openai`,
-  messaging-style for media). One span per job run.
+- One server span per call on either path, named by `Call.Operation`, with attributes by
+  interface: the HTTP conventions for HTTP calls, the RPC conventions for gRPC, GenAI for
+  `openai`. The calls of media interfaces are named `frame`, `window`, `segment` or
+  `message` and have `url.full` and `dh.media.type`; those of `extproc` with a function
+  are named by the phase. One span per job run.
 - Incoming trace context is honoured and always propagated to the workload: the
   `traceparent` field of worker frames, the `traceparent` header for HTTP and gRPC, the
-  `TRACEPARENT` environment variable for jobs. A workload that is instrumented itself
-  produces child spans.
+  `TRACEPARENT` and `TRACESTATE` environment variables for jobs, which the gateway reads
+  its parent from and sets for the workload. A workload that
+  is instrumented itself produces child spans.
 - Metrics:
 
 | Metric | Type |
 |---|---|
-| `http.server.request.duration`, `rpc.server.duration` | histogram |
-| `http.server.active_requests` | up-down counter |
-| `http.server.request.body.size`, `http.server.response.body.size` | histogram |
+| `http.server.request.duration` | histogram; the calls of the `http` interface and of the HTTP relays (`http`, `openai`, `openinference` REST, `websocket`) |
+| `http.server.active_requests` | up-down counter, the same calls |
+| `http.server.request.body.size`, `http.server.response.body.size` | histogram, the same calls |
 | `gen_ai.server.request.duration`, `gen_ai.server.time_to_first_token`, `gen_ai.server.time_per_output_token` | histogram (`openai`) |
-| token usage by `gen_ai.token.type` | histogram (`openai`); metric name as in the pinned convention |
+| `gen_ai.client.token.usage` by `gen_ai.token.type` | histogram (`openai`) |
 | `dh.gateway.upstream.duration` | histogram, time spent in the workload |
 | `dh.gateway.wait.duration` | histogram, time waiting for admission |
 | `dh.gateway.rejected` | counter, by reason (`busy`, `timeout`, `upstream`, `shutdown`, `too_large`) |
@@ -1784,33 +1675,28 @@ drainTimeout: 20s
 | `dh.extproc.messages` | counter, by direction and phase: the messages of relayed external processor streams |
 | `dh.events.dropped` | counter, media frames dropped: replaced by a newer one before the workload could take them |
 | `dh.job.duration` | histogram, with the exit code |
-| `dh.workload.restarts` | counter |
-| `dh.workload.ready` | gauge |
-| `dh.workload.startup.duration` | histogram, time to pass each readiness gate |
 
 - Python: nothing to call and nothing shipped. The spans and metrics of a call come from
-  the gateway; the `observable_executor.py` helper of today's layer is not carried over.
-  A function that has the OpenTelemetry API installed gets the gateway's span as the
-  parent of its own.
+  the gateway. A function that has the OpenTelemetry API installed gets the gateway's span
+  as the parent of its own.
 
 **Logging**
 
 - Gateway: `log/slog` JSON on stdout. One access-log line per call (level debug by
   default, info with `log.accessLog: true`).
-- Python worker: JSON on stdout with the same keys plus `worker_id`, `trace_id`,
-  `span_id`. Logs do not travel over the socket.
+- Python worker: JSON on stdout with the same keys plus `worker_id` (not in a job),
+  `trace_id`, `span_id`. Logs do not travel over the socket.
 - Other workloads: their output is passed through unchanged.
 
 ### 6.11 Images and deployment topologies
 
 Images:
 
-- `Dockerfile.handler` and `Dockerfile.layer` drop the Nuclio `onbuild` and `uhttpc`
-  stages and the `nuclio.txt` requirements.
-- The layer has the layout of section 4.1. The full image places the same tree at the
-  same path, so one config works for both.
+- The layer (`Dockerfile.layer`) has the layout of section 4.1. The full image
+  (`Dockerfile.handler`) places the same tree at the same path, so one config works for
+  both.
 - `HEALTHCHECK CMD <root>/bin/dhgateway healthcheck`.
-- Same user (8877).
+- The images run as user 8877.
 
 Two things the gateway does need cgo and a native library, and are left out of the
 default, static build. Each is a build tag. A gateway built without `tvm` refuses a
@@ -1823,7 +1709,7 @@ because what a camera sends is known only in a session (section 6.7.4):
 | `openh264` | H.264 given as JPEG frames by `rtsp` (`video_output: jpeg`), with libopenh264 | no published image. The full image built with `--build-arg WITH_OPENH264=true`: it owns its base, and build stage and image share one Debian release |
 | `tvm`, and `cuda` with it | the `tvm` workload, with the TVM runtime | the TVM images (`images/tvm`), which hold nothing else |
 
-The H.264 decoder is opt-in at build time, as it is today, because of the patents on the
+The H.264 decoder is opt-in at build time because of the patents on the
 codec and not because of the code: an image with a distribution's OpenH264 distributes a
 decoder that Cisco's licence for its own binaries does not cover
 ([docs/openh264.md](../openh264.md)). So one configuration works for the layer and the
@@ -1838,7 +1724,7 @@ Topologies:
 
 | Topology | How | Needs |
 |---|---|---|
-| **T1. Managed child, same container** (default) | The gateway is the container's main process and starts the workload. Delivered as the full image or as the layer volume mounted into any image. | For other Core runtimes: mount the layer and put the gateway in front of the command. |
+| **T1. Managed child, same container** (default) | The gateway is the container's main process and starts the workload. Delivered as the full image or as the layer volume mounted into any image. | For an image that is not this repository's: mount the layer and put the gateway in front of the command. |
 | **T2. Sidecar** (supported, decision D9) | Gateway and workload in separate containers of the same pod; the workload is external to the gateway. Services only. | Core emits two containers. For images that cannot take a mounted layer or a changed command. |
 | **T3. Bypass** | No gateway; the workload is exposed directly. | – The right choice when a mesh already provides the common functions, or on the most latency-critical paths. |
 
@@ -1872,12 +1758,12 @@ Topologies:
 |---|---|---|
 | S1 | Common functions implemented once | Uniform traces, metrics, health and error semantics for Python functions, containers and model servers. Workloads need no OTel SDK. Platform dashboards and autoscaling can rely on one metric set. |
 | S2 | Protocol adaptation done once | OpenInference gRPC and REST, ext_proc phases and media streams are implemented in the gateway. A workload can be a ten-line Python function. |
-| S3 | Existing servers become first-class | KServe-style model servers, OpenAI-compatible LLM servers, the Rust TVM runtime or a custom container run unchanged behind pass-through and gain the common functions. Core's `container` and model-serving runtimes could reuse the same gateway. |
+| S3 | Existing servers become first-class | KServe-style model servers, OpenAI-compatible LLM servers, the Rust TVM runtime or a custom container run unchanged behind pass-through and gain the common functions. One gateway fits Core's function, container and model-serving runtimes. |
 | S4 | Small, explicit workload contract | Two ways to reach a service workload: the worker protocol for events, pass-through for servers. The Python worker is a reference implementation with its own tests; interfaces are tested against a fake workload. |
 | S5 | Isolation | User code is out of the gateway process. A crash is reported as 502 and the workload restarted; the gateway keeps answering health while a model loads. |
 | S6 | Efficiency where it counts | Raw bodies on the Python path, multiplexed requests, one worker pool, no per-request telemetry in Python, typed tensors for TVM, frame relay without decoding for gRPC pass-through. |
-| S7 | Clean contract with Core | One config file with a schema and a `validate` command, a relocatable layer, a worker with nothing to install, no inherited names. |
-| S8 | Incremental | The capability interfaces let the replacement of today's processor ship first (event path, Python) and pass-through arrive later with no rework. |
+| S7 | Clean contract with Core | One config file with a schema and a `validate` command, a relocatable layer, a worker with nothing to install. |
+| S8 | Extensible | An interface kind is one package and one entry in a table; the capability interfaces let a new binding or protocol be added without changing the others. |
 | S9 | Jobs are trivial | Start a process, wait, exit with its code. No pool, socket, event, completion message or delay. The failure modes of a job are those of a process. |
 | S10 | LLM serving without an API to maintain | `openai` relays every path and only observes. New endpoints work without a gateway release; GenAI telemetry comes without touching the server. |
 
@@ -1886,27 +1772,27 @@ Topologies:
 | # | Weakness | Impact | Mitigation |
 |---|---|---|---|
 | W1 | **Overlap with existing proxies.** In pass-through the gateway does what Envoy, a mesh, an LLM gateway or OTel auto-instrumentation already do. | Risk of maintaining an under-featured proxy; pressure to add routing, TLS, auth, retries, token quotas. | Hard scope limit (section 2 non-goals): one upstream, same pod, protocol-aware only for the listed interfaces. Bypass topology (T3) is a supported choice. New common functions need a design note showing they cannot live in the platform's ingress or mesh. |
-| W2 | **Extra hop in pass-through.** | Added latency, CPU and copies; worst for large tensors, token streams and ext_proc, which is already a hop from Envoy. | No decoding and no buffering on the stream path; gRPC frames relayed with a pass-through codec; Unix sockets to the workload; kept-alive connections. Overhead budget as acceptance criteria (section 10). T3 for paths that cannot afford it. |
-| W3 | **Transparency is leaky.** HTTP (hop-by-hop headers, `100-continue`, trailers, upgrades, SSE flushing, HTTP/1.1 vs 2) and gRPC (deadlines, metadata, trailers, compression, max message size, keepalive, health, reflection) have many edge cases. | Bugs that users see as "the platform broke my service". | Use proven building blocks (`httputil.ReverseProxy`, the `UnknownServiceHandler` relay pattern) instead of custom parsing. A conformance suite per protocol runs the same client against the workload directly and through the gateway and compares results (section 10). The gateway never answers a relayed route itself. |
+| W2 | **Extra hop in pass-through.** | Added latency, CPU and copies; worst for large tensors, token streams and ext_proc, which is already a hop from Envoy. | No decoding and no buffering on the stream path; gRPC frames relayed with a pass-through codec; Unix sockets to the workload; kept-alive connections. Overhead budget as acceptance criteria (section 8). T3 for paths that cannot afford it. |
+| W3 | **Transparency is leaky.** HTTP (hop-by-hop headers, `100-continue`, trailers, upgrades, SSE flushing, HTTP/1.1 vs 2) and gRPC (deadlines, metadata, trailers, compression, max message size, keepalive, health, reflection) have many edge cases. | Bugs that users see as "the platform broke my service". | Use proven building blocks (`httputil.ReverseProxy`, the `UnknownServiceHandler` relay pattern) instead of custom parsing. A conformance suite per protocol runs the same client against the workload directly and through the gateway and compares results (section 8). The gateway never answers a relayed route itself. |
 | W4 | **Several paths and a growing matrix.** Event path, stream path, run to completion; 8 interfaces × 5 workload kinds, less the event-to-server combinations that were excluded (D5). | Combinatorial tests; subtle differences between paths. | One mandatory interface plus optional capabilities; one pipeline for both call paths. A published support matrix (section 6.2); unsupported combinations fail at startup. A shared contract test suite runs against every binding with a reference echo workload. Combinations are added only with a named use case. |
 | W5 | **Outside-in telemetry.** The gateway sees calls, not what happens inside the workload. Semantic attributes need decoding. A workload that is also instrumented reports the same metrics. | Less detail than in-process instrumentation; possible double counting. | Trace context is always propagated, so workload spans nest under the gateway span. Cheap partial reading (path, RPC name, leading protobuf fields, top-level JSON keys). Gateway metrics carry their own instrumentation scope and `dh.gateway.*` names for what is gateway-specific. |
+| W5 | **Outside-in telemetry.** The gateway sees calls, not what happens inside the workload. Semantic attributes need decoding. A workload that is also instrumented reports the same metrics. | Less detail than in-process instrumentation; possible double counting. | Trace context is always propagated, so workload spans nest under the gateway span. Cheap partial reading (path, RPC name, leading protobuf fields, top-level JSON keys). Gateway metrics carry their own instrumentation scope and `dh.gateway.*` names for what is gateway-specific. |
 | W6 | **Readiness is two things.** Gateway up does not mean workload ready. | Traffic to a workload that is still loading; wrong probe config. | Readiness is a list of named gates (section 6.6.7): Python is ready only after `init_context` returned in every worker, an OpenAI server only when its models are listed and, optionally, a warm-up request was answered. Ports open after the gates. `/ready` names the gate that is pending. |
-| W7 | **Lifecycle coupling.** As a parent (T1) the gateway has init duties and shares the container's memory limit; as a sidecar (T2) start and stop order are not guaranteed, the gateway cannot manage the workload, and Core must emit two containers. | Zombie processes, lost exit codes, the gateway killed with the workload on OOM, calls cut at shutdown in T2. | T1 is the default: signal forwarding, child subreaper, exit-code propagation implemented once in `pkg/supervisor` and shared by services and jobs. Bounded gateway memory (no buffering on the stream path, capped frames, `GOMEMLIMIT`). T2 is limited to services with an external workload; readiness gates cover the start order, and a native sidecar declaration is available where the stop order matters (section 6.11). |
+| W7 | **Lifecycle coupling.** As a parent (T1) the gateway has init duties and shares the container's memory limit; as a sidecar (T2) start and stop order are not guaranteed, the gateway cannot manage the workload, and Core must emit two containers. | Zombie processes, lost exit codes, the gateway killed with the workload on OOM, calls cut at shutdown in T2. | T1 is the default: signal forwarding, child subreaper, exit-code propagation implemented once in `pkg/supervisor` and shared by services and jobs. Bounded gateway memory (no buffering on the stream path, capped frames). T2 is limited to services with an external workload; readiness gates cover the start order, and a native sidecar declaration is available where the stop order matters (section 6.11). |
 | W8 | **Back-pressure can fight the workload.** A concurrency limit in front of a server that batches lowers its throughput. | Slower LLM and model servers. | Limits default to unlimited for `server` workloads; on only for the Python pool, where they map to real capacity. In-flight and wait metrics make the effect visible. |
 | W9 | **Uneven abstraction.** `rtsp` and `mjpeg` are source adapters, `job` is a lifecycle, the others are proxies. | A model that promises more than it delivers. | The matrix states it explicitly. Media interfaces support the event path only. `job` is defined as run to completion and uses neither the pipeline nor a binding protocol. |
-| W10 | **In-process TVM breaks the "gateway only relays" rule.** cgo, shared crash domain, GPU libraries in the gateway image, separate build matrix. | A TVM fault takes the gateway down; more image variants. | TVM stays behind a build tag and the same `Workload` interface, so the generic gateway is unaffected. The out-of-process alternative (Rust runtime, pass-through) works with no extra code. Benchmarks decide the default per target (edge and ARM32 favour in-process). |
+| W10 | **In-process TVM breaks the "gateway only relays" rule.** cgo, shared crash domain, GPU libraries in the gateway image, separate build matrix. | A TVM fault takes the gateway down; more image variants. | TVM stays behind a build tag and the same `Workload` interface, so the generic gateway is unaffected. The out-of-process alternative (Rust runtime, pass-through) works with no extra code, where crash isolation matters more than the hop. |
 | W11 | **A new config schema to get right.** `workload`, `interfaces`, probes, addresses, limits. | Drift between Core and the gateway; misconfiguration. | Strict defaults so the common cases are three lines. Published JSON schema, `dhgateway validate` in Core's tests, precise startup errors, a `version` field for later evolution, loopback-only addresses unless opted out. |
 | W12 | **A public worker protocol must be kept stable.** External implementers and version skew between gateway and worker. | Breaking changes become costly. | Version in `hello`/`ready`, unknown keys ignored, a conformance test for workers. Only the Python worker is supported by us; it ships in the same layer as the gateway, so the two cannot skew. |
-| W13 | **Blast radius.** Every workload kind depends on one component. | A gateway bug affects all runtimes. | Small core, high coverage on pipeline and supervisor, behaviour tests recorded from today's processor, images pinned per Core version, T3 as an escape. |
-| W14 | **Security surface.** The gateway parses untrusted input and can start commands and dial addresses from config. | Misconfiguration could expose or reach unintended endpoints. | Config comes from Core only. Loopback and Unix-socket addresses by default; no TLS termination and no credentials handled; credential headers never logged; Unix sockets created 0600 in a private directory; no privilege changes. |
-| W15 | **Scope and schedule.** The generalization could delay the original goal. | The current processor stays longer. | Phases 0–4 deliver the replacement with today's features only; pass-through and `openai` are later, additive phases (section 9). The interfaces of sections 6.4 and 6.5 are fixed in phase 0 so later phases add code without changing earlier work. |
-| W16 | **User code that depends on Nuclio** (`from nuclio_sdk import …` at run time, `call_function`). | Breakage on upgrade. | Decided as a clean break (D2): no alias is shipped. Run-time imports exist (one Core template, this repository's test handlers, at least one user function), so the release notes give the one-line fix: import from `dhserverless`, or add `nuclio-sdk` to the function's requirements, which works because responses are accepted by shape. The failure is an `ImportError` at start, reported through the `workload.initialized` gate and exit code 2, not a silent misbehaviour. `call_function` raises a clear `NotImplementedError`. |
-| W17 | **`fork` after init** breaks CUDA and background threads. | Crashes with `preload`. | Opt-in, `after_fork` hook, documented. |
-| W18 | **A sync Python handler ignores cancellation** and holds a slot. | Capacity lost after client timeouts. | Opt-in `abandonTimeout` recycles the process; metric for abandoned calls. |
-| W19 | **Clean break with Core.** No compatibility with the old config and paths: a new image does not run under an old Core and the reverse. | Coordinated release; no mixed operation or gradual rollout per function. | Core selects the serverless image and layer version in its own configuration, so the switch can be made in one Core release. Old images keep working with old Core versions. The contract of section 4 is agreed and frozen in phase 0; `dhgateway validate` and Core end-to-end tests gate the switch. |
+| W13 | **Blast radius.** Every workload kind depends on one component. | A gateway bug affects all runtimes. | Small core, high coverage on pipeline and supervisor, recorded behaviour tests of the handler API, images pinned per Core version, T3 as an escape. |
+| W14 | **Security surface.** The gateway parses untrusted input and can start commands and dial addresses from config. | Misconfiguration could expose or reach unintended endpoints. | Config comes from Core only. Loopback and Unix-socket addresses by default; no TLS termination and no credentials handled; credential headers never logged; managed workers on inherited descriptors, and the socket of `preload` in a directory only the gateway's user can enter; no privilege changes. |
+| W16 | **User code that depends on Nuclio** (`from nuclio_sdk import …` at run time, `call_function`). | The function fails to start. | No alias is shipped (D2). The fix is one line: import from `dhserverless`, or add `nuclio-sdk` to the function's requirements, which works because responses are accepted by shape. The failure is an `ImportError` at start, reported through the `workload.initialized` gate and exit code 2, not a silent misbehaviour. `call_function` raises a clear `NotImplementedError`. |
+| W17 | **`fork` after init** breaks CUDA and background threads. | Crashes with `preload`. | Opt-in, `after_fork` hook, a warning for threads left running, documented. |
+| W18 | **A sync Python handler ignores cancellation** and holds a slot. | Capacity lost after client timeouts. | Stated in the documentation. An `async def` handler is cancelled; for a plain one, `workers` and `concurrency` leave room for calls that were given up. |
+| W19 | **One contract, two repositories.** The gateway has no compatibility layer for other configurations and paths. | An image runs only under a Core that writes this contract. | Core selects the image and the layer version in its own configuration. The configuration has a `version`, and `dhgateway validate` runs in Core's tests. |
 | W20 | **The OpenAI API is a vendor-defined, moving target**, and compatible servers diverge from it. | A gateway that knows the API lags behind and rejects or mangles requests. | Relay everything; recognition is a table that only affects telemetry. Unknown paths are generic HTTP. Conformance tests use the official client against real servers, directly and through the gateway. |
-| W21 | **Observing bodies is not free and not always possible.** Top-level JSON scan on large multimodal prompts; compressed bodies; multipart. | CPU on the relay path; missing attributes. | The scanner does not decode values and keeps no copy; cost measured in section 10 with a budget. `observe: route` turns body observation off per interface. Compressed bodies are skipped and counted. |
-| W22 | **Token usage is absent from streams unless the client asks.** | Incomplete usage metrics, exactly for the most common call. | Stated in the documentation; no silent request rewriting. An opt-in rewrite is deferred until real usage shows how often counts are missing (D6). Time to first token and durations are always available. |
+| W21 | **Observing bodies is not free and not always possible.** Top-level JSON scan on large multimodal prompts; compressed bodies; multipart. | CPU on the relay path; missing attributes. | The scanner does not decode values and keeps no copy; its cost is measured (section 8). `observe: route` turns body observation off per interface. Compressed bodies are skipped and counted. |
+| W22 | **Token usage is absent from streams unless the client asks.** | Incomplete usage metrics, exactly for the most common call. | Stated in the documentation; no silent request rewriting. The gateway does not add the option (D6). Time to first token and durations are always available. |
 | W23 | **Prompts, completions and API keys pass through the gateway.** | Leak through logs or traces. | Credential headers are never recorded. Content capture is opt-in, capped, and off by default. Access logs contain no bodies and no query strings for this interface. |
 
 ### 7.3 Assessment
@@ -1916,716 +1802,62 @@ adapts a protocol (S2) or where the workload has no telemetry of its own (S1, S3
 is lowest for a well-instrumented server behind an existing mesh, where T3 is the honest
 answer. The two points that most need discipline are W1 (scope) and W3 (transparency):
 both are addressed by not writing protocol code that proven libraries already provide,
-and by measuring pass-through against a direct connection in CI. The `openai` interface
-is where W1 will be tested first, because every LLM gateway feature is a plausible
-request; the non-goals of section 2 are the answer. Dropping compatibility with the current configuration and paths removes
-shims from the design and makes jobs simple, at the price of a coordinated release with
-Core (W19).
+and by measuring pass-through against a direct connection. The `openai` interface
+is where W1 is tested most, because every LLM gateway feature is a plausible
+request; the non-goals of section 2 are the answer.
 
-## 8. Changes from today
-
-| Area | Today | Gateway | Core change |
-|---|---|---|---|
-| Binary | `/opt/nuclio/processor --config … --platform-config …` | `<root>/bin/dhgateway run --config …` as the container command | container command, mount path |
-| Layer | `/opt/nuclio/{processor, uv/, whl/, requirements/nuclio.txt, requirements/common.txt, py files}` | section 4.1; no worker requirements | requirements list passed to the launcher |
-| Launcher | `entrypoint.sh` installs requirements, then starts the processor | the gateway starts first and runs the script as `workload.prepare` | script no longer starts the gateway; exports its environment through `DH_PREPARE_ENV` |
-| Config | `function.yaml`, Nuclio schema (`spec.runtime`, `spec.handler`, `spec.triggers.<name>.attributes`), separate platform config | one file, section 6.9 | new builder and spec classes replacing the Nuclio ones |
-| Workers | `maxWorkers` per trigger, `workerAvailabilityTimeoutMilliseconds` | `workload.workers`, `queueTimeout`, one pool. `workers` is honoured, unlike `maxWorkers` today: writing 2 doubles the Python processes and their memory compared with what runs now | Core emits `workers: 1`, today's real footprint (decision D13) |
-| Job | trigger with an event whose body is the run; completion by control message; 5 s exit delay | `{kind: job}`; process runs to completion | no event; template unchanged (it reads `RUN_ID`) |
-| Handler entry points, `context`, `event` | `nuclio_sdk` types | same members, `dhserverless` types; no `nuclio_sdk` alias | imports in templates (`guardrail-handler.py` at run time, the others for type hints) |
-| Async handlers | one in flight per process | up to `concurrency` in flight | – |
-| Streaming responses | not exposed | generator (Python) or pass-through | – |
-| Worker busy | 503 / `RESOURCE_EXHAUSTED` | same, plus `X-DH-Gateway-Error` | – |
-| Health | `:8082/live`, `/ready`; `/__internal/health` on 8080; `uhttpc` | `:8082/live`, `/ready` (includes the workload probe); `dhgateway healthcheck` | probes must use `:8082` |
-| Admin API `:8081` | yes | removed | – |
-| `context.platform.call_function` | yes | not supported | – |
-| Python logs | over socket, re-emitted by Go | direct stdout JSON | – |
-| Python files in the layer | the wrapper, `run_handler.py`, `observable_executor.py` | the `dhserverless` package only; HTTP telemetry comes from the gateway | anything that imports `observable_executor` or `run_handler` from the layer |
-| Python interpreter variable | `NUCLIO_PYTHON_EXE_PATH` | `DH_PYTHON` | if set by Core |
-| Media interfaces (`rtsp`, `mjpeg`) | the reader waits for the function; one item at a time | latest-item buffer; `workers` items at a time, answers in order; an RTSP session is opened again (section 6.7.4) | – |
-| WebSocket | one window for all clients; answers to the last client connected; as many clients as workers of the trigger | a window and answers for each client; `max_clients`, by default the calls the workload takes | optional `max_clients` |
-| Sinks | `sink: {kind, attributes: {…}}` | attributes next to `kind`; the fixes of section 6.7.4 | builder |
-| URL of a stream in events and logs | as configured | without its password | – |
-| OpenAI-compatible servers | outside the processor | `openai` interface | optional adoption in model-serving runtimes |
-| Non-Python workloads | the framework's own runtimes | worker protocol, pass-through, command | optional adoption |
-
-## 9. Implementation plan
-
-Phases 0–4 remove Nuclio with today's features. Phases 5–7 add the generalization. The
-gateway is built as a new binary (`cmd/dhgateway`) and new images next to the existing
-ones until phase 4.
-
-Phase 5 depends only on phase 1. If LLM serving has priority over the media interfaces,
-its `http` and `openai` parts can be done before phases 2 and 3.
-
-### Phase 0: groundwork (about 1 week)
-
-- [x] Agree the contract of section 4 with Core.
-- [x] Freeze the config schema (6.9): `pkg/config/dh-gateway.schema.json`, with valid and
-      invalid examples checked by `go test ./pkg/config/`.
-- [x] Freeze the capability interfaces (6.4) and the pipeline (6.5): `pkg/core`,
-      `pkg/pipeline`.
-- [x] Freeze the worker protocol (6.6.1): `docs/spec/worker-protocol.md` and its test
-      vectors.
-- [x] Behaviour tests recorded from today's processor for the Python handler API: JSON
-      auto-decode, return values, exceptions, job outcomes, 503 on a full pool
-      (`test/behaviour`, on the shared `test/harness`). Not yet run with Core's own
-      handler templates, which need the DigitalHub SDK and a Core instance.
-- [x] Benchmark baseline (section 10): `test/bench`, results in `test/bench/results/`.
-      Function scenarios against today's processor (HTTP, Open Inference over REST and
-      gRPC, MJPEG, RTSP audio and video, job, idle memory, binary and image size) and pass-through
-      references against a direct connection (HTTP, OpenAI streams, ext_proc). Not
-      covered: TVM, image pull time.
-
-### Phase 1: core, pipeline, Python workload, `job`, `http` (about 3 weeks)
-
-- [x] `pkg/config` with schema and `validate`; `pkg/core`; `pkg/pipeline` (admission,
-      deadlines, cancellation, `TryInvoke`, error attribution) with tests.
-- [x] `pkg/obs`: slog, health server with readiness gates (`/startup`, `/ready`,
-      `/live`), `healthcheck` subcommand, OTel setup (OTLP over HTTP or gRPC from the
-      `OTEL_*` variables, opt-in Prometheus endpoint). Traces and metrics are checked
-      end to end against a stand-in collector over OTLP/HTTP; OTLP/gRPC is wired the
-      same way and has not been exercised.
-- [x] `pkg/supervisor`: prepare step, managed children, signals, restart with backoff,
-      exit codes, reaping of orphans. The reaping is tested on Linux, in a container,
-      with children that exit at once while orphans come and go.
-- [x] `pkg/workload/worker`: codec, managed pool, readiness gates, cancel, drain, stop.
-- [x] `py/dhserverless`: `worker` (sync and async), `job`, types, conversion, logger,
-      trace context, `context.worker_id`. `pytest` suite; codec round trip against the Go
-      codec. `concurrency` is implemented for both kinds of handler.
-- [x] `pkg/iface/job` with `python` and `command` workloads; `pkg/iface/http` (event
-      path).
-- [x] `cmd/dhgateway`, with end-to-end tests of the executable.
-- [x] `Dockerfile.layer`: built for linux/arm64 (252 MB, 222 MB compressed;
-      today's layer is 303 MB and 237 MB). Its `/opt/dh` tree was run inside a plain
-      `python:3.12-slim` image as user 8877, with the configuration at the default path.
-- [x] `Dockerfile.handler` (the full image): built for linux/arm64 (1 567 MB,
-      658 MB compressed; today's is 2 264 MB and 883 MB). A function was run in it as a
-      service and as a job, as user 8877, and the container reports healthy. Most of the
-      difference is the package cache of the installer, which today's image keeps in a
-      layer and this one removes in the step that creates it.
-- [x] Behaviour tests pass against the gateway (`go test ./test/behaviour -target=gateway`).
-- [ ] Core `python+job` and `python+serve` pass on a dev cluster with a Core branch that
-      emits the new config.
-
-Measured on the reference laptop, same scenarios as the baseline of phase 0
-([test/bench](../../test/bench/README.md)):
-
-| Scenario | Today's processor | Gateway |
-|---|---|---|
-| HTTP echo 1 KB, 2 workers | 17 303 req/s, 0.165 CPU ms/req | 26 209 req/s, 0.143 CPU ms/req |
-| HTTP echo 1 MB, 2 workers | 179 req/s, 13.7 CPU ms/req | 534 req/s, 6.1 CPU ms/req |
-| HTTP JSON 1 KB | 16 837 req/s | 25 056 req/s |
-| Async handler awaiting 100 ms, one call at a time per process | 19.6 req/s | 19.8 req/s |
-| The same with `concurrency` 32 | no such setting | 627 req/s, p50 102 ms |
-| No-op job, start to exit | 16.2 s | 0.10 s |
-| Idle, 2 workers × 500 MB | 1 096 MB | 1 064 MB |
-| Stripped binary | 70.8 MB | 18.3 MB |
-| Layer image, on disk / compressed | 303 MB / 237 MB | 252 MB / 222 MB |
-| Full image, on disk / compressed | 2 264 MB / 883 MB | 1 567 MB / 658 MB |
-
-### Phase 2: `openinference`, `tvm`, `extproc` (about 2 weeks)
-
-- [x] Port `openinference` (REST, gRPC, validation, conversion) to the pipeline:
-      `pkg/iface/openinference`, with the tests of the trigger. A function gets the
-      request in the JSON form of the protocol, as today. Gateway errors carry
-      `X-DH-Gateway-Error`, over gRPC as a trailer.
-- [x] `TensorInvoker` fast path: gRPC and REST hand packed tensors to a workload that
-      takes them, with no JSON form in between; raw gRPC contents are not copied.
-- [x] Port `tvm` to `Workload`: `pkg/workload/tvm`, behind an `Engine` so that only the
-      binding needs the `tvm` build tag and cgo. `workers` copies of the model run in
-      one gateway, as `TVM_SERVE_WORKERS` did. Checked on linux/arm64 with the runtime
-      libraries of TVM 0.26.0: compiled Relax models are served over REST and gRPC, one
-      of them with an input and an output of each datatype a model can have
-      (`TestTVMModelOverOpenInference`, `TestTVMModelOfEveryDatatype`, models of
-      [compile_model.py](../../cmd/dhgateway/testdata/tvm/compile_model.py)), with the
-      race detector on. CUDA is compiled by neither this check nor any other here.
-- [x] Tensors: every datatype of the protocol on every way in and out, towards a
-      function, a Python function with and without numpy, and a model (section 6.7.3).
-- [x] Port `extproc`: `pkg/iface/extproc`. The exchange is the context of each call, so
-      the per-worker arrays are gone; the server stops gracefully within the drain
-      timeout. Header values reach a Python function as bytes, as they always have.
-- [x] `test/extproc/envoy-compose`: Envoy 1.31 with the configuration of the scenario,
-      the echo upstream and the gateway (`wrapprocessor`, Python function). Request and
-      response bodies are rewritten, a function answers 403 in place of the upstream,
-      240 requests pass without an error. The echo image of the compose file does not
-      build any more (its Debian base has left the mirrors), so the upstream ran on the
-      host.
-- [x] The TVM image ([images/tvm](../../images/tvm)) builds the gateway with the `tvm`
-      tag (`tvm cuda` for the CUDA image); the entrypoint writes the gateway
-      configuration from the same `TVM_*` variables, or uses a mounted one. Built for
-      linux/arm64 from a context staged as `build.sh` does (136 MB), and run: a compiled
-      model is served over REST with the metadata of its `metadata.json`, and the
-      container reports healthy. The release workflows test the new packages with the
-      tag. Not run here: the workflows themselves, the CUDA Dockerfile, `build.sh` with
-      its provenance checks, the amd64 and arm/v7 builds.
-- [x] `Dockerfile.cgo` and `make test-gateway-cgo`: the gateway with the `tvm`
-      and `openh264` tags is built and tested in one image, against the TVM runtime of
-      the pinned release and models compiled for it, and the whole end-to-end suite runs
-      against that executable. A workflow runs it on pull requests, for amd64 and arm64;
-      it has not run on GitHub yet.
-- [ ] Core `openinference+serve`, `guardrail+serve`, `tvm+serve` pass on a dev cluster.
-
-Measured as in phase 1 ([results](../../test/bench/results/phase2-gateway-darwin-arm64.json)):
-
-| Scenario | Today's processor | Gateway |
-|---|---|---|
-| Open Inference REST, FP32 1×3×224×224 as JSON, Python handler | 159 req/s, 57.7 CPU ms/req | 160 req/s, 57.1 CPU ms/req |
-| Open Inference gRPC, the same tensor as raw bytes | 201 req/s, 15.8 CPU ms/req | 214 req/s, 16.0 CPU ms/req |
-| Stripped binary, without TVM | 70.8 MB | 22.7 MB |
-
-A Python handler gets the tensor as JSON on both paths, as today, and decoding 150 000
-numbers in Python is what these two scenarios measure: the gateway does not change it.
-The HTTP scenarios are where phase 1 left them. TVM has no scenario (section 10).
-
-### Phase 3: `websocket`, `rtsp`, `mjpeg` and sinks (about 2 weeks)
-
-- [x] Latest-item buffer and rolling window: `pkg/iface/media`. As many items with the
-      workload as it takes calls, the newest one waiting, answers in order
-      (section 6.7.4).
-- [x] Port `mjpeg`: `pkg/iface/mjpeg`. Frames without a `Content-Length` are read too.
-- [x] Port `rtsp`: `pkg/iface/rtsp`, audio and H.264 video in one package. A session
-      that ends is opened again, which today's trigger does not do. The video test runs
-      with the `openh264` tag against the synthetic video of the benchmarks and reads the
-      index every frame carries.
-- [x] Port `websocket`: `pkg/iface/websocket`. Each client has its own window, and its
-      answers go to it.
-- [x] Port the sinks: `pkg/sink`, without the registry. Not import changes only: running
-      the scenarios showed what section 6.7.4 lists as fixed (the time of RTSP packets,
-      the byte order of RTSP audio, pings of a WebSocket destination).
-- [x] `test/mjpeg*`, `test/rtsp_*`, `test/websocket_*`: each has its converted
-      `dh-gateway.yaml` and a script that runs it (`run.sh` since phase 4). Run on the
-      reference laptop: the four
-      `mjpeg` scenarios against the camera of their configuration (frames read back from
-      the MJPEG sink, from the RTSP sink with ffmpeg, by the webhook and WebSocket test
-      servers of the scenarios, the latter for 50 s without losing its connection);
-      `websocket_discrete` with its client; the two `rtsp` configurations against the
-      go2rtc server of the scenarios, audio from its MP3 and H.264 video from its MP4.
-      Not run as they are: `websocket_stream` and the handlers of the two `rtsp`
-      scenarios, which need Whisper and YOLO; the `rtsp` runs used a handler that reads
-      the audio and decodes the frame.
-- [x] Video in the images: no published image has the H.264 decoder, as today. When
-      this phase was done a gateway without it refused `rtsp` with `media_type: video`
-      at startup; since the video modes were added it accepts it, gives MJPEG and
-      undecoded H.264, and reports an H.264 camera it cannot decode in its log
-      (section 6.7.4). The full image takes the build
-      argument `WITH_OPENH264=true`, which builds its gateway with cgo and the
-      `openh264` tag and installs the library (section 6.11,
-      [docs/openh264.md](../openh264.md)). Built that way for linux/arm64 and run as
-      user 8877 against the go2rtc server of the scenarios: the frames of its H.264
-      stream reach a Python function as JPEGs, and the container reports healthy.
-- [ ] Core runs of the media runtimes on a dev cluster.
-
-Measured as in phase 1 ([results](../../test/bench/results/phase3-gateway-darwin-arm64.json)),
-with the processor measured in the same session
-([results](../../test/bench/results/phase3-processor-darwin-arm64.json)):
-
-| Scenario | Today's processor | Gateway |
-|---|---|---|
-| MJPEG 1280×720 at 30 frames/s, handler decodes and re-encodes each frame, 2 workers | 30.1 of 30 frames/s, 20.5 CPU ms per frame | 30.1 of 30 frames/s, 18.0 CPU ms per frame |
-| RTSP audio, 16 kHz mono, the last 2 s every 200 ms | 5.0 of 5 windows/s, 6.4 CPU ms per window | 5.0 of 5 windows/s, 5.8 CPU ms per window |
-| RTSP H.264 1280×720 at 30 frames/s, the latest frame every 100 ms | 10.1 of 10 frames/s, 30.2 CPU ms per frame, frame age 33 ms | 10.0 of 10 frames/s, 28.5 CPU ms per frame, frame age 33 ms |
-| Stripped binary, without TVM and OpenH264 | 70.8 MB | 24.7 MB |
-
-All three are bound by their source, and both targets process everything it offers: no
-frame is dropped, by the gateway or by the source, which the scenarios ensure by never
-giving the function more than it can do. The figure to compare is the CPU for each item. The audio scenario has 50 windows in its ten
-seconds, which is at the resolution of the CPU measurement: runs of either target
-have given between 2.6 and 6.4 ms. The benchmark does not overload the function, so
-it does not show the difference a slow function makes; the end-to-end test
-`TestASlowFunctionIsGivenTheLatestFrame` does. The other scenarios are where phases 1
-and 2 left them.
-
-### Phase 4: switch over and remove Nuclio (about 1 week here, plus the Core release)
-
-- [x] Delete `cmd/processor`, `pkg/processor` and the Nuclio glue: 135 files, with the
-      processor's integration tests (`integration_tests/`), its Python wrapper
-      (`test/nuclio-wrapper/`) and the tests of the helper that was not carried over
-      (`test/python/`). The last commit that has them is `c5132a0`.
-- [x] Remove `nuclio/nuclio`, `nuclio-sdk-go`, `nuclio/errors`, `nuclio/logger`,
-      `nuclio/zap` from `go.mod`: `go mod tidy` leaves 67 lines of 206. `go vet ./...` and
-      `go test ./...` now cover the whole module.
-- [x] Replace the Dockerfiles: `Dockerfile.layer` and `Dockerfile.handler` are the
-      gateway's, under the names the release workflows and the version bump script use;
-      `Dockerfile.cgo` is the build-and-test image. No `onbuild`, `uhttpc` or `nuclio.txt`;
-      the requirements file of the SDK is written by the build. Both were built from the
-      repository root for linux/arm64 (270 MB and 1.65 GB) and the full one run: a
-      service and a job, as user 8877.
-- [x] Update `README.md`, the Makefile, the workflows and the test configs. The README
-      is the reference of the gateway. Every scenario of `test/` has its
-      `dh-gateway.yaml` and `run.sh` only. The behaviour tests, the harness and the
-      benchmark tool run the gateway only; the golden files of the behaviour tests keep
-      what was recorded from the processor, with the two deliberate differences written
-      into them. `test/openinference` is converted too: its pytest suite (141 tests over
-      REST, gRPC and Triton's HTTP and gRPC clients) passes against the gateway, after
-      one assertion on the wording of an error was updated.
-- [ ] Release together with the Core version that emits the new contract (section 8),
-      including the serve template guard `if int(context.worker_id) == 0` around
-      `start_execution()`. Until then the images built from this tree do not run with a
-      Core that writes the Nuclio configuration. The workflows are edited and have not
-      run on GitHub.
-
-### Phase 5: pass-through for `http`, `openai`, `openinference` (about 4 weeks)
-
-- [x] `pkg/workload/server`: HTTP upstream (TCP and Unix socket), gRPC upstream, managed
-      server processes, readiness checks (`httpGet`, `models`, `warmup`, and `tcp` and
-      `grpc`), `restart`, `initTimeout`, `allowRemote`. `DH_UPSTREAM` runs the gateway
-      in front of a server without a configuration file.
-- [x] `http` interface stream path (reverse proxy, streaming, upgrades), in
-      `pkg/iface/relay`, which the three interfaces share.
-- [x] `openai` interface: operation table, body observers (JSON scanner, SSE, multipart
-      field), GenAI spans and metrics, OpenAI-shaped gateway errors, cancellation.
-- [x] `openinference` stream path: REST proxy, gRPC frame relay, partial field scan,
-      `translate`, `validate`.
-- [x] Sidecar topology (T2): external `server` workload over loopback and Unix socket;
-      two-container test pod; behaviour when the workload container restarts
-      ([test/sidecar](../../test/sidecar/README.md): the test runs two containers in one
-      network namespace, and the pod manifest next to it has not been applied to a
-      cluster).
-- [x] Conformance suites and overhead benchmarks (section 10):
-      [test/conformance](../../test/conformance/README.md) for HTTP through the three
-      interfaces and for gRPC, [test/openai](../../test/openai/README.md) with the
-      official Python client, and the pass-through scenarios of
-      [test/bench](../../test/bench/README.md). The suites found three defects of the
-      relay, which are fixed and pinned: request trailers were lost, a gRPC status
-      without a message could arrive as a stream without a status, and an answer that
-      began before its request had ended lost the rest of the request. The benchmarks
-      say which parts of the budget of section 10 hold; see there.
-- [ ] Validate in topology T1 with vLLM, the first Core engine runtime to adopt the
-      `openai` interface (decision D7), one Open Inference model server and one custom
-      container. SGLang, TEI and Ollama follow once vLLM is stable.
-      Done with what runs on a laptop: llama.cpp's server with a small model, started
-      by the gateway in the engine's own image
-      ([test/openai/llamacpp](../../test/openai/README.md)), and MLServer, started by
-      the gateway, over REST, gRPC and Triton's clients
-      ([test/openinference/mlserver](../../test/openinference/mlserver/run.sh)); the
-      custom container is the scripted engine of the sidecar test. **Open: vLLM**, which
-      needs a GPU host, and the run under Core on a cluster.
-
-The phase was reviewed on 2026-12-24 (the review document is in the history of the repository), and what
-the review found is corrected: the stop and the restart of a managed server, what
-`initTimeout` bounds, the reconnection over gRPC, upgrades that fail and upgraded
-connections at a stop, `BYTES` tensors that are not text with `translate`, the pod
-manifest of the sidecar, and the smaller defects of telemetry and validation. Sections
-6.5, 6.6.3, 6.6.7, 6.7.1 and 6.8 say what the code does now, where the review found the
-two apart. Its follow-up of the same day found defects in those corrections, which are
-corrected too: a server that exits after `initTimeout` has passed is started again, the
-wait for the first message of a gRPC call is under the `timeout`, the event path of
-`openinference` is serialised as before, and an answer that `translate` cannot read is
-`INTERNAL`.
-
-What is left of the design of this phase, and not done: a route template for the `http`
-interface. `gen_ai.provider.name` and content capture were added after the phase, as
-sections 6.5 and 6.7.1 describe. The count of messages of `/realtime`, and the `extproc`
-and `websocket` interfaces in front of a server, came with phase 6.
-
-### Phase 6: external workers, remaining pass-through (about 1 week)
-
-- [x] External worker-protocol connections (`unix://`, `tcp://`); worker conformance test.
-      `kind: worker` as a whole: started by the gateway from `command`, or connected to
-      at `address`, with reconnection (section 6.6.1). The reference worker listens with
-      `--listen`. The specification has a section for external workers. `test/worker` is
-      the conformance suite, with a second worker in Go.
-- [x] `extproc` and `websocket` stream paths (section 6.6.3), and with the second the
-      count of the messages of `/realtime` that phase 5 left.
-
-Validated, besides the unit and end-to-end tests:
-
-- the conformance suite against both workers, managed and listening, on macOS and Linux;
-- a real Envoy (1.31) with an external processor reached directly and through the
-  gateway: the client gets the same answers, bodies of 60 kB and eight requests at once
-  included, and the messages are counted by phase (`test/extproc/passthrough`);
-- a WebSocket server of the `websockets` package behind the gateway, with compression,
-  pings in both directions, a message of 4 MiB, 500 messages sent at once and a close
-  status of the server's own: the client sees the same directly and through the gateway,
-  and the count of messages is exact (`test/websocket_passthrough`);
-- a Python function as an external worker, with a gateway that restarts in front of it
-  (end-to-end test);
-- `http-echo-1k` after the changes to the worker: 25 900 requests/s, p50 0.29 ms, as in
-  phases 1 to 3.
-
-Not done:
-
-- `rpc.server.duration` of section 6.10 is not recorded, on either path: the duration
-  of a gRPC call is on its span and in `dh.gateway.upstream.duration`.
-- An external worker was run next to the gateway as a process, not in two containers:
-  the sidecar test of phase 5 has a server in that place, not a worker.
-- No benchmark of the two new stream paths at this phase; phase 7 has them. The reader
-  of WebSocket frames is on only for `websocket` and `openai`; the `http` interface
-  relays upgrades without it.
-- A worker of a third language. The suite and the sample worker are what such a worker
-  is written against.
-
-### Phase 7: efficiency and adoption (about 2 weeks)
-
-- [x] `concurrency` for sync and async Python handlers; `preload`. `concurrency` came
-      with phase 1 and is measured again below. `preload` is new: see the notes under
-      this list.
-- [x] Re-run all benchmarks against the baseline:
-      [test/bench](../../test/bench/README.md), "The gateway after phase 7". Two
-      scenarios were added for the stream paths of phase 6, which had none.
-- [x] Proposal for Core: using the gateway in the `container` and model-serving runtimes,
-      as a managed child (T1) or as a sidecar (T2): [core-adoption.md](core-adoption.md).
-
-**`preload`, as implemented** (`pkg/workload/worker`, `py/dhserverless/worker.py`):
-
-- **One process holds the function.** With `preload: true` the gateway starts one Python
-  process, which listens on a Unix socket in a directory of the gateway's own, and
-  connects to it once for each worker. The process loads the function at the first
-  connection, so the gateway sees the stages, runs `init_context` once, freezes what the
-  collector tracks (`gc.freeze()`), and forks a worker for each connection. A worker is
-  the connection it was forked for: to the pool it is a worker like any other, on the
-  worker protocol unchanged.
-- **Why a socket and not inherited descriptors.** A worker that ends has to be replaced
-  by a new fork, on a new connection. Passing a descriptor to a process that runs needs
-  ancillary data on a Unix socket; connecting to a listener needs nothing, and is the
-  code the external worker of phase 6 already uses. The conformance suite runs against
-  the process as against any worker that listens.
-- **Whose child a worker is.** The loading process's, not the gateway's. The gateway has
-  the connection of a worker, and what the loading process tells it on a pipe it was
-  started with: the process id of each worker it forked, and how each ended (the frames
-  are in section 9 of the [worker protocol](../spec/worker-protocol.md)). The end of a
-  worker is what the loading process says, not the end of its connection: a process
-  that the worker started inherits the connection and holds it open, and the gateway
-  would go on sending calls to a worker that is gone. The first form had only the
-  connection, and did just that. With the report the gateway also has the exit status,
-  for its log and, with `restart: never`, for its own exit code. A connection that ends
-  with nothing said of its worker for the stop grace, 5 s, is a worker that is killed
-  and taken for gone. Not sooner: a worker with an event loop closes its connection
-  and then runs what the function registered to run at exit, and a wait of two
-  seconds, as it first was, cut a slow flush of telemetry short.
-- **Restart.** A worker that ends is forked again, at once the first time: the function
-  is not loaded again. When the loading process itself ends, its workers are ended with
-  it, since nothing could replace them, and the pool starts over with the usual backoff
-  and the usual limit of five restarts in a row before the gateway is not live.
-- **What a fork does not carry.** `init_context` must be a plain function: an `async`
-  one is refused with a message that says why, since what it makes belongs to an event
-  loop that the workers do not have. `after_fork(context)`, optional, runs in each
-  worker before it is ready, on the loop that serves it when it is `async`: it is where
-  threads, connections, an event loop's objects and a GPU context are made (weak point
-  W17). Threads that `init_context` leaves running are reported in a warning.
-  `context.worker_id` is `"0"` in `init_context` and the worker's own from `after_fork`
-  on, so Core's template still starts a run once (decision D4).
-- **How the loading process learns that a worker ended** is by asking, in its loop,
-  and not in a handler of the signal that says so. The first form used a handler, which
-  logged how the worker had ended: when the signal fell while the process was itself
-  writing a log line, the handler waited for the logger's lock, which the interrupted
-  code held, and the process stopped for good. The conformance suite found it on Linux,
-  once in three runs, in the check that makes the process log. The signal now only
-  writes a byte to a pipe, which ends the loop's wait for a connection: the gateway
-  hears of the end of a worker at once. The loop asks once a second besides, and that
-  is all it does when the function has its own arrangements for the signal. It asks
-  after the workers it forked, by number: a process that `init_context` started is the
-  function's to wait for.
-- **What one worker cannot do to the others.** A forked worker does not run what was
-  registered to run at exit before the fork: those handlers release what belongs to the
-  loading process and is shared by all workers, a temporary directory for one. It runs
-  what it registered itself. Three handlers are registered by their library once for
-  a process and never again, so they are put back, each without what it held for the
-  loading process: the flush of `logging`, the finalizers of `weakref`, which remove a
-  `TemporaryDirectory`, and the end of the daemon processes of `multiprocessing`. The
-  loading process runs its own when it is stopped. A fork that fails, for want of memory or of process ids, is
-  the `fatal` of that one connection: the workers that run and the loaded function
-  stay, and the gateway asks again with its usual backoff.
-- **Stopping.** The loading process handles SIGTERM and SIGINT: it accepts nothing more,
-  passes the stop to its workers, which finish what they have in flight, waits for
-  them and exits with 0. As the main process of a container it would otherwise not be
-  stopped by a signal at all. What a worker does with SIGTERM is undone in any process
-  the function forks from it (`os.register_at_fork`), `multiprocessing` with the `fork`
-  start method included: such a process would only note the signal and never end, and
-  under an event loop the signal sent to it reached the worker, through the descriptor
-  the loop has signals written to, and stopped the worker. A worker that listens
-  (phase 6) had the same defect, and has the same correction.
-- **Many open files.** The loading process waits with `selectors`, not `select()`,
-  which refuses descriptors from 1024 up: the pipe it makes after `init_context` has
-  such a number when the function keeps a thousand files open.
-- **`after_fork` runs in every mode**, after `init_context`: without `preload` in the
-  same process, and in a job too. A function that sets something up there does not
-  depend on the setting. `preload` on a job does nothing, and is said in a warning.
-- **Readiness** is as section 6.6.7 has it: the gate passes when every forked worker
-  has said `ready`. A function that cannot be loaded ends the gateway with exit code 2,
-  as without `preload`, however many workers there are: the workers asked for after the
-  loading process has gone find nobody, and the start reports what the first worker was
-  told, not that.
-- **A directory to write to.** The socket is made in a directory under `TMPDIR`, or
-  `/tmp`. A pod with a read-only root file system needs an `emptyDir` there; the
-  gateway says so when it cannot make the directory.
-- **What it saves.** Two workers that hold 500 MB each: 1 068 MB without, 554 MB with,
-  on macOS. On Linux the resident sizes add up to more with `preload` (1 578 MB against
-  1 065 MB), because each process is charged the pages it shares; counted once, as a
-  container's memory is, it is 549 MB against 1 057 MB. The saving lasts as long as the
-  workers only read what was loaded: a buffer, an array or a tensor stays shared, while
-  small Python objects are copied little by little as their reference counts change.
-
-**Benchmarks.** No function scenario moved from where its phase measured it. The
-replacement holds what phase 1 set out to do: small requests at 25 400 requests/s against
-17 300, a megabyte echoed with 5.7 ms of CPU against 13.7, a job that starts and ends in
-0.10 s against 16.2 s, a binary of 25 MB against 71. The two stream paths of phase 6 are
-measured for the first time: 0.34 ms added to an `ext_proc` exchange of four phases,
-0.06 ms to a WebSocket message and its answer.
-
-Against the acceptance of section 10:
-
-| Acceptance | Result |
-|---|---|
-| `job` no-op at least 5 s shorter, under 1 s on the reference laptop | 0.10 s against 16.2 s |
-| 1 MB `http` Python response: p50 and CPU lower than the processor | 13.1 ms and 5.7 ms of CPU, against 44.3 ms and 13.7 ms |
-| `tvm` raw gRPC: CPU lower than the processor | not measured: there is no TVM scenario (the runtime needs its native libraries) |
-| No regression on any functional test; the conformance suites show no difference | they pass, on macOS and on Linux, there in a container with and without an init process |
-
-Not done in this phase:
-
-- The opt-in `abandonTimeout` of weak point W18, which would recycle a process whose
-  plain handler ignores a cancellation: it is not in the plan of this phase and is not
-  implemented. A call that is given up keeps its place until the handler returns.
-- `preload` was not run with a real model, nor on a GPU: the test function holds a
-  buffer. What frameworks do across a fork is theirs to say.
-- The proposal for Core is a proposal: nothing of it was run under Core, and vLLM was
-  not run at all (section 7 of the proposal).
-- The image sizes were not measured again.
-
-### Phase 8: one description for each interface kind (about 1 week)
-
-Today a new interface is written in its package and then named in several places of
-`cmd/dhgateway/main.go` and in the schema, which have to agree. This phase gives each
-kind one description, without changing what the gateway does.
-
-What it removes:
-
-| Today | Where |
-|---|---|
-| Two switches over the interface kinds, one that validates and one that starts | `supported()`, `startInterface()` |
-| The support matrix of section 6.2 written three times | the schema, `supported()`, type assertions when an interface starts |
-| Two ways to choose the stream path: by what the workload can do (`http`, `extproc`, `websocket`), and by its kind (`openinference`) | `startInterface()` |
-| A workload that reads the kinds of the interfaces, to choose its readiness check | `serverOptions()` |
-| Defaults that depend on an interface kind | `queueTimeout` of 60 s with `openinference`, in `runService()` |
-
-Tasks:
-
-- [x] **A table of interface descriptions**, one for each kind: its name, a function
-      that validates its attributes, a function that starts it. The table is a list
-      written out in one place. Kinds do not register themselves at program start: what
-      a gateway is built with stays readable in one file, and there is no order of
-      initialisation to depend on.
-- [x] **What a workload can do, from its configuration**: events, HTTP upstream, gRPC
-      upstream, typed tensors, run to completion. `dhgateway validate` starts nothing,
-      and a `server` has an HTTP upstream only when `workload.http` is set, so this is
-      computed from the configuration and not asked of a running workload. Validation
-      and start both use it, and `openinference` chooses its path as the others do.
-- [x] **A test that the schema and the table agree**, for every pair of workload kind
-      and interface kind. The schema stays written by hand and normative: Core tests
-      against it. It is checked against the code, not generated from it.
-- [x] **Defaults of a protocol declared by its interface**: the readiness check a
-      server is held to when the configuration names none (`openai`, `openinference`),
-      and the default `queueTimeout`. `serverOptions()` and `runService()` stop reading
-      interface kinds.
-- [x] **One way for a workload to report its gates.** The three ways to start a
-      workload stay three: their gates and their exit codes differ for reasons that
-      section 6.6 gives. They are handed the same reporter in place of each wiring its
-      own.
-
-**As implemented** (`cmd/dhgateway`, which is now three files: `main.go` for the
-commands and the life of a run, `interfaces.go`, `workloads.go`):
-
-- **The table** is `interfaceKinds`, a list of eight descriptions. A description has
-  the name of the kind; `serves`, which says from what a workload can do whether the
-  kind can be put in front of it; `check`, for what the schema cannot say of the
-  attributes; `start`; whether the kind reads a source in place of listening; the
-  default `queueTimeout` it asks for; and the protocol whose readiness check a server
-  behind it is held to. `main.go` and `workloads.go` no longer branch on the kind of
-  an interface; `main.go` asks only whether the configuration is a job. To add a kind:
-  its package, one entry in the table, its part of the schema, its name among the
-  constants of `pkg/config`, and the least configuration of it in the test that holds
-  the table and the schema together, which fails until it is there.
-- **What is known of a kind outside the table** is one thing: `pkg/config` applies
-  `DH_HTTP_PORT` to the interfaces of kind `http`. It does so to the configuration as
-  read, before the schema is asked, so that the value is validated with the rest. The
-  bound of a body that becomes an event, which `pkg/config` also held, is now the
-  check of `http` in the table: it asks whether the workload takes events, not which
-  kind it is. `config.Parse` alone no longer applies it; the gateway does, in
-  `validate` and at the start, with the message and the path it had.
-- **`job` has no `start`**, and its description says why: it is not started and
-  stopped next to others, the gateway runs it and ends with it. `rtsp` and `mjpeg` are
-  marked as reading a source. Sinks are chosen where they were, by the code the two
-  share.
-- **Abilities.** `abilitiesOf(workload)` is the one place that maps a kind of workload
-  to what it can do: `python` takes events and can be run to completion; `worker`
-  takes events; `command` runs to completion; `tvm` takes typed tensors; `server` is
-  relayed to, on the HTTP and gRPC upstreams its configuration names. Being a server
-  is an ability of its own beside the two upstreams, since the support matrix accepts
-  `http` in front of any server and the check then says that `workload.http` is
-  missing. Each interface is started on the path its description picks from the
-  abilities; the upstream objects are taken from the started workload once, in one
-  place, and handed to every interface that relays, `openinference` included. A
-  workload that lacks what its configuration promises, an upstream or the taking of
-  tensors, is reported there as a fault of the gateway: without that, a model that did
-  not take tensors would be served through events and nothing would say so.
-- **The schema and the table** are held together by
-  `TestTheSchemaAndTheTableAgreeOnEveryPair`: for each of the 40 pairs, the least
-  configuration the schema could take is validated, and the answer compared with
-  `serves`. Another test checks that both name the same kinds. Making `openai` serve a
-  function in the table fails the first.
-- **Defaults.** A kind may ask for a `queueTimeout` longer or shorter than the 10 s
-  of the gateway. The workload has one queue for all its interfaces, so
-  `queueTimeoutOf` is the longest of their waits, each being what its kind asks for
-  and 10 s for a kind that asks for nothing: a kind that asks for 5 s gets them when
-  no other interface asks for more. `readinessOf` is the protocol of the first kind,
-  in the order of the table, that names one and is in the configuration.
-  `openinference` comes before `openai` there, which keeps what the code did.
-- **The reporter** has four things a workload can say: the state of a gate, whether it
-  has been started, that it exited and is not started again, and that it does not come
-  back. All three ways of starting use it.
-
-What changed in behaviour, and it is small:
-
-- A gate of the workload is no longer set once the gateway is stopping, whatever way
-  the workload was started. A server already did this for all its gates and the
-  workers for all but one; a model loaded into the gateway did not. The gates the
-  gateway sets itself are not concerned: a SIGTERM while a model loads does not end
-  the load, and `interfaces.listening` still passes after it, with the gate of the
-  model left at "loading the model". The gateway drains at once then.
-- A configuration with two mistakes may have the other one reported first. The bound
-  of an event's body is checked with the interfaces, after the workload and after the
-  names of the interfaces, where it used to come before them. Which configurations
-  are valid has not changed.
-
-How it was checked, beyond the suites: a gateway built from the commit before and one
-built after were asked to `validate` 573 configurations, each workload against each
-interface with varied attributes and the files of the repository. They gave the same
-exit code and the same text for all but one, where the schema library lists three
-unknown properties in an order that changes from run to run of the same binary. After
-the review of the phase the same was done with 693: the exit codes are the same for
-all, and the text for 667. The other 26 have two mistakes each, one of them the bound
-of a body, and now report the other.
-
-Not done: the two switches over the kinds of workload that remain, in `checkWorkload`
-and in what starts a service, are not a table. There are three ways to start five kinds,
-and the plan keeps them.
-
-Not part of it:
-
-- Kinds that register themselves, or are added from outside this repository. There are
-  eight interface kinds and five workload kinds, in one repository, and few new ones in
-  sight. This is to be looked at again if kinds are written elsewhere, or if several
-  become optional at build time as `tvm` is.
-- A single shape for every kind. `job` is a lifecycle without a listener, `rtsp` and
-  `mjpeg` read a source, a sink is a third thing: a description may say so, and is not
-  bent to hide it.
-- Any change of behaviour, of the configuration or of the schema.
-
-How it is checked: the end-to-end, conformance, worker conformance and behaviour suites
-pass unchanged, and so do the valid and invalid configurations of `pkg/config/testdata`,
-with the same messages.
-
-Rough total: about 9 weeks for phases 0–4, 7 more for phases 5–7 and 1 for phase 8, for
-one engineer, not counting the Core changes. These are estimates, not measurements.
-
-## 10. Validation
+## 8. Validation
 
 **Functional**
 
-- Behaviour tests from phase 0.
-- All existing Go unit tests, adapted to the new interfaces.
-- **Binding contract suite:** one set of tests run against every binding with a reference
-  echo workload (success, error, timeout, cancellation, large body, streaming, restart).
-- **Job suite:** success, handler exception, failed init, non-2xx return, SIGTERM during
-  the run (`finally` blocks executed), timeout, a child that ignores SIGTERM, each with
-  its exit code.
-- **Transparency conformance suite:** for each pass-through protocol, the same client runs
-  against the workload directly and through the gateway; responses, headers, trailers,
-  status codes and stream timing must match. Cases: chunked and SSE responses, large
-  uploads, `100-continue`, upgrades, client cancellation, gRPC deadlines, metadata,
-  trailers, compression, max message size, health and reflection services.
-- **OpenAI conformance:** the official Python client against a scripted mock server and
-  against one real OpenAI-compatible server, directly and through the gateway: chat and
-  completions (streamed and not), responses, embeddings, audio upload, speech download,
-  realtime over WebSocket, an unknown path, upstream error bodies, client abort in the
-  middle of a stream (the upstream request must be cancelled). Telemetry assertions:
-  model, usage, finish reason, time to first token.
-- Core end-to-end on a dev cluster: `python+job`, `python+serve` (full image and layer on
-  a custom base image), `openinference+serve`, `guardrail+serve`, `hydra` job and subtask,
-  `tvm+serve`.
+| Suite | What it holds |
+|---|---|
+| [test/behaviour](../../test/behaviour/README.md) | the Python handler API: JSON auto-decode, return values, exceptions, job outcomes, 503 on a full pool, compared with recorded cases |
+| [test/conformance](../../test/conformance) | transparency: for each pass-through protocol the same client runs against the workload directly and through the gateway, and what it sees must match. Chunked and SSE responses, large uploads, `100-continue`, upgrades, client cancellation, gRPC deadlines, metadata, trailers, compression, message sizes, health and reflection |
+| [test/worker](../../test/worker/README.md) | a worker against the worker protocol, section by section. It runs on the reference worker and on a second one in Go, managed and listening, and can be pointed at any other |
+| [test/openai](../../test/openai) | the official Python client, directly and through the gateway, against a scripted server and a real one |
+| [test/openinference](../../test/openinference) | clients of the Open Inference protocol, directly and through the gateway |
+| [test/sidecar](../../test/sidecar/README.md) | topology T2 |
+| [test/cgo](../../test/cgo/README.md) | the TVM runtime and the H.264 decoder, in their builds |
+| end-to-end tests of [cmd/dhgateway](../../cmd/dhgateway) | the executable: configuration, gates, exit codes, signals, jobs that raise, time out or ignore SIGTERM |
 
-**Performance**
-
-| Scenario | Compared with | Measure |
-|---|---|---|
-| `http` + Python echo, 1 KB and 1 MB, 2 workers | today's processor | p50/p99, requests/s, CPU per request |
-| `http` + async Python handler, 100 ms simulated I/O, `concurrency` 32 | today's processor | requests/s per process |
-| `openinference` + Python, FP32 1×3×224×224, REST and gRPC | today's processor | p50/p99, requests/s |
-| `openinference` + `tvm`, raw gRPC and REST | today's processor | p50/p99, CPU per request |
-| `openinference` + Rust TVM runtime, pass-through | direct, and in-process `tvm` | added p50/p99, CPU |
-| `http` pass-through, 1 KB, 1 MB, token stream | direct | added p50/p99, CPU, time to first byte |
-| `openai` chat stream, mock server at a fixed token rate, 1 and 200 concurrent streams | direct | added time to first token, added delay per chunk, CPU |
-| `openai` chat with a 5 MB inline image | direct | added latency and CPU of body observation, on and off |
-| `extproc` pass-through | direct | added p50/p99 per phase |
-| `mjpeg` 30 fps 720p, JPEG re-encode handler | today's processor | processed fps, dropped frames, CPU |
-| `job` no-op | today's processor | wall time from container start to exit |
-| idle service, 2 workers, 500 MB model | today's processor | RSS, with and without `preload` |
-| image | today's processor | layer size, binary size, pull time |
-
-The runner and the baselines recorded on the reference laptop are in
-[test/bench](../../test/bench/README.md). Two figures from them set the expectations:
-small HTTP requests are already cheap today (0.16 ms of CPU per 1 KB request), while
-payload-heavy paths are not (13 ms of CPU per 1 MB echo; 59 ms per image-sized tensor over
-REST and 16 ms over gRPC, with a handler that does no inference).
+**Performance.** [test/bench](../../test/bench/README.md) has the scenarios, the runner
+and the recorded results: functions over HTTP (1 KB, 1 MB, asynchronous with simulated
+I/O), tensors over REST and gRPC, media, a no-op job, the memory of an idle service with
+and without `preload`, image and binary sizes; and each pass-through path next to a direct
+connection.
 
 **Acceptance**
 
-- No regression on any functional test; the conformance suites show no difference.
-- `job` no-op wall time at least 5 s shorter (the baseline on the reference laptop is
-  16.1 s; the target for the gateway is under 1 s there).
-- 1 MB `http` Python response: p50 latency and CPU per request lower than today's processor.
-- `tvm` raw gRPC: CPU per request lower than today's processor.
-- Pass-through budget, to be confirmed with the first measurements: added p50 latency at
-  most 0.3 ms for 1 KB HTTP and unary gRPC on loopback; throughput at most 5% below
-  direct; no added delay to the first byte or first token of a stream beyond the same
-  0.3 ms; gateway RSS independent of payload size on the stream path.
-- Gateway binary at most half the current stripped size.
+- The functional suites pass; the conformance suites show no difference.
+- A no-op job takes less than 1 s from start to exit.
+- Pass-through adds at most 0.3 ms to the p50 latency of 1 KB HTTP and unary gRPC on
+  loopback, and no more than that to the first event of a stream.
+- Throughput in front of a server whose own time is at least a few milliseconds, which
+  model servers are, is at most 5% below direct. In front of a server that does no work, a
+  hop that takes as long as the server halves a closed loop: there the cost is stated in
+  CPU per request.
+- The events of a stream are not delayed with respect to each other.
+- The memory of the gateway does not depend on the size of what it relays.
 
-**Measured in phase 5** ([test/bench](../../test/bench/README.md), on the reference
-laptop, with client, gateway and server on one machine):
+What was measured against these criteria is in the
+[plan and status](serverless-gateway-plan.md) document, section 5.
 
-- Added p50 latency for 1 KB HTTP: 0.11 ms. Within the budget.
-- Time between the events of a stream: unchanged, at one stream and at 200. The first
-  event comes 0.56 ms later at the median when streams are opened one at a time, which
-  is over the budget of 0.3 ms, and shows no delay under 200 concurrent streams.
-- Throughput: 4% below direct with a 5 MB prompt, where the server does some work. Half
-  of direct against a server that does none, since a hop that takes as long as the
-  server halves a closed loop. The budget of 5% is therefore kept as a budget for
-  servers whose own time is at least a few milliseconds, which model servers are, and
-  the cost of the gateway is stated for the others: 0.13 ms of CPU for a small request.
-- Memory of the gateway: between 22 and 28 MiB while relaying uploads of 512 MiB.
-  Independent of the size of the payload.
-- Reading the bodies of a 5 MB prompt: 0.14 ms of CPU, 8% of what the gateway spends on
-  the request.
-- Unary gRPC of 1 KB was not measured on its own. With a 0.6 MB tensor the relay adds
-  0.64 ms at the median.
-- The binary is 25.1 MB, against 70.8 MB.
+## 9. Decisions
 
-## 11. Decisions
-
-The open questions of the draft were resolved as follows.
+The numbers are stable identifiers, as those of section 7 are. D7 and W15 are not used.
 
 | # | Question | Decision |
 |---|---|---|
 | D1 | Names | Binary `dhgateway`; layer mounted at `/opt/dh` by default; config file `dh-gateway.yaml` (fallback location `/etc/dh/dh-gateway.yaml`); Python package `dhserverless`. |
-| D2 | `nuclio_sdk` imports in user code | No alias. Clean break: templates and tests are switched to `dhserverless`; users change the import or add `nuclio-sdk` to their requirements. |
+| D2 | `nuclio_sdk` imports in user code | No alias. Users import from `dhserverless`, or add `nuclio-sdk` to their requirements. |
 | D3 | Default `concurrency` | 1 for every handler, sync or async. Higher values are an explicit setting per function. |
-| D4 | `start_execution()` with several workers | Core's serve template calls it on worker 0 only (`int(context.worker_id) == 0`; the id is a string). Delivered with the Core alignment of phase 4. |
+| D4 | `start_execution()` with several workers | Core's serve template calls it on worker 0 only (`int(context.worker_id) == 0`; the id is a string). |
 | D5 | Events to a plain HTTP server | Excluded. `server` workloads are pass-through only; a combination that would need events is a configuration error. CloudEvents if it is needed later. |
-| D6 | Token usage for `openai` streams when the client does not ask for it | Deferred. No request or response rewriting now; revisit once real usage shows how often token counts are missing. |
-| D7 | First Core engine runtime behind `openai` | vLLM. SGLang, TEI and Ollama follow once it is stable. KubeAI stays outside. |
-| D8 | TVM default | In-process `tvm` stays the default on every target for now. The phase 5 benchmark decides, per target, whether the Rust runtime behind pass-through replaces it. |
+| D6 | Token usage for `openai` streams when the client does not ask for it | Not added. The gateway does not rewrite requests or responses. |
+| D8 | TVM default | In-process `tvm`, on every target. The Rust runtime behind pass-through is a supported alternative. |
 | D9 | Sidecar topology (T2) | Supported, next to the managed-child topology (T1). Services with an external workload only; Python functions and jobs stay in T1. |
 | D10 | Prometheus scrape endpoint | Opt-in `GET /metrics` on the health port; OTLP is the default. |
 | D11 | Readiness warm-up for OpenAI engines | Per engine: on by default for engines that load lazily (Ollama), off for vLLM, SGLang and TEI. Overridable per run. |
 | D12 | Requirements installation at start | The gateway is the container command and runs Core's launcher script as the workload's prepare step, visible as a readiness gate. No packaging logic in the gateway. |
-| D13 | Worker count Core emits for Python services | `workers: 1`. It is what runs today, since `maxWorkers: 2` is ignored by the standalone processor. More workers are a deliberate setting per function. |
-
-## 12. Open questions
-
-None at this stage. Two decisions are explicitly provisional and come back with data:
-D6 (token usage for streams) after real usage, D8 (TVM default) after the phase 5
-benchmark. Figures marked as estimates or budgets in sections 9 and 10 are confirmed by
-the first measurements.
+| D13 | Worker count Core emits for Python services | `workers: 1`: each further worker is another process with its own copy of what the function loads. More workers are a deliberate setting per function. |

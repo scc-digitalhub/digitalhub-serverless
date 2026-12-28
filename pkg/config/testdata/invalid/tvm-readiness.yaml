@@ -1,0 +1,5 @@
+# A model is ready when it is loaded: it has no checks to configure.
+version: 1
+workload: {kind: tvm, readiness: {httpGet: /health}}
+interfaces:
+  - {kind: openinference, model_name: model}

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Command bench measures a serverless implementation with the scenarios of
-// docs/design/serverless-gateway.md, section 10, that run on one machine
+// docs/design/serverless-gateway.md, section 8, that run on one machine
 // without a cluster. See README.md.
 package main
 
