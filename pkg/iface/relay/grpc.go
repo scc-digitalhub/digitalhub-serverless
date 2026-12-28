@@ -78,16 +78,16 @@ type GRPCCall struct {
 	// of the span alone: what it returns as an error is not looked at.
 	Limit int
 	// Each is shown every message of the call as it is relayed, the first
-	// one included: its first bytes or, with EachWhole, all of it. fromClient
-	// says which way it goes. It is for a call that is a long stream, whose
-	// messages say what happens on it. The two directions call it at the
-	// same time, and it must not keep the bytes.
+	// one included: its first bytes, and whole, which returns all of it.
+	// fromClient says which way it goes. It is for a call that is a long
+	// stream, whose messages say what happens on it. The two directions call
+	// it at the same time, and it must not keep the bytes.
 	//
-	// A message shown whole is not copied when it came in one piece, as an
-	// uncompressed one does; it is for an interface that reads the tags of
-	// a message and passes over its values, wherever they are.
-	Each      func(fromClient bool, message []byte)
-	EachWhole bool
+	// A message comes in as many pieces as the connection delivered it in,
+	// and whole copies them into one: it is for the message whose first
+	// bytes did not say what the interface looks for, and costs the size
+	// of the message when it is called.
+	Each func(fromClient bool, head []byte, whole func() []byte)
 	// Done is called once for every call, when it is over, however it
 	// ended: also for one the gateway refused before it relayed anything,
 	// for lack of capacity or because it is stopping. What it returns is
@@ -406,7 +406,7 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 				return status.Code(err), nil
 			}
 			if described.Each != nil {
-				described.Each(true, shown(message.payload, described.EachWhole))
+				each(described, true, message.payload)
 			}
 			pending = message
 		}
@@ -440,7 +440,7 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 					sent.Add(message.payload.Len())
 				}
 				if described.Each != nil {
-					described.Each(true, shown(message.payload, described.EachWhole))
+					each(described, true, message.payload)
 				}
 			}
 			if err := upstream.SendMsg(message); err != nil {
@@ -487,7 +487,7 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 				received.Add(message.payload.Len())
 			}
 			if described.Each != nil {
-				described.Each(false, shown(message.payload, described.EachWhole))
+				each(described, false, message.payload)
 			}
 			if err := downstream.SendMsg(message); err != nil {
 				if message.payload != nil {
@@ -532,6 +532,12 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 			return g.ended(ctx, downstream, conn.GetState(), gotHeaders, last.err, answer)
 		}
 	}
+}
+
+// each shows a message to the interface: its first bytes, and the way to
+// all of it.
+func each(described GRPCCall, fromClient bool, payload mem.BufferSlice) {
+	described.Each(fromClient, shown(payload, false), func() []byte { return shown(payload, true) })
 }
 
 // shown returns what an interface is shown of a message: all of it, or its

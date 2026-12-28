@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -230,5 +231,60 @@ func TestShutdownPastDeadlineCancelsCallsInFlight(t *testing.T) {
 	case <-blocking.cancelled:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the call in flight was not cancelled after the deadline")
+	}
+}
+
+func TestAClientBehindAStreamThatWasCutIsNotWaitedFor(t *testing.T) {
+	// A stream that the workload ends itself, for a reader that is too far
+	// behind: the client reads nothing, and the write to it would wait.
+	chunks, cut := make(chan []byte), make(chan struct{})
+	feeding := make(chan struct{})
+	fake := &fakePipeline{invoke: func(*core.Event) (*core.Response, error) {
+		go func() {
+			defer close(chunks)
+			chunk := make([]byte, 64<<10)
+			for {
+				select {
+				case chunks <- chunk:
+				case <-feeding:
+					return
+				}
+			}
+		}()
+		return &core.Response{StatusCode: 200, ContentType: "application/octet-stream", Stream: chunks, StreamCut: cut,
+			StreamErr: func() error { return errors.New("the stream is read too slowly") }}, nil
+	}}
+	server, err := New(Options{Name: "api", Address: "127.0.0.1:0", MaxBodySize: 1024, Pipeline: fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("tcp", server.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n")) // nolint: errcheck
+	// the buffers between the two fill, and the write waits
+	time.Sleep(300 * time.Millisecond)
+	close(cut)
+	close(feeding)
+	// the call is over at once: nothing is in flight when the interface stops
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	began := time.Now()
+	if err := server.Shutdown(ctx); err != nil {
+		t.Errorf("The interface still had the call of a client that reads nothing: %v", err)
+	}
+	if elapsed := time.Since(began); elapsed > time.Second {
+		t.Errorf("The stop waited %s for a client that reads nothing", elapsed)
+	}
+	// and the client finds its connection cut, not an answer that ended well
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second)) // nolint: errcheck
+	answer, err := io.ReadAll(conn)
+	if strings.HasSuffix(string(answer), "0\r\n\r\n") {
+		t.Errorf("The client got an answer that ends well, of %d bytes (%v)", len(answer), err)
 	}
 }

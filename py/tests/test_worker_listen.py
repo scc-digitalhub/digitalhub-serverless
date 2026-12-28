@@ -476,3 +476,23 @@ def test_an_event_that_comes_with_the_signal_is_not_dropped():
         worker_module.BlockingServer(served, channel, control).serve(served.init_context)
     ours.close()
     theirs.close()
+
+
+def test_a_signal_just_before_a_wait_ends_the_wait():
+    """The worker says it is idle, and then looks whether it is to stop: a
+    signal that was noted a moment before the wait is not slept through."""
+    from dhserverless.worker import Control, Stopped
+
+    control = Control()
+    control.stop()  # noted: the worker was not idle
+    assert control.stopping
+    with pytest.raises(Stopped):
+        with control:
+            pytest.fail("the wait began")
+    assert not control.idle
+    # and one that falls during the wait ends it
+    control = Control()
+    with pytest.raises(Stopped):
+        with control:
+            control.stop()
+    assert not control.idle

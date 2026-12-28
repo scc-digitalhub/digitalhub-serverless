@@ -142,6 +142,13 @@ Best effort. The worker may stop the work. It still sends the last frame of the 
 counts the event against the worker's `concurrency` until it arrives. A worker that
 cannot cancel ignores the frame and answers as usual.
 
+A call may end while its `event` is still being written: its client left, or its
+deadline passed, before a busy worker had read the frame. The gateway does not hold the
+call for it, and does not cut the frame: it writes the rest behind the call, and sends
+`cancel` for the event right after. The worker gets the event whole, and may get it when
+nobody waits for the answer any more. The other events on the connection are not
+affected.
+
 ### `drain`
 
 `{"t": "drain"}`. No `event` follows. The worker finishes what is in flight.
@@ -208,7 +215,8 @@ many events the worker takes at a time.
   stream: the answers of the other events would wait behind it. Chunks that their
   reader has not taken wait in the gateway, in a queue of their stream, of at most 8 MiB.
   A stream whose reader falls further behind is ended: the gateway cuts the connection
-  of its client, sends `cancel` for the event, and discards the rest. A worker that
+  of its client at once, also when that client reads nothing, sends `cancel` for the
+  event, and discards the rest. A worker that
   streams to slow readers either takes one event at a time, or stops when it is
   cancelled.
 
@@ -252,6 +260,11 @@ change the version.
 | Answer for an unknown or already answered `id` | discards it | – |
 | Connection closed while events are unanswered | those calls fail as "workload unreachable" (HTTP 502) | exits |
 | Worker exits | restarts it according to the workload's `restart` setting | – |
+| The worker takes nothing of a frame for 20 seconds | gives the worker up, as when its connection closed: a managed worker is ended and restarted, an external one is connected to again | – |
+
+A worker that is slow to read is not one that takes nothing: it may be busy with code
+that does not let it read, and while a frame makes any progress it is waited for. Calls
+that wait to write behind that frame stop waiting at their own deadlines.
 
 A worker exits with status 0 after `stop` or end of stream, and non-zero after `fatal`.
 For an external worker, "exits" in the table above reads "closes the connection": see
@@ -306,10 +319,9 @@ gateway's, and neither side ends with the other.
   (HTTP 502), reports itself not ready, and connects again, at once and then every
   second, for as long as it takes. It stays live: that the worker is away is not a
   reason to restart the gateway.
-- does not wait for a worker that stopped reading. The sending of an event ends with
-  the deadline of its call, or when its client leaves; a frame that was cut in the
-  middle leaves the connection of no use, and the gateway closes it and connects again.
-  (For a managed worker the same rule ends the process, which is then restarted.)
+- does not hold a call for a worker that is slow to read, and gives up a worker that
+  takes nothing for 20 seconds (sections 4 and 7); it then closes the connection and
+  connects again.
 - has its TCP connection probed while it is silent, as the worker does.
 - when it stops, sends `drain` and closes the connection, without waiting for a worker
   that does not read. It does not send `stop`.

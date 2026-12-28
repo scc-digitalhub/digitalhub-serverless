@@ -231,7 +231,13 @@ class Control(object):
     idle is set while the worker waits, for a connection, for a hello, for
     the next event, or loads the function: a signal then ends the wait. At
     any other time the signal is noted, and the worker stops when it is back
-    to waiting."""
+    to waiting.
+
+    A wait is written ``with control:``. The worker is said to be idle
+    first, and whether it is to stop is looked at after: a signal that fell
+    just before the wait is seen by the look, and one that falls from then
+    on ends the wait itself. In the other order a signal between the two
+    would be noted and end nothing."""
 
     def __init__(self):
         self.stopping = False
@@ -241,6 +247,20 @@ class Control(object):
         self.stopping = True
         if self.idle:
             raise Stopped()
+
+    def __enter__(self):
+        self.idle = True
+        try:
+            if self.stopping:
+                raise Stopped()
+        except Stopped:
+            self.idle = False
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.idle = False
+        return False
 
 
 class BlockingServer(object):
@@ -267,12 +287,17 @@ class BlockingServer(object):
         control = self._control
         if not worker.initialised:
             try:
-                if control is not None:
-                    control.idle = True  # no event is in flight: a signal ends it
-                if init_context is not None:
+                if init_context is None:
+                    pass
+                elif control is None:
                     result = init_context(worker.context)
                     if inspect.isawaitable(result):
                         self._await(result)
+                else:
+                    with control:  # no event is in flight: a signal ends it
+                        result = init_context(worker.context)
+                        if inspect.isawaitable(result):
+                            self._await(result)
             except Stopped:
                 raise
             except BaseException as error:  # SystemExit and KeyboardInterrupt included: the worker cannot serve
@@ -281,9 +306,6 @@ class BlockingServer(object):
                 except OSError:
                     pass  # the gateway is gone: the log has what failed
                 return EXIT_INIT_FAILED
-            finally:
-                if control is not None:
-                    control.idle = False
             worker.initialised = True
         self._send(worker.ready())
 
@@ -295,12 +317,10 @@ class BlockingServer(object):
                 # else: once a frame is there it is read and its event
                 # answered, and the worker stops after it.
                 try:
-                    control.idle = True
-                    try:
+                    with control:
                         self._channel.await_frame()
-                    finally:
-                        control.idle = False
                 except Stopped:
+                    control.idle = False
                     if not self._channel.ahead():
                         raise
                     # a frame came with the signal: it is not dropped
@@ -682,12 +702,11 @@ def serve_listening(listener, handler_reference, concurrency=1, hello_timeout=HE
     signal.signal(signal.SIGINT, control.stop)
     loaded = False
     try:
-        while not control.stopping:
-            control.idle = True
-            try:
+        while True:
+            with control:
                 connection, _ = listener.accept()
-            finally:
-                control.idle = False  # nothing of a connection is left half made
+            # from here to the next wait a signal is noted: nothing of a
+            # connection is left half made
             keep_alive(connection)
             channel = Channel(connection)
             if control.stopping:
@@ -698,11 +717,8 @@ def serve_listening(listener, handler_reference, concurrency=1, hello_timeout=HE
             # keep the gateway waiting behind it.
             connection.settimeout(hello_timeout)
             try:
-                control.idle = True
-                try:
+                with control:
                     header, _ = channel.read_frame()
-                finally:
-                    control.idle = False
                 connection.settimeout(None)
             except (EOFError, OSError, protocol.ProtocolError) as error:
                 # whatever connected, it is not a gateway: the worker stays
@@ -727,15 +743,13 @@ def serve_listening(listener, handler_reference, concurrency=1, hello_timeout=HE
 
             if not loaded:
                 try:
-                    control.idle = True  # the code of the function: a signal ends it
-                    worker.init_context = worker.load(report)
+                    with control:  # the code of the function: a signal ends it
+                        worker.init_context = worker.load(report)
                 except Stopped:
                     raise
                 except BaseException as error:  # the worker cannot serve
                     report(worker.fatal(error))
                     return EXIT_INIT_FAILED
-                finally:
-                    control.idle = False
                 loaded = True
 
             if not inspect.iscoroutinefunction(worker.handler) and worker.concurrency == 1:

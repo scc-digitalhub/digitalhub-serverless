@@ -53,6 +53,11 @@ type Response struct {
 	// StreamErr, when not nil, tells after Stream is closed whether the
 	// stream ended early: the rest of the response is missing.
 	StreamErr func() error
+	// StreamCut, when not nil, is closed when the workload ends the stream
+	// itself before its end, as for a reader that is too far behind. Who
+	// is writing a chunk to that reader need not wait for it to be taken:
+	// Stream is closed soon after, and StreamErr says why.
+	StreamCut <-chan struct{}
 }
 
 // Workload is what every workload implements.

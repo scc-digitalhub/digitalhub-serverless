@@ -87,17 +87,15 @@ type inFrame struct {
 	Traceback   string            `json:"traceback"`
 }
 
-// writeFrame writes one frame. The prefix, the header and the body go out in
-// one call, which is one system call on a socket, without copying the body.
-// It returns how many bytes of the frame were written: after an error, a
-// frame of which some went out leaves the connection of no use.
-func writeFrame(w io.Writer, header any, body []byte) (int64, error) {
+// frameBuffers returns a frame as what is written to a connection: the
+// prefix with the header, and the body, which is not copied.
+func frameBuffers(header any, body []byte) (net.Buffers, error) {
 	encoded, err := json.Marshal(header)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	if len(encoded) > MaxHeaderSize {
-		return 0, fmt.Errorf("%w: header of %d bytes", ErrFrame, len(encoded))
+		return nil, fmt.Errorf("%w: header of %d bytes", ErrFrame, len(encoded))
 	}
 	prefix := make([]byte, 8, 8+len(encoded))
 	binary.BigEndian.PutUint32(prefix[0:4], uint32(len(encoded)))
@@ -105,6 +103,17 @@ func writeFrame(w io.Writer, header any, body []byte) (int64, error) {
 	buffers := net.Buffers{append(prefix, encoded...)}
 	if len(body) > 0 {
 		buffers = append(buffers, body)
+	}
+	return buffers, nil
+}
+
+// writeFrame writes one frame. The prefix, the header and the body go out in
+// one call, which is one system call on a socket, without copying the body.
+// It returns how many bytes of the frame were written.
+func writeFrame(w io.Writer, header any, body []byte) (int64, error) {
+	buffers, err := frameBuffers(header, body)
+	if err != nil {
+		return 0, err
 	}
 	return buffers.WriteTo(w)
 }

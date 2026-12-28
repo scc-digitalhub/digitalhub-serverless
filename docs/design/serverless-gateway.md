@@ -721,13 +721,17 @@ As implemented in phase 6 (`pkg/workload/worker`, `kind: worker`):
 After the review of the phase ([phase6-review.md](phase6-review.md)), which found the
 connection to a worker wanting when one side is slow, silent or leaves early:
 
-- **A write to a worker ends with its call.** The sending of an event is bounded by
-  the deadline of the call and ends when its client leaves; the calls that wait to
-  write after it stop waiting at their own deadlines. A frame cut in the middle leaves
-  the link of no use: it is given up, which for an external worker means a new
-  connection and for a managed one a new process. At a stop, what the gateway says to
-  a worker is given two seconds, and a write that is blocked then is ended. This is
-  code that managed workers share and that phase 1 wrote.
+- **A call is not held by the write of its event.** The call returns at its deadline,
+  or when its client leaves, and the calls that wait to write after it stop waiting at
+  their own deadlines. The frame is not cut: its rest is written behind the call, and
+  `cancel` after it, so the worker and the other calls on it are untouched. The link is
+  given up, which for an external worker means a new connection and for a managed one
+  a new process, only when a write makes no progress for 20 s (`StallTimeout`), or at
+  a stop, where what the gateway says to a worker is given two seconds. This is code
+  that managed workers share and that phase 1 wrote. (The first form of this fix gave
+  the link up as soon as a call ended with a part of its frame written. A busy worker
+  was then killed by any client that sent a large body and left; the follow-up of the
+  review found it.)
 - **Streams, on a shared connection.** The reader of the connection used to wait for
   the reader of one stream, and every other answer behind it. A worker that takes one
   event at a time keeps that pacing, which is flow control from the client to the
@@ -766,6 +770,26 @@ connection to a worker wanting when one side is slow, silent or leaves early:
 Left as it is, and said in the specification: with a `concurrency` above 1, a plain
 handler that a closed connection left running keeps its thread until it returns, while
 the next `ready` announces the full concurrency.
+
+After the follow-up of that review, which found three defects in the fixes themselves:
+
+- The end of a call interrupts its write from another goroutine. An interruption that
+  came late, when its write was over, could end the write of the call that followed,
+  which then failed with a timeout it never asked for. Each write now has a turn, and
+  an interruption of another turn does nothing.
+- What passes the chunks of a stream on stops waiting for its reader whenever the
+  reader leaves: also after the gateway cut the stream itself, and after the worker
+  had ended it with chunks still to pass. It used to wait for good in both cases.
+- A response says when its stream was cut by the workload (`StreamCut`), and the
+  `http` interface then ends the write that waits for the client: a client that reads
+  nothing loses its connection and its place at once, as the documents said.
+- `extproc` is shown the first bytes of a message and asks for the whole only when the
+  phase is not in them: a message arrives in as many pieces as the connection
+  delivered it in, 66 for one of a megabyte, and putting it together costs its size.
+- The reference worker says it is idle before it looks whether it is to stop, at every
+  wait: a signal between the two was noted and ended nothing.
+- Why the last connection was of no use is part of the detail at any moment, also
+  while the next attempt is under way and at the end of `initTimeout`.
 
 #### 6.6.2 Events to a `server` workload: not supported
 

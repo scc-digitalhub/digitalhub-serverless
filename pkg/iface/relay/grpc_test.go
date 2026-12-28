@@ -523,7 +523,7 @@ func TestEveryMessageOfAStreamIsShown(t *testing.T) {
 					mu.Unlock()
 					return nil, nil
 				},
-				Each: func(sent bool, head []byte) {
+				Each: func(sent bool, head []byte, _ func() []byte) {
 					mu.Lock()
 					defer mu.Unlock()
 					if sent {
@@ -581,11 +581,11 @@ func TestACallThatIsRefusedIsHeardOfToo(t *testing.T) {
 		options.Describe = func(string) GRPCCall {
 			opened.Add(1)
 			return GRPCCall{
-				// a message shown whole, wherever in it what is looked for is
-				EachWhole: true,
-				Each: func(fromClient bool, message []byte) {
+				// the whole of a message, for the one whose first bytes
+				// do not say what is looked for
+				Each: func(fromClient bool, head []byte, all func() []byte) {
 					if fromClient {
-						whole.Store(int64(len(message)))
+						whole.Store(int64(len(head))<<32 | int64(len(all())))
 					}
 				},
 				Done: func() []attribute.KeyValue {
@@ -616,8 +616,8 @@ func TestACallThatIsRefusedIsHeardOfToo(t *testing.T) {
 	for done.Load() != 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if done.Load() != 2 || whole.Load() != 5000 {
-		t.Errorf("%d calls ended; the interface was shown %d bytes of a message of 5000", done.Load(), whole.Load())
+	if shown := whole.Load(); done.Load() != 2 || shown>>32 != headBytes || shown&0xffffffff != 5000 {
+		t.Errorf("%d calls ended; the interface was shown %d bytes first and %d in all, of a message of 5000", done.Load(), shown>>32, shown&0xffffffff)
 	}
 }
 

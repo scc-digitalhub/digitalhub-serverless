@@ -313,6 +313,52 @@ func TestThePhaseOfAMessageIsReadFromWhereItBegins(t *testing.T) {
 	}
 }
 
+func TestAMessageIsPutTogetherOnlyWhenItsStartDoesNotNameThePhase(t *testing.T) {
+	f := inFront(t, "")
+	counted := f.relay.describe(processMethod)
+	asked := 0
+	whole := func(message []byte) func() []byte {
+		return func() []byte {
+			asked++
+			return message
+		}
+	}
+	encoded := func(message proto.Message) []byte {
+		data, _ := proto.Marshal(message)
+		return data
+	}
+	head := func(message []byte) []byte { return message[:min(len(message), headRead)] }
+	// a megabyte of body: the phase is in its first bytes
+	body := encoded(&epb.ProcessingRequest{Request: &epb.ProcessingRequest_RequestBody{RequestBody: &epb.HttpBody{Body: make([]byte, 1<<20)}}})
+	counted.Each(true, head(body), whole(body))
+	// a short message without a phase: there is nothing more to look at
+	flag := encoded(&epb.ProcessingRequest{ObservabilityMode: true})
+	counted.Each(true, head(flag), whole(flag))
+	if asked != 0 {
+		t.Errorf("The whole message was asked for %d times", asked)
+	}
+	// the phase after metadata of megabytes: found, at the cost of the message
+	values := map[string]*structpb.Value{}
+	for index := range 200 {
+		values[fmt.Sprint("key-", index)] = structpb.NewStringValue(strings.Repeat("v", 10000))
+	}
+	late := encoded(&epb.ProcessingResponse{
+		DynamicMetadata: &structpb.Struct{Fields: values},
+		Response:        &epb.ProcessingResponse_StreamedImmediateResponse{StreamedImmediateResponse: &epb.StreamedImmediateResponse{}},
+	})
+	counted.Each(false, head(late), whole(late))
+	if asked != 1 {
+		t.Errorf("The whole message was asked for %d times", asked)
+	}
+	found := map[string]string{}
+	for _, kv := range counted.Done() {
+		found[string(kv.Key)] = kv.Value.Emit()
+	}
+	if found["dh.extproc.phase.request_body"] != "1" || found["dh.extproc.immediate_response"] != "true" || found["dh.extproc.messages.received"] != "2" {
+		t.Errorf("Counted: %v", found)
+	}
+}
+
 func TestTheAttributesOfAnInterfaceInFrontOfAServer(t *testing.T) {
 	decode := func(text string) func(any) error {
 		return func(target any) error { return json.Unmarshal([]byte(text), target) }

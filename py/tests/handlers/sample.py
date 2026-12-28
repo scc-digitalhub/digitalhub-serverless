@@ -42,6 +42,13 @@ async def async_handler(context, event):
     return "async " + event.path
 
 
+async def async_blocking(context, event):
+    """An async handler that blocks its loop, as code that was not written for
+    one does: while it runs the worker reads nothing."""
+    time.sleep(float(event.fields.get("seconds", 0)))
+    return "blocked " + event.path
+
+
 async def async_stream(context, event):
     async def items():
         yield b"a"

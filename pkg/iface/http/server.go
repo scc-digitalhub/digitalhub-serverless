@@ -231,6 +231,29 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) (status int, req
 	w.WriteHeader(status)
 	controller := http.NewResponseController(w)
 	controller.Flush() // nolint: errcheck
+	// A stream that the workload ends itself, for a client that reads too
+	// slowly, is not held by that client: the write that waits for it is
+	// ended, and the connection cut.
+	cut := func() bool { return false }
+	if response.StreamCut != nil {
+		over := make(chan struct{})
+		defer close(over)
+		go func() {
+			select {
+			case <-response.StreamCut:
+				controller.SetWriteDeadline(time.Now()) // nolint: errcheck
+			case <-over:
+			}
+		}()
+		cut = func() bool {
+			select {
+			case <-response.StreamCut:
+				return true
+			default:
+				return false
+			}
+		}
+	}
 	for {
 		select {
 		case chunk, more := <-response.Stream:
@@ -244,6 +267,11 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) (status int, req
 			written, err := w.Write(chunk)
 			responseBytes += int64(written)
 			if err != nil {
+				if cut() {
+					// the rest is missing: the client is not left to take
+					// what it has for the whole
+					panic(http.ErrAbortHandler)
+				}
 				return status, int64(len(body)), responseBytes
 			}
 			controller.Flush() // nolint: errcheck
