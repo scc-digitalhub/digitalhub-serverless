@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 
 | | |
 |---|---|
-| Status | Phases 0 to 7 of the plan (section 9) are implemented: the gateway has replaced the Nuclio-based processor in this repository, relays to servers that already speak a protocol (`http`, `openai`, `openinference`, `extproc`, `websocket`), runs workers that are not Python or not its own, and can fork the workers of a Python function from one process that loaded it. Phase 8, a refactoring, is open. Nothing has been run under Core yet. |
+| Status | Phases 0 to 8 of the plan (section 9) are implemented: the gateway has replaced the Nuclio-based processor in this repository, relays to servers that already speak a protocol (`http`, `openai`, `openinference`, `extproc`, `websocket`), runs workers that are not Python or not its own, and can fork the workers of a Python function from one process that loaded it. Nothing has been run under Core yet. |
 | Scope | `digitalhub-serverless`: gateway, Python worker, images |
 | Changes elsewhere | DigitalHub Core runners, launcher script and handler templates are aligned to the new contract (sections 4 and 8) |
 
@@ -454,10 +454,12 @@ Interfaces are registered by kind with a factory that receives its configuration
 workload and the pipeline. The per-trigger `event.go` implementations of the SDK's event interface
 are replaced by building a `core.Event` directly.
 
-As implemented through phase 6, there is no such registration: `cmd/dhgateway/main.go`
-names every kind in two switches, one that validates and one that starts. The packages
+As implemented, the kinds are not registered by their packages: they are listed in one
+table, `interfaceKinds` in `cmd/dhgateway/interfaces.go`, with for each kind what it
+needs of a workload, the check of its attributes and the function that starts it (phase
+8 of the plan; through phase 7 two switches in `main.go` named every kind). The packages
 of the interfaces and of the workloads do not name each other's kinds, and meet through
-the types above. Phase 8 of the plan brings the code to what this section says.
+the types above.
 
 ### 6.5 Pipeline: the common functions
 
@@ -2399,27 +2401,79 @@ What it removes:
 
 Tasks:
 
-- [ ] **A table of interface descriptions**, one for each kind: its name, a function
+- [x] **A table of interface descriptions**, one for each kind: its name, a function
       that validates its attributes, a function that starts it. The table is a list
       written out in one place. Kinds do not register themselves at program start: what
       a gateway is built with stays readable in one file, and there is no order of
       initialisation to depend on.
-- [ ] **What a workload can do, from its configuration**: events, HTTP upstream, gRPC
+- [x] **What a workload can do, from its configuration**: events, HTTP upstream, gRPC
       upstream, typed tensors, run to completion. `dhgateway validate` starts nothing,
       and a `server` has an HTTP upstream only when `workload.http` is set, so this is
       computed from the configuration and not asked of a running workload. Validation
       and start both use it, and `openinference` chooses its path as the others do.
-- [ ] **A test that the schema and the table agree**, for every pair of workload kind
+- [x] **A test that the schema and the table agree**, for every pair of workload kind
       and interface kind. The schema stays written by hand and normative: Core tests
       against it. It is checked against the code, not generated from it.
-- [ ] **Defaults of a protocol declared by its interface**: the readiness check a
+- [x] **Defaults of a protocol declared by its interface**: the readiness check a
       server is held to when the configuration names none (`openai`, `openinference`),
       and the default `queueTimeout`. `serverOptions()` and `runService()` stop reading
       interface kinds.
-- [ ] **One way for a workload to report its gates.** The three ways to start a
+- [x] **One way for a workload to report its gates.** The three ways to start a
       workload stay three: their gates and their exit codes differ for reasons that
       section 6.6 gives. They are handed the same reporter in place of each wiring its
       own.
+
+**As implemented** (`cmd/dhgateway`, which is now three files: `main.go` for the
+commands and the life of a run, `interfaces.go`, `workloads.go`):
+
+- **The table** is `interfaceKinds`, a list of eight descriptions. A description has
+  the name of the kind; `serves`, which says from what a workload can do whether the
+  kind can be put in front of it; `check`, for what the schema cannot say of the
+  attributes; `start`; whether the kind reads a source in place of listening; the
+  default `queueTimeout` it asks for; and the protocol whose readiness check a server
+  behind it is held to. `main.go` and `workloads.go` no longer branch on the kind of
+  an interface; `main.go` asks only whether the configuration is a job. To add a kind:
+  its package, one entry in the table, its part of the schema.
+- **`job` has no `start`**, and its description says why: it is not started and
+  stopped next to others, the gateway runs it and ends with it. `rtsp` and `mjpeg` are
+  marked as reading a source. Sinks are chosen where they were, by the code the two
+  share.
+- **Abilities.** `abilitiesOf(workload)` is the one place that maps a kind of workload
+  to what it can do: `python` takes events and can be run to completion; `worker`
+  takes events; `command` runs to completion; `tvm` takes typed tensors; `server` is
+  relayed to, on the HTTP and gRPC upstreams its configuration names. Being a server
+  is an ability of its own beside the two upstreams, since the support matrix accepts
+  `http` in front of any server and the check then says that `workload.http` is
+  missing. Each interface is started on the path its description picks from the
+  abilities; the upstream objects are taken from the started workload once, in one
+  place, and a workload that lacks what its configuration promises is reported as a
+  fault of the gateway.
+- **The schema and the table** are held together by
+  `TestTheSchemaAndTheTableAgreeOnEveryPair`: for each of the 40 pairs, the least
+  configuration the schema could take is validated, and the answer compared with
+  `serves`. Another test checks that both name the same kinds. Making `openai` serve a
+  function in the table fails the first.
+- **Defaults.** `queueTimeoutOf` is the longest wait an interface of the configuration
+  asks for, 10 s when none does; `readinessOf` is the protocol of the first kind, in
+  the order of the table, that names one and is in the configuration. `openinference`
+  comes before `openai` there, which keeps what the code did.
+- **The reporter** has four things a workload can say: the state of a gate, whether it
+  has been started, that it exited and is not started again, and that it does not come
+  back. All three ways of starting use it.
+
+What changed in behaviour, and it is small: a gate is no longer set once the gateway is
+stopping, whatever way the workload was started. A server already did this for all its
+gates and the workers for all but one; a model loaded into the gateway did not.
+
+How it was checked, beyond the suites: a gateway built from the commit before and one
+built after were asked to `validate` 573 configurations, each workload against each
+interface with varied attributes and the files of the repository. They gave the same
+exit code and the same text for all but one, where the schema library lists three
+unknown properties in an order that changes from run to run of the same binary.
+
+Not done: the two switches over the kinds of workload that remain, in `checkWorkload`
+and in what starts a service, are not a table. There are three ways to start five kinds,
+and the plan keeps them.
 
 Not part of it:
 
