@@ -11,6 +11,7 @@ workload:
   queueTimeout: 10s
   timeout: 1m30s
   initTimeout: 5m
+  stallTimeout: 2m
   restart: always
   prepare: {command: ["/bin/bash", "prepare.sh"], timeout: 10m}
 interfaces:

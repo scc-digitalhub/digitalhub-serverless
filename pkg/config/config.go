@@ -68,6 +68,7 @@ type Workload struct {
 	QueueTimeout *Duration  `json:"queueTimeout"`
 	Timeout      *Duration  `json:"timeout"`
 	InitTimeout  *Duration  `json:"initTimeout"`
+	StallTimeout *Duration  `json:"stallTimeout"`
 	Readiness    *Readiness `json:"readiness"`
 	Prepare      *Prepare   `json:"prepare"`
 	Restart      string     `json:"restart"`

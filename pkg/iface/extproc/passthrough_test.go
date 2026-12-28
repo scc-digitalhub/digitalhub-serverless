@@ -29,6 +29,7 @@ import (
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/extproc/extproctest"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/relay"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 )
 
@@ -327,7 +328,7 @@ func TestAMessageIsPutTogetherOnlyWhenItsStartDoesNotNameThePhase(t *testing.T) 
 		data, _ := proto.Marshal(message)
 		return data
 	}
-	head := func(message []byte) []byte { return message[:min(len(message), headRead)] }
+	head := func(message []byte) []byte { return message[:min(len(message), relay.HeadBytes)] }
 	// a megabyte of body: the phase is in its first bytes
 	body := encoded(&epb.ProcessingRequest{Request: &epb.ProcessingRequest_RequestBody{RequestBody: &epb.HttpBody{Body: make([]byte, 1<<20)}}})
 	counted.Each(true, head(body), whole(body))

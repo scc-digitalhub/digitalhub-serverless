@@ -889,14 +889,23 @@ func startWorkers(ctx context.Context, cfg *config.Config, env []string, gates *
 		// in the first frame
 		command = func(int) []string { return workload.Command }
 	}
+	// How long a worker may take nothing before it is taken for frozen. A
+	// worker whose code blocks where it should read looks the same for as
+	// long as that code runs, so the time is the configuration's to set,
+	// and zero there means never.
+	stall := workload.StallTimeout.Or(worker.DefaultStallTimeout)
+	if stall == 0 {
+		stall = worker.NoStallTimeout
+	}
 	pool := worker.NewPool(worker.Options{
-		Command:     command,
-		Address:     workload.Address,
-		Env:         env,
-		Workers:     workload.Workers,
-		InitTimeout: workload.InitTimeout.Or(0),
-		Restart:     workload.Restart != "never",
-		Logger:      logger,
+		Command:      command,
+		Address:      workload.Address,
+		Env:          env,
+		Workers:      workload.Workers,
+		StallTimeout: stall,
+		InitTimeout:  workload.InitTimeout.Or(0),
+		Restart:      workload.Restart != "never",
+		Logger:       logger,
 		OnStarted: func() {
 			if !external {
 				// for an external worker the gate is the connection,

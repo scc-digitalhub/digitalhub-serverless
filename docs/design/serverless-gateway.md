@@ -791,6 +791,29 @@ After the follow-up of that review, which found three defects in the fixes thems
 - Why the last connection was of no use is part of the detail at any moment, also
   while the next attempt is under way and at the end of `initTimeout`.
 
+After the second follow-up, which found those fixed and one limit left:
+
+- **`workload.stallTimeout`** (decision of 2026-12-28: configurable). A worker that
+  takes nothing of a frame for 20 s is given up. An `async` function that blocks its
+  event loop takes nothing either, for as long as its code runs: with a `concurrency`
+  above 1 and a second call that waits to be written, one that blocks for longer was
+  ended like a frozen worker. The time is now the configuration's, for `python` and
+  `worker` workloads, and `0s` is never. The README says that an `async` handler must
+  not block its loop, what happens when it does, and the two ways out: a thread, or
+  this setting. The other option of the review, not to give a managed worker up while
+  it has calls in flight within their deadlines, was not taken: a worker frozen under
+  calls without a deadline would never be found.
+- A client that cancels within 50 ms of its own deadline was ended by that deadline,
+  and the gRPC relay says so (`DEADLINE_EXCEEDED`, not `CANCELLED`): the client counts
+  its deadline from when it sent the call, the gateway from when the call arrived, so
+  the client always gives up first. Only a client that did cancel is read this way; an
+  answer of the workload that arrives in that time is relayed as it is.
+- The bytes of `Event.Body` must not change after the event was handed to a workload,
+  also once `Invoke` has returned: the rule is written on the type, since the rest of
+  a frame may be written after its call.
+- How much of a message an interface is shown is one constant of the relay
+  (`relay.HeadBytes`), which `extproc` uses.
+
 #### 6.6.2 Events to a `server` workload: not supported
 
 Delivering events to a plain HTTP server (one POST per frame, phase or message) is not
@@ -1665,6 +1688,7 @@ workload:
   queueTimeout: 10s
   timeout: 0s                         # per call; 0 = none
   initTimeout: 0s
+  stallTimeout: 20s                   # python, worker: no progress of a write for this long; 0 = never
   readiness:                          # section 6.6.7
     httpGet: /health
     models: [my-model]

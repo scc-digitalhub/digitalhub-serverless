@@ -1,0 +1,5 @@
+# stallTimeout is of the workers of the worker protocol: a server is relayed to.
+version: 1
+workload: {kind: server, http: "http://127.0.0.1:8000", stallTimeout: 1m}
+interfaces:
+  - {kind: http}

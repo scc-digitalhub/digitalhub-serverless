@@ -542,3 +542,51 @@ health: {address: "127.0.0.1:HEALTH_PORT"}
 		t.Error("The worker did not stop")
 	}
 }
+
+func TestAFunctionThatBlocksItsLoopAndTheStallTimeout(t *testing.T) {
+	// An async function that runs blocking code reads nothing meanwhile,
+	// which is also what a frozen worker does. How long the gateway takes
+	// it for busy, before it takes it for frozen, is the configuration's.
+	for _, c := range []struct {
+		stall    string
+		survives bool
+	}{
+		{"300ms", false}, // shorter than the function blocks
+		{"0s", true},     // never
+	} {
+		t.Run(c.stall, func(t *testing.T) {
+			config := fmt.Sprintf(`
+version: 1
+workload: {kind: python, handler: "e2e:blocking", workers: 1, concurrency: 2, stallTimeout: %s}
+interfaces:
+  - {kind: http, port: HTTP_PORT, maxBodySize: 16Mi}
+health: {address: "127.0.0.1:HEALTH_PORT"}
+`, c.stall)
+			g := start(t, config)
+			g.waitReady()
+			busy := make(chan int, 1)
+			go func() {
+				code, _, _ := g.get("/busy?seconds=1.5")
+				busy <- code
+			}()
+			time.Sleep(300 * time.Millisecond)
+			// another client sends megabytes, which wait to be written to the
+			// worker, and leaves
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			request, _ := http.NewRequestWithContext(ctx, http.MethodPost, g.URL+"/large", strings.NewReader(strings.Repeat("x", 8<<20)))
+			if response, err := http.DefaultClient.Do(request); err == nil {
+				response.Body.Close()
+				t.Error("The client that leaves was answered")
+			}
+			cancel()
+			code := <-busy
+			restarted := strings.Contains(g.log.String(), `"msg":"worker exited"`)
+			if c.survives && (code != 200 || restarted) {
+				t.Errorf("The call in flight was answered %d; worker restarted: %v", code, restarted)
+			}
+			if !c.survives && (code != http.StatusBadGateway || !restarted) {
+				t.Errorf("With a stall timeout shorter than the function blocks, the call in flight was answered %d; worker restarted: %v", code, restarted)
+			}
+		})
+	}
+}

@@ -37,6 +37,13 @@ type Event struct {
 	ContentType string
 	// Body is nil when the input had no body at all, which a workload may
 	// present differently from an empty body.
+	//
+	// The bytes must not change, nor be given to anything else, after the
+	// event was handed to a workload: not even when Invoke has returned.
+	// A call that ends while its event is on the way to a worker returns
+	// at once, and what is left of the body is written after it. An
+	// interface that took its bodies from a pool would send a worker the
+	// bytes of another event, without an error anywhere.
 	Body      []byte
 	Timestamp time.Time
 }

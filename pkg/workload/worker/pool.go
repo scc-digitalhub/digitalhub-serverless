@@ -38,7 +38,8 @@ type Options struct {
 	// worker. Default one second.
 	RetryPeriod time.Duration
 	// StallTimeout is how long a write to a worker may make no progress
-	// before the worker is given up. Default DefaultStallTimeout.
+	// before the worker is given up. Zero means DefaultStallTimeout, and
+	// NoStallTimeout that a worker is never given up for it.
 	StallTimeout time.Duration
 	// StreamBacklog is how many bytes of a streamed answer may wait to be
 	// read by its caller, on a worker that takes several events at a time:
@@ -196,7 +197,7 @@ type link struct {
 	// kill ends what is at the other end, when the link is of no use
 	kill func()
 	// stall is how long a write may make no progress before the link is
-	// given up
+	// given up; not positive for never
 	stall time.Duration
 	// limit, when set, is a time no write may pass, in nanoseconds since
 	// the epoch: the pool is closing
@@ -231,7 +232,18 @@ const controlTimeout = 2 * time.Second
 
 // DefaultStallTimeout is how long a write to a worker may make no progress
 // before the worker is given up: frozen, or on a host that is gone.
+//
+// A worker that is busy with code that does not let it read looks the same
+// from here: an async function that blocks its event loop takes nothing for
+// as long as that code runs. One that does so for longer than this time is
+// ended by the first call that waits to be written to it, which is why the
+// configuration can change the time (workload.stallTimeout).
 const DefaultStallTimeout = 20 * time.Second
+
+// NoStallTimeout, as a stall timeout, never gives a worker up for taking
+// nothing. A worker that is truly frozen is then found only by what else
+// bounds a call: its deadline, and the stop of the gateway.
+const NoStallTimeout time.Duration = -1
 
 // send writes a frame. It returns when the frame is written or when ctx
 // ends, whichever comes first: a call is never held past its deadline, or
@@ -268,6 +280,7 @@ func (l *link) send(ctx context.Context, header any, body []byte, after any) err
 		l.conn.SetWriteDeadline(until) // nolint: errcheck
 		l.timed = bounded
 	}
+	l.closing(until)
 	// a context that ends without a deadline, as when the client leaves,
 	// ends the wait for the write too
 	l.interrupting.Lock()
@@ -318,13 +331,17 @@ func (l *link) finish(rest net.Buffers, after any, release func()) {
 	defer release()
 	write := func(frame net.Buffers) bool {
 		for len(frame) > 0 {
-			until := time.Now().Add(l.stall)
+			var until time.Time // zero: for as long as it takes
+			if l.stall > 0 {
+				until = time.Now().Add(l.stall)
+			}
 			closing := l.limit.Load()
-			if closing != 0 && time.Unix(0, closing).Before(until) {
+			if closing != 0 && (until.IsZero() || time.Unix(0, closing).Before(until)) {
 				until = time.Unix(0, closing)
 			}
 			l.conn.SetWriteDeadline(until) // nolint: errcheck
 			l.timed = true
+			l.closing(until)
 			written, err := frame.WriteTo(l.conn) // frame is now what is left of it
 			if err == nil {
 				return true
@@ -361,6 +378,22 @@ func (l *link) fail() {
 func (l *link) interrupt(until time.Time) {
 	l.limit.Store(until.UnixNano())
 	l.conn.SetWriteDeadline(until) // nolint: errcheck
+}
+
+// closing is called by a writer that has just set its deadline to until
+// (zero for none): when the pool began to close meanwhile, the time it set
+// for every write is put back in place of a later one. interrupt stores its
+// limit before it sets the deadline, so whichever of the two comes last, no
+// write is left with more time than the pool gives.
+func (l *link) closing(until time.Time) {
+	limit := l.limit.Load()
+	if limit == 0 {
+		return
+	}
+	if bound := time.Unix(0, limit); until.IsZero() || bound.Before(until) {
+		l.conn.SetWriteDeadline(bound) // nolint: errcheck
+		l.timed = true
+	}
 }
 
 // ErrSlowReader ends a stream whose reader fell too far behind, on a
@@ -555,7 +588,7 @@ func NewPool(opts Options) *Pool {
 	if opts.StreamBacklog <= 0 {
 		opts.StreamBacklog = DefaultStreamBacklog
 	}
-	if opts.StallTimeout <= 0 {
+	if opts.StallTimeout == 0 {
 		opts.StallTimeout = DefaultStallTimeout
 	}
 	pool := &Pool{opts: opts, changed: make(chan struct{}), stopped: make(chan struct{})}

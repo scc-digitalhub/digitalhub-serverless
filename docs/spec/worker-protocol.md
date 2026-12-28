@@ -260,11 +260,18 @@ change the version.
 | Answer for an unknown or already answered `id` | discards it | – |
 | Connection closed while events are unanswered | those calls fail as "workload unreachable" (HTTP 502) | exits |
 | Worker exits | restarts it according to the workload's `restart` setting | – |
-| The worker takes nothing of a frame for 20 seconds | gives the worker up, as when its connection closed: a managed worker is ended and restarted, an external one is connected to again | – |
+| The worker takes nothing of a frame for the stall timeout: 20 seconds, unless the gateway is configured otherwise (`workload.stallTimeout`, where 0 is never) | gives the worker up, as when its connection closed: a managed worker is ended and restarted, an external one is connected to again | – |
 
-A worker that is slow to read is not one that takes nothing: it may be busy with code
-that does not let it read, and while a frame makes any progress it is waited for. Calls
-that wait to write behind that frame stop waiting at their own deadlines.
+A worker that is slow to read is not one that takes nothing: while a frame makes any
+progress it is waited for. Calls that wait to write behind that frame stop waiting at
+their own deadlines.
+
+A worker that takes several events at a time has to keep reading while it works. One
+that runs blocking code where it should read, as an `async` function that blocks its
+event loop does, takes nothing for as long as that code runs, and cannot be told from a
+frozen one: when that lasts longer than the stall timeout and an event waits to be
+written to it, it is given up. Such a worker reads on a thread of its own, or the
+gateway is given a stall timeout above what the code takes.
 
 A worker exits with status 0 after `stop` or end of stream, and non-zero after `fatal`.
 For an external worker, "exits" in the table above reads "closes the connection": see
@@ -320,7 +327,7 @@ gateway's, and neither side ends with the other.
   second, for as long as it takes. It stays live: that the worker is away is not a
   reason to restart the gateway.
 - does not hold a call for a worker that is slow to read, and gives up a worker that
-  takes nothing for 20 seconds (sections 4 and 7); it then closes the connection and
+  takes nothing for the stall timeout (sections 4 and 7); it then closes the connection and
   connects again.
 - has its TCP connection probed while it is silent, as the worker does.
 - when it stops, sends `drain` and closes the connection, without waiting for a worker

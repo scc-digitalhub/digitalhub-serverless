@@ -37,6 +37,13 @@ def handler(context, event):
     return "ok"
 
 
+async def blocking(context, event):
+    """An async handler that blocks its loop, as code that was not written for
+    one does: while it runs, the worker reads nothing of what it is sent."""
+    time.sleep(float(event.fields.get("seconds", 1)))
+    return "blocked for a while"
+
+
 def job_sleep(context, event):
     marker = os.environ.get("E2E_MARKER")
     try:

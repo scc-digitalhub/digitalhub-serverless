@@ -32,6 +32,10 @@ import (
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 )
 
+// HeadBytes is how much of a message an interface is shown without asking
+// for the whole: where its first fields are.
+const HeadBytes = headBytes
+
 // headBytes is how much of the first message of a call an interface is
 // shown by default: where the first fields of a request are.
 const headBytes = 1024
@@ -556,6 +560,11 @@ func shown(payload mem.BufferSlice, whole bool) []byte {
 	return copied
 }
 
+// deadlineSlack is how long before its deadline, as this side counts it, the
+// end of a call is taken for that deadline: the time a call takes to arrive,
+// with room for a machine under load.
+const deadlineSlack = 50 * time.Millisecond
+
 // ended names the end of a call that did not end well: an answer of the
 // workload, which is relayed as it is, or a failure of the gateway to reach
 // it, which is the gateway's error.
@@ -570,11 +579,20 @@ func (g *GRPC) ended(ctx context.Context, downstream grpc.ServerStream, state co
 		deadline, bounded := ctx.Deadline()
 		return errors.Is(ctx.Err(), context.DeadlineExceeded) || (bounded && !now.Before(deadline))
 	}
+	// For its own deadline the client is ahead of this side. It counts the
+	// time from when it sent the call, and this side from when the call
+	// arrived: the client gives up, and cancels, that much before the
+	// deadline passes here. A client that cancels so close to its deadline
+	// was ended by it.
+	gaveUp := func() bool {
+		deadline, bounded := clientCtx.Deadline()
+		return bounded && clientCtx.Err() != nil && !now.Before(deadline.Add(-deadlineSlack))
+	}
 	switch {
 	case g.cutting.Load() && clientCtx.Err() != nil:
 		// the gateway closed the connection when it stopped waiting
 		return codes.Unavailable, core.ErrShutdown
-	case passed(clientCtx):
+	case passed(clientCtx), gaveUp():
 		// the deadline of the client itself: not a failure of the gateway
 		*answer = status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error())
 		return codes.DeadlineExceeded, nil

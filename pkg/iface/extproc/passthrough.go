@@ -22,10 +22,6 @@ import (
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 )
 
-// headRead is how much of a message is looked at before the whole of it
-// is asked for: no less than the relay shows of one.
-const headRead = 1024
-
 // processMethod is the one call of the external processing service: a
 // stream in both directions, for each HTTP request that Envoy handles.
 const processMethod = "/envoy.service.ext_proc.v3.ExternalProcessor/Process"
@@ -199,7 +195,7 @@ func (s *stream) each(fromClient bool, head []byte, whole func() []byte) {
 	// message put together to look further: after a member of any size,
 	// which is passed over by its length.
 	phase := phaseOf(head, phases)
-	if phase == "" && len(head) >= headRead {
+	if phase == "" && len(head) >= relay.HeadBytes {
 		phase = phaseOf(whole(), phases)
 	}
 	if count := counts[phase]; count != nil {

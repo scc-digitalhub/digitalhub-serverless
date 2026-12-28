@@ -81,6 +81,7 @@ workload:
   queueTimeout: 10s               # how long a call waits for a free worker; then 503
   timeout: 0s                     # per call; 0 for none
   initTimeout: 0s                 # for init_context; 0 for none
+  stallTimeout: 20s               # a worker that takes nothing for this long is frozen; 0 for never
   prepare: {command: ["/bin/bash", "prepare.sh"]}   # run once before the workers start
 
 interfaces:
@@ -112,6 +113,16 @@ it an `http` interface in front of the server at that address.
 
 - `init_context(context)` is optional and runs once in each worker process.
 - `handler(context, event)` can be `def` or `async def`.
+- An `async def` handler must not block its event loop: no `time.sleep`, no long
+  computation or inference called directly, no blocking client. While such code runs
+  the worker reads nothing, and the other calls it has in flight make no progress. To
+  the gateway that is what a frozen worker looks like: after `stallTimeout` (20 s by
+  default) without the worker taking an event that waits to be written to it, the
+  gateway ends the worker and starts it again, and the calls in flight fail with 502.
+  Run blocking code in a thread (`await asyncio.to_thread(...)`), or write the handler
+  as a plain `def`, which runs on threads when `concurrency` is above 1. If the code
+  cannot be moved, set `stallTimeout` above the longest time it blocks, or to `0s` for
+  never; a worker that is truly frozen is then found only by the deadline of its calls.
 - The worker package, `dhserverless`, uses only the standard library: nothing is
   installed for it.
 

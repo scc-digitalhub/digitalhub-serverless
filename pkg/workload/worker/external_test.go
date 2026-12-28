@@ -1081,3 +1081,45 @@ func TestCallsGivenUpWhileTheyAreWrittenDoNotReloadTheFunction(t *testing.T) {
 		t.Errorf("A call after them: %d", response.StatusCode)
 	}
 }
+
+func TestHowLongAWorkerThatReadsNothingIsWaitedFor(t *testing.T) {
+	// A worker busy for longer than the stall timeout is taken for frozen
+	// by the first call that waits to be written to it. The time is to be
+	// set above what its blocking code takes, or to never.
+	for name, c := range map[string]struct {
+		stall    time.Duration
+		survives bool
+	}{
+		"shorter than the worker is busy": {200 * time.Millisecond, false},
+		"longer":                          {5 * time.Second, true},
+		"never":                           {NoStallTimeout, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			address := socketAddress(t)
+			worker := &slowReader{cancelled: make(chan string, 8), events: make(chan int, 8)}
+			scripted(t, address, 2, worker.serve(800*time.Millisecond))
+			pool, _, err := connect(t, address, func(o *Options) { o.StallTimeout = c.stall })
+			if err != nil {
+				t.Fatal(err)
+			}
+			busy := make(chan error, 1)
+			go func() {
+				_, err := pool.Invoke(context.Background(), event("/busy"))
+				busy <- err
+			}()
+			<-worker.events
+			large := event("/large")
+			large.Body = make([]byte, 8<<20)
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			pool.Invoke(ctx, large) // nolint: errcheck
+			cancel()
+			err = <-busy
+			if c.survives && (err != nil || worker.connections.Load() != 1) {
+				t.Errorf("The call in flight: %v, on %d connections", err, worker.connections.Load())
+			}
+			if !c.survives && !errors.Is(err, core.ErrUpstream) {
+				t.Errorf("The call in flight on a worker taken for frozen: %v", err)
+			}
+		})
+	}
+}

@@ -582,6 +582,10 @@
           "$ref": "#/$defs/duration",
           "description": "Time the workload has to pass its readiness gates at start. 0 means no limit. Default 0."
         },
+        "stallTimeout": {
+          "$ref": "#/$defs/duration",
+          "description": "How long a worker may take nothing of what the gateway writes to it before it is taken for frozen and given up: restarted, or connected to again. A worker that runs blocking code where it should read, as an async function that blocks its loop does, reads nothing for as long as that code runs. 0 means never. Default 20s."
+        },
         "readiness": {
           "$ref": "#/$defs/readiness"
         },
@@ -647,6 +651,10 @@
         "initTimeout": {
           "$ref": "#/$defs/duration",
           "description": "Time the workload has to pass its readiness gates at start. 0 means no limit. Default 0."
+        },
+        "stallTimeout": {
+          "$ref": "#/$defs/duration",
+          "description": "How long a worker may take nothing of what the gateway writes to it before it is taken for frozen and given up: restarted, or connected to again. A worker that runs blocking code where it should read, as an async function that blocks its loop does, reads nothing for as long as that code runs. 0 means never. Default 20s."
         },
         "readiness": {
           "$ref": "#/$defs/readiness"
