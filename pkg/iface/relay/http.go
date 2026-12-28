@@ -409,21 +409,30 @@ type recorder struct {
 	hold bool
 	// hijacked: the connection is relayed as bytes from here on
 	hijacked bool
-	onHijack func()
+	// onHijack is told that the connection is about to be taken over, and
+	// again, with false, when it could not be
+	onHijack func(taken bool)
 }
 
 // Hijack is what the reverse proxy takes the connection over with, to carry
 // an upgrade out. Until it has, the upgrade can still fail, and the client
 // can still be answered.
 func (r *recorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	conn, buffered, err := http.NewResponseController(r.ResponseWriter).Hijack()
-	if err == nil {
-		r.hijacked = true
-		if r.onHijack != nil {
-			r.onHijack()
-		}
+	// Said before the connection leaves what the server keeps track of: a
+	// shutdown that looked between the two would find a relay with nothing
+	// left to wait for, and cut the connection at once.
+	if r.onHijack != nil {
+		r.onHijack(true)
 	}
-	return conn, buffered, err
+	conn, buffered, err := http.NewResponseController(r.ResponseWriter).Hijack()
+	if err != nil {
+		if r.onHijack != nil {
+			r.onHijack(false)
+		}
+		return conn, buffered, err
+	}
+	r.hijacked = true
+	return conn, buffered, nil
 }
 
 // FlushError is what the reverse proxy flushes with.
@@ -466,9 +475,11 @@ func (h *HTTP) serve(w http.ResponseWriter, r *http.Request) {
 	h.requestSize.Record(ctx, requestBytes, attributes)
 	h.responseSize.Record(ctx, responseBytes, attributes)
 	if abort != nil {
-		// the answer was cut: the connection is too, so that the client
-		// does not take the part it has for the whole
-		panic(abort)
+		// The answer was cut: the connection is too, so that the client
+		// does not take the part it has for the whole. A defect of the
+		// gateway was logged where it happened, with its stack; the server
+		// does not log this panic again.
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -489,7 +500,13 @@ func (h *HTTP) relay(w http.ResponseWriter, r *http.Request, begin time.Time) (s
 	// as the answer begins: the relay reads and writes at the same time.
 	http.NewResponseController(w).EnableFullDuplex() // nolint: errcheck
 	writer := &recorder{ResponseWriter: w}
-	writer.onHijack = func() { h.upgraded.Add(1) }
+	writer.onHijack = func(taken bool) {
+		if taken {
+			h.upgraded.Add(1)
+		} else {
+			h.upgraded.Add(-1)
+		}
+	}
 	defer func() {
 		if writer.hijacked {
 			h.upgraded.Add(-1)
@@ -604,8 +621,10 @@ func (h *HTTP) relay(w http.ResponseWriter, r *http.Request, begin time.Time) (s
 	return status, requestBytes, responseBytes, nil
 }
 
-// errInternal is a defect of the gateway while it relayed a request.
-var errInternal = errors.New("gateway: internal error")
+// ErrInternal is a defect of the gateway while it relayed a request: it is
+// the error of a Result, and has no reason for the header of the gateway's
+// errors, which are those a client can act on.
+var ErrInternal = errors.New("gateway: internal error")
 
 // failure names what broke a relay: the error the reverse proxy reported
 // before any answer, or abort, its panic in the middle of one.
@@ -617,7 +636,7 @@ func (h *HTTP) failure(ctx context.Context, r *http.Request, current *relayed, a
 	var tooLarge *http.MaxBytesError
 	switch {
 	case internal:
-		return fmt.Errorf("%w: %v", errInternal, abort)
+		return fmt.Errorf("%w: %v", ErrInternal, abort)
 	case errors.As(relayErr, &tooLarge), current.overLimit.Load():
 		// The limit may be passed after the workload has begun to answer,
 		// when it answers while it reads: the body is the client's, and the

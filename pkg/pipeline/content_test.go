@@ -118,6 +118,21 @@ func TestACaptureCountsWhatItCannotShow(t *testing.T) {
 			t.Errorf("%q: a body is reported of which nothing was seen", contentType)
 		}
 	}
+	// a part that is text in a body that is not: the part is kept, the rest
+	// is counted, and a compressed body is counted only
+	mixed := newCapture(RequestBody, "application/octet-stream", "", 1024)
+	mixed.WriteText([]byte(`{"inputs":[]}`))
+	mixed.Add(100)
+	if got := described(mixed.Attributes()); got["dh.request.body"] != `{"inputs":[]}` || got["dh.request.body.size"] != "113" ||
+		got["dh.request.body.truncated"] != "true" || got["dh.request.body.omitted"] != "" {
+		t.Errorf("A text part followed by bytes: %v", got)
+	}
+	packed := newCapture(RequestBody, "application/octet-stream", "gzip", 1024)
+	packed.WriteText([]byte("\x1f\x8b"))
+	packed.Add(100)
+	if got := described(packed.Attributes()); got["dh.request.body.omitted"] != "compressed" || got["dh.request.body"] != "" {
+		t.Errorf("A compressed body with a text part: %v", got)
+	}
 }
 
 func TestSeveralObserversOfOneBody(t *testing.T) {

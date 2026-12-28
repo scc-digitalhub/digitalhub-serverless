@@ -87,6 +87,23 @@ func TestTheFirstTokenIsTheFirstEventWithOutput(t *testing.T) {
 		`{"type":"transcript.text.delta","delta":"hel"}`:                                                  true,
 		`{"choices":[],"usage":{"prompt_tokens":1}}`:                                                      false,
 		`[DONE]`: false,
+		// however the engine spaces its JSON
+		`{"choices":[{"delta":{"content" : "spaced twice"}}]}`:                  true,
+		`{"choices":[{"delta":{"function_call": {"name":"f"}}}]}`:               true,
+		`{"choices":[{"delta":{"tool_calls" : [ {"index":0}]}}]}`:               true,
+		`{"choices":[{"delta":{"role":"assistant","tool_calls":[]}}]}`:          false,
+		`{"choices":[{"delta":{"role":"assistant","content":null}}]}`:           false,
+		`{"choices":[{"delta":{"content":"he said \"text\": \"x\""}}]}`:         true,
+		`{"choices":[{"delta":{"role":"assistant","audio":{"id":"audio_1"}}}]}`: true,
+		// An event with a type is read by its type alone. The one that says
+		// a response was created repeats the request: its metadata and its
+		// tools, with keys the client names.
+		`{"type":"response.created","response":{"id":"r1","metadata":{"text":"a note","content":"x"},"tools":[{"type":"function","name":"speak","parameters":{"properties":{"audio":{"type":"string"}}}}]}}`: false,
+		`{"response":{"metadata":{"text":"a note"}},"type":"response.in_progress"}`:                                         false,
+		`{"type":"response.output_item.added","item":{"type":"message","content":[{"type":"output_text","text":"whole"}]}}`: false,
+		`{"type":"response.function_call_arguments.delta","delta":"{"}`:                                                     true,
+		`{"type":"response.audio.delta","delta":"UklGR"}`:                                                                   true,
+		`{"sequence_number": 4, "type" : "response.output_text.delta", "delta": ""}`:                                        true,
 	} {
 		if got := carriesOutput([]byte(event)); got != want {
 			t.Errorf("%s: output %v, want %v", event, got, want)
@@ -150,6 +167,40 @@ func TestTheUsageOfAnEventTooLongToKeepIsRead(t *testing.T) {
 	observer.Write([]byte(completed))
 	if read := observer.summary(); read.input != 12 || read.output != 7000 || read.model != "big-model" {
 		t.Errorf("Read %+v", read)
+	}
+}
+
+func TestALongEventKeepsWhatWasRead(t *testing.T) {
+	text := strings.Repeat("a long answer in one chunk. ", 12000) // 336 KB
+	if len(text) < maxEventLine {
+		t.Fatal("the event of the test is not long enough")
+	}
+	// a last chunk that is long, names no model, and says why the choice ended
+	stream := `data: {"id":"c1","model":"m","choices":[{"delta":{"role":"assistant"}}]}` + "\n\n" +
+		`data: {"id":"","model":"","choices":[{"delta":{"content":"` + text + `"},"finish_reason":"length"},{"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":2,"completion_tokens":5}}` + "\n\n" +
+		`data: [DONE]` + "\n\n"
+	// However the stream is cut: the first cuts are inside the "data:" of
+	// the long event, which is then known for data only with what follows.
+	long := strings.Index(stream, `data: {"id":""`)
+	check := func(observer *responseObserver, cut, piece int) {
+		t.Helper()
+		read := observer.summary()
+		got := attributesOf(observer.Attributes())
+		if got["gen_ai.response.id"] != "c1" || got["gen_ai.response.model"] != "m" || got["gen_ai.response.finish_reasons"] != `["length"]` ||
+			read.input != 2 || read.output != 5 || len(observer.skips()) != 0 {
+			t.Errorf("Cut at %d, then pieces of %d: %+v, %v, skipped %v", cut, piece, read, got, observer.skips())
+		}
+	}
+	for _, first := range []int{long + 1, long + 2, long + 3, long + 4, long + 5, long + 6, long, 1 << 10, len(stream)} {
+		// the rest in one piece, with the end of the line in it, and in several
+		for _, piece := range []int{len(stream), 300 << 10} {
+			observer, _ := streamObserver()
+			observer.Write([]byte(stream[:first]))
+			for begin := first; begin < len(stream); begin += piece {
+				observer.Write([]byte(stream[begin:min(begin+piece, len(stream))]))
+			}
+			check(observer, first-long, piece)
+		}
 	}
 }
 

@@ -61,10 +61,18 @@ type GRPCCall struct {
 	// returns attributes for the span, and an error, with a gRPC status, to
 	// refuse the call in place of the workload, which then hears nothing of
 	// it. The message is relayed as it came. First must not keep the bytes.
+	//
+	// Nothing flows until that message is there: the workload does not hear
+	// of the call, and the client gets no headers. It is for methods whose
+	// client sends first, as every unary one does; a client that waits for
+	// the headers of the workload before it sends would wait until the
+	// timeout of the gateway, which bounds this wait like the rest of a call.
 	First func(message []byte) ([]attribute.KeyValue, error)
 	Whole bool
 	// Limit bounds the message that is shown whole: a larger one is refused
-	// with RESOURCE_EXHAUSTED. Zero means no bound.
+	// with RESOURCE_EXHAUSTED. Zero means no bound. First is then shown the
+	// first bytes of the message it is not shown whole, for the attributes
+	// of the span alone: what it returns as an error is not looked at.
 	Limit int
 }
 
@@ -321,8 +329,25 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 		finished bool   // the client ended its side without a message
 	)
 	if described.First != nil {
+		// The wait for the message is part of the call: it ends with the
+		// time the gateway gives a call, and not only when the client says.
 		message := &frame{}
-		switch err := downstream.RecvMsg(message); {
+		read := make(chan error, 1)
+		go func() { read <- downstream.RecvMsg(message) }()
+		var err error
+		select {
+		case err = <-read:
+		case <-ctx.Done():
+			// the read ends when the call does; a message that came in
+			// just now is not relayed
+			go func() {
+				if <-read == nil {
+					message.payload.Free()
+				}
+			}()
+			return g.ended(ctx, downstream, connectivity.Ready, true, status.FromContextError(ctx.Err()).Err(), answer)
+		}
+		switch {
 		case errors.Is(err, io.EOF):
 			finished = true
 		case err != nil:
@@ -333,6 +358,10 @@ func (g *GRPC) relay(ctx context.Context, method string, incoming, outgoing meta
 				sent.Add(size)
 			}
 			if described.Whole && described.Limit > 0 && size > described.Limit {
+				// what the call was about is still said, from where a
+				// message begins
+				attributes, _ := described.First(shown(message.payload, false))
+				trace.SpanFromContext(ctx).SetAttributes(attributes...)
 				message.payload.Free()
 				*answer = status.Errorf(codes.ResourceExhausted, "the message is %d bytes, more than the %d that are read to check it", size, described.Limit)
 				return codes.ResourceExhausted, nil

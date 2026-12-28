@@ -60,8 +60,10 @@ type Capture struct {
 	omitted string // why the content is not kept, or empty
 	// undecided: the body has no content type, and is text if it reads as text
 	undecided bool
-	kept      []byte
-	size      int64
+	// text: a part of the body was shown as text, whatever the rest is
+	text bool
+	kept []byte
+	size int64
 }
 
 var _ BodyObserver = (*Capture)(nil)
@@ -111,14 +113,32 @@ func (c *Capture) Write(p []byte) {
 	}
 }
 
+// WriteText is Write for a part of a body that is text whatever the content
+// type of the whole says: the JSON at the start of a body whose tensors
+// follow as bytes. It is kept, and what follows is given to Add. A compressed
+// body is counted only, as ever.
+func (c *Capture) WriteText(p []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.size += int64(len(p))
+	if c.omitted == omittedCompressed {
+		return
+	}
+	c.omitted, c.undecided, c.text = "", false, true
+	if room := c.max - len(c.kept); room > 0 {
+		c.kept = append(c.kept, p[:min(len(p), room)]...)
+	}
+}
+
 // Add counts bytes of the body that are not shown to the capture: those of a
-// body that is not kept anyway, such as the messages of a gRPC call.
+// body that is not kept anyway, such as the messages of a gRPC call, or
+// those that follow a part given to WriteText.
 func (c *Capture) Add(bytes int) {
 	c.mu.Lock()
 	c.size += int64(bytes)
 	// what is counted without being shown is not kept, whatever its content
 	// type says it could have been
-	if c.omitted == "" {
+	if c.omitted == "" && !c.text {
 		c.omitted = omittedBinary
 	}
 	c.mu.Unlock()

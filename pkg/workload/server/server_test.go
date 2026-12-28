@@ -349,7 +349,8 @@ func TestAServerThatStopsAnsweringIsNotReady(t *testing.T) {
 		state, detail := recorded.get(GateStarted)
 		return state == Failed && strings.Contains(detail, "was lost")
 	})
-	if state, _ := recorded.get(GateWarm); state != Pending {
+	// a gate that had passed and does not hold any more has failed
+	if state, _ := recorded.get(GateWarm); state != Failed {
 		t.Errorf("The warm gate of a server that went away is %s", state)
 	}
 	serveHTTP(t, address, handler)
@@ -714,6 +715,50 @@ func TestTheTimeToBecomeReadyBoundsEverything(t *testing.T) {
 	}
 	if elapsed := time.Since(began); elapsed > 800*time.Millisecond {
 		t.Errorf("A server with 300 ms to become ready was waited for %s", elapsed)
+	}
+}
+
+func TestAServerThatDiesAfterItsTimeToBecomeReadyIsStartedAgain(t *testing.T) {
+	lives := filepath.Join(t.TempDir(), "lives")
+	options := managed(t, freeAddress(t), "DH_TEST_SERVER_LIVES="+lives)
+	options.Restart, options.InitTimeout = true, 2*time.Second
+	options.Readiness.Warmup = &Warmup{Path: "/health"}
+	server, recorded := newServer(t, options)
+	began := time.Now()
+	if err := server.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// the time to become ready passes while the server is ready: it bounds
+	// the first wait, and nothing after it
+	time.Sleep(time.Until(began.Add(options.InitTimeout + 100*time.Millisecond)))
+	get(t, server, "/die")
+	eventually(t, "the gates fail", func() bool {
+		initialized, _ := recorded.get(GateInitialized)
+		warm, _ := recorded.get(GateWarm)
+		return initialized == Failed && warm == Failed
+	})
+	eventually(t, "the server is ready again", func() bool { return server.Ready(context.Background()) == nil })
+	if got := get(t, server, "/life"); got != "2" {
+		t.Errorf("After the restart the server answers %q", got)
+	}
+	if state, _ := recorded.get(GateWarm); state != Passed {
+		t.Errorf("The warm gate of a server that came back is %s", state)
+	}
+
+	// and once more, to stop while the gateway waits to start it again
+	get(t, server, "/die")
+	eventually(t, "the exit is seen", func() bool { return server.Ready(context.Background()) != nil })
+	stopped := make(chan struct{})
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		server.Close(ctx) // nolint: errcheck
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return while the server was waited to be started again")
 	}
 }
 

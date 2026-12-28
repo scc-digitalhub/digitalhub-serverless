@@ -512,6 +512,7 @@ type binaryServer struct {
 	seen     atomic.Value // what the last request was: its headers and the JSON part
 	elements atomic.Value // the elements of the last BYTES input, as received
 	refuse   atomic.Bool  // answer as a server without the extension does
+	length   atomic.Value // what to say the length of the JSON is, in place of what it is
 }
 
 func (b *binaryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -574,6 +575,9 @@ func (b *binaryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	answer, _ := json.Marshal(map[string]any{"model_name": "vision", "id": request.ID, "outputs": outputs})
 	if len(packed) > 0 {
 		w.Header().Set("Inference-Header-Content-Length", strconv.Itoa(len(answer)))
+		if wrong, _ := b.length.Load().(string); wrong != "" {
+			w.Header().Set("Inference-Header-Content-Length", wrong)
+		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 	} else {
 		w.Header().Set("Content-Type", "application/json")
@@ -652,6 +656,60 @@ func TestBytesThatAreNotTextAreSentAsBytes(t *testing.T) {
 	model.refuse.Store(true)
 	if _, err := f.client.ModelInfer(ctx, request); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "this server takes tensors as JSON only" {
 		t.Errorf("A server without the extension: %v", err)
+	}
+}
+
+func TestAnAnswerThatCannotBeReadIsNotACallToSendAgain(t *testing.T) {
+	model := &binaryServer{}
+	backend := httptest.NewServer(model)
+	t.Cleanup(backend.Close)
+	server := &modelServer{rest: strings.TrimPrefix(backend.URL, "http://"), withoutGRPC: true, transport: &http.Transport{}}
+	f := passThrough(t, server, `, "translate": true`)
+	request := &pb.ModelInferRequest{
+		ModelName: "vision",
+		Inputs:    []*pb.ModelInferRequest_InferInputTensor{{Name: "image", Datatype: "BYTES", Shape: []int64{1}, Contents: &pb.InferTensorContents{BytesContents: [][]byte{{0xff, 0xd8}}}}},
+	}
+	// The server ran the inference and answered: UNAVAILABLE, which the
+	// retry policies of gRPC take as safe to send again, would run it twice.
+	for _, wrong := range []string{"many", "-1", "1000000"} {
+		model.length.Store(wrong)
+		var trailer metadata.MD
+		_, err := f.client.ModelInfer(context.Background(), request, grpc.Trailer(&trailer))
+		if status.Code(err) != codes.Internal || !strings.Contains(status.Convert(err).Message(), "invalid answer of the workload") {
+			t.Errorf("A length of %q: %v", wrong, err)
+		}
+		if reason := trailer.Get(strings.ToLower(core.GatewayErrorHeader)); len(reason) != 0 {
+			t.Errorf("A length of %q is reported as the gateway's error %v", wrong, reason)
+		}
+	}
+}
+
+func TestTheJSONOfARequestWithBytesIsCaptured(t *testing.T) {
+	model := &binaryServer{}
+	backend := httptest.NewServer(model)
+	t.Cleanup(backend.Close)
+	server := &modelServer{rest: strings.TrimPrefix(backend.URL, "http://"), withoutGRPC: true, transport: &http.Transport{}}
+	f := passThroughWith(t, server, `, "translate": true`, pipeline.Options{ContentCapture: true, ContentMaxBytes: 4096})
+	jpeg := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F'}
+	request := &pb.ModelInferRequest{
+		ModelName: "vision", Id: "r1",
+		Inputs: []*pb.ModelInferRequest_InferInputTensor{{Name: "image", Datatype: "BYTES", Shape: []int64{1}, Contents: &pb.InferTensorContents{BytesContents: [][]byte{jpeg}}}},
+	}
+	if _, err := f.client.ModelInfer(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	span := f.span()
+	// the JSON is kept, and the bytes that follow it are counted: the body
+	// on the span is not the whole of it
+	for _, body := range []string{"dh.request.body", "dh.response.body"} {
+		kept := span[body]
+		if !strings.HasPrefix(kept, "{") || !strings.HasSuffix(kept, "}") || !strings.Contains(kept, `"binary_data_size":14`) ||
+			span[body+".omitted"] != "" || span[body+".truncated"] != "true" || span[body+".size"] != strconv.Itoa(len(kept)+14) {
+			t.Errorf("%s: %q, size %s, omitted %q, truncated %q", body, kept, span[body+".size"], span[body+".omitted"], span[body+".truncated"])
+		}
+	}
+	if span["dh.request.content_type"] != "application/octet-stream" || span["dh.response.content_type"] != "application/octet-stream" {
+		t.Errorf("Content types: %q and %q", span["dh.request.content_type"], span["dh.response.content_type"])
 	}
 }
 
@@ -734,6 +792,12 @@ func TestWhatCannotBeCheckedIsLeftToTheServer(t *testing.T) {
 	if code, _, body := do(t, http.MethodPost, f.REST+"/v2/models/org%2Fm/infer", invalid); code != 400 || !strings.Contains(body, "input[0]") {
 		t.Errorf("A name with a slash: %d %s", code, body)
 	}
+	// and so is one whose path names the route with escaped letters
+	for _, path := range []string{"/v2/models/m/%69nfer", "/v2/models/m/%76ersions/1/infer", "/v2/%6Dodels/m/infer"} {
+		if code, _, body := do(t, http.MethodPost, f.REST+path, invalid); code != 400 || !strings.Contains(body, "input[0]") {
+			t.Errorf("%s: %d %s", path, code, body)
+		}
+	}
 	do(t, http.MethodPost, f.REST+"/v2/models/org%2Fm/versions/1%2E0/infer", inferBody)
 	if span := f.span(); span["name"] != "POST /v2/models/{model}/versions/{version}/infer" || span["dh.model.name"] != "org/m" || span["dh.model.version"] != "1.0" ||
 		seen.Load() != fmt.Sprintf(`/v2/models/org%%2Fm/versions/1%%2E0/infer %d bytes, encoding ""`, len(inferBody)) {
@@ -758,6 +822,12 @@ func TestSharedMemoryAndLimitsOverGRPC(t *testing.T) {
 	}
 	if span := f.span(); span["dh.request.id"] != "r2" || span["dh.model.name"] != "resnet" {
 		t.Errorf("Span: %v", span)
+	}
+	// an input that is refused is named by its place in the request of the
+	// client, which counts the one in shared memory
+	request.Inputs[1].Shape = []int64{99}
+	if _, err := f.client.ModelInfer(context.Background(), request); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "input[1]") {
+		t.Errorf("An invalid input after one in shared memory: %v", err)
 	}
 	// the message that is decoded to be checked has the limit of a REST request
 	if call := f.passThrough.describeGRPC(pb.GRPCInferenceService_ModelInfer_FullMethodName); !call.Whole || call.Limit != maxCheckedBody {
@@ -829,10 +899,18 @@ func TestRoutesAndLeadingFields(t *testing.T) {
 		"/v2/models/m/versions/7/infer":        "/v2/models/{model}/versions/{version}/infer|m|7",
 		"/v2/models/m/generate_stream":         "|m|",
 		"/v2/models/m/versions/7/explain/more": "|m|7",
-		"/v2/models/":                          "||",
-		"/v2/repository/models/m/load":         "||",
-		"/v1/models/m:predict":                 "||",
-		"/":                                    "||",
+		// a word of the protocol with an escaped letter is that word
+		"/v2/models/m/%69nfer":            "/v2/models/{model}/infer|m|",
+		"/v2/models/m/%76ersions/1/infer": "/v2/models/{model}/versions/{version}/infer|m|1",
+		"/v2/%6Dodels/m/infer":            "/v2/models/{model}/infer|m|",
+		"/%762/health/read%79":            "/v2/health/ready||",
+		// and a name with an escaped slash is one name
+		"/v2/models/org%2Fm/infer":     "/v2/models/{model}/infer|org/m|",
+		"/v2/models/a%2Finfer":         "/v2/models/{model}|a/infer|",
+		"/v2/models/":                  "||",
+		"/v2/repository/models/m/load": "||",
+		"/v1/models/m:predict":         "||",
+		"/":                            "||",
 	} {
 		template, model, version := route(path)
 		if got := template + "|" + model + "|" + version; got != want {

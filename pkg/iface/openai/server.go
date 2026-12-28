@@ -193,6 +193,9 @@ func (s *Server) record(ctx context.Context, known *operation, answer *responseO
 	switch {
 	case result.Err != nil && core.Reason(result.Err) != "":
 		withError = append(attributes[:len(attributes):len(attributes)], attribute.String(attrErrorType, core.Reason(result.Err)))
+	case errors.Is(result.Err, relay.ErrInternal):
+		// a defect of the gateway is not a client that left
+		withError = append(attributes[:len(attributes):len(attributes)], attribute.String(attrErrorType, "internal"))
 	case result.Err != nil:
 		withError = append(attributes[:len(attributes):len(attributes)], attribute.String(attrErrorType, "client_closed"))
 	case result.Status >= 400:

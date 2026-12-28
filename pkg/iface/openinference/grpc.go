@@ -276,7 +276,7 @@ func (s *grpcInferenceServer) convertGRPCToRESTRequest(req *pb.ModelInferRequest
 	for i, input := range req.Inputs {
 		data, err := s.convertTensorContents(input.Contents, req.RawInputContents, i, input.Datatype, input.Shape)
 		if err != nil {
-			return nil, fmt.Errorf("input[%d]: %w", i, err)
+			return nil, &inputError{index: i, err: err}
 		}
 		shape := input.Shape
 		if shape == nil {
@@ -302,6 +302,16 @@ func (s *grpcInferenceServer) convertGRPCToRESTRequest(req *pb.ModelInferRequest
 
 	return restReq, nil
 }
+
+// inputError is what is wrong with one input of a request, named by its
+// place among the inputs.
+type inputError struct {
+	index int
+	err   error
+}
+
+func (e *inputError) Error() string { return fmt.Sprintf("input[%d]: %v", e.index, e.err) }
+func (e *inputError) Unwrap() error { return e.err }
 
 // convertRESTToGRPCResponse converts the function's response. Every output is
 // validated against its datatype and shape first, so a malformed response fails

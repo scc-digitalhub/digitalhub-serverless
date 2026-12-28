@@ -210,28 +210,33 @@ func writeGatewayError(w http.ResponseWriter, statusCode int, reason, _ string) 
 // names the call, and the model it is about. An unknown path has no
 // template: its call is named by the method alone.
 func route(path string) (template, model, version string) {
-	// The path as it was written: a name with an escaped slash is one name.
-	path = strings.TrimSuffix(path, "/")
-	name := func(segment string) string {
+	// The path as it was written is cut at its slashes, and each segment is
+	// then read as the server reads it. So a name with an escaped slash is
+	// one name, and a word of the protocol with an escaped letter is that
+	// word: "%69nfer" is an inference here as it is there.
+	parts := strings.Split(strings.TrimSuffix(path, "/"), "/")
+	for index, segment := range parts {
 		if unescaped, err := url.PathUnescape(segment); err == nil {
-			return unescaped
+			parts[index] = unescaped
 		}
-		return segment
 	}
-	switch path {
-	case "/v2", "/v2/health/live", "/v2/health/ready":
-		return path, "", ""
-	}
-	rest, found := strings.CutPrefix(path, "/v2/models/")
-	if !found || rest == "" {
+	if len(parts) < 2 || parts[0] != "" || parts[1] != "v2" {
 		return "", "", ""
 	}
-	parts := strings.Split(rest, "/")
-	model = name(parts[0])
+	parts = parts[2:]
+	switch {
+	case len(parts) == 0:
+		return "/v2", "", ""
+	case len(parts) == 2 && parts[0] == "health" && (parts[1] == "live" || parts[1] == "ready"):
+		return "/v2/health/" + parts[1], "", ""
+	case len(parts) < 2 || parts[0] != "models":
+		return "", "", ""
+	}
+	model = parts[1]
 	template = "/v2/models/{model}"
-	parts = parts[1:]
+	parts = parts[2:]
 	if len(parts) >= 2 && parts[0] == "versions" {
-		version = name(parts[1])
+		version = parts[1]
 		template += "/versions/{version}"
 		parts = parts[2:]
 	}
@@ -352,7 +357,14 @@ func (p *PassThrough) describeGRPC(method string) relay.GRPCCall {
 				return attributes, status.Error(codes.InvalidArgument, "the request is not a ModelInferRequest")
 			}
 			converter := &grpcInferenceServer{trigger: &openInference{configuration: p.configuration, logger: p.logger}}
-			if _, err := converter.convertGRPCToRESTRequest(withoutSharedMemory(request)); err != nil {
+			checked, places := withoutSharedMemory(request)
+			if _, err := converter.convertGRPCToRESTRequest(checked); err != nil {
+				// an input is named by its place in the request of the
+				// client, not among those that are checked
+				var input *inputError
+				if errors.As(err, &input) && input.index < len(places) {
+					input.index = places[input.index]
+				}
 				return attributes, status.Error(codes.InvalidArgument, err.Error())
 			}
 			return attributes, nil
@@ -364,7 +376,9 @@ func (p *PassThrough) describeGRPC(method string) relay.GRPCCall {
 // withoutSharedMemory returns the request with the inputs that can be
 // checked: not those whose data are in shared memory, which carry none. The
 // raw contents of a request are those of its other inputs, in their order.
-func withoutSharedMemory(request *pb.ModelInferRequest) *pb.ModelInferRequest {
+// places are where the inputs that are left were in the request; nil when
+// none was taken out.
+func withoutSharedMemory(request *pb.ModelInferRequest) (checked *pb.ModelInferRequest, places []int) {
 	shared := false
 	for _, input := range request.GetInputs() {
 		if _, is := input.GetParameters()[sharedMemory]; is {
@@ -372,18 +386,19 @@ func withoutSharedMemory(request *pb.ModelInferRequest) *pb.ModelInferRequest {
 		}
 	}
 	if !shared {
-		return request
+		return request, nil
 	}
-	checked := &pb.ModelInferRequest{
+	checked = &pb.ModelInferRequest{
 		ModelName: request.GetModelName(), ModelVersion: request.GetModelVersion(), Id: request.GetId(),
 		Parameters: request.GetParameters(), Outputs: request.GetOutputs(), RawInputContents: request.GetRawInputContents(),
 	}
-	for _, input := range request.GetInputs() {
+	for place, input := range request.GetInputs() {
 		if _, is := input.GetParameters()[sharedMemory]; !is {
 			checked.Inputs = append(checked.Inputs, input)
+			places = append(places, place)
 		}
 	}
-	return checked
+	return checked, places
 }
 
 // leadingStrings reads the string fields numbered 1 to count at the start

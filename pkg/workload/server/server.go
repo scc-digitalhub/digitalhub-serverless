@@ -75,6 +75,10 @@ const maxFailedRestarts = 5
 // deadline.
 const stopGrace = 10 * time.Second
 
+// loopGrace is how long Close waits for the loop that starts and checks the
+// server, once the time it was given is over.
+const loopGrace = 2 * time.Second
+
 // Readiness is what the workload must pass to be ready.
 type Readiness struct {
 	// HTTPGet is a path that must answer 2xx.
@@ -382,7 +386,19 @@ func (s *Server) Close(ctx context.Context) error {
 	started := s.started
 	s.mu.Unlock()
 	if started {
-		<-s.finished
+		// The loop ends as soon as it sees the stop. Should it not, the
+		// gateway still stops in the time it has.
+		select {
+		case <-s.finished:
+		case <-ctx.Done():
+			// a time that is already over is no reason to leave behind a
+			// server that the loop is starting just now
+			select {
+			case <-s.finished:
+			case <-time.After(loopGrace):
+				s.opts.Logger.Error("the checks of the server did not end in time")
+			}
+		}
 	}
 	// Read once the loop that starts the server has ended: a server it
 	// started while this was called is stopped too.
@@ -490,6 +506,10 @@ func (s *Server) run() {
 
 		if !s.Managed() || process != nil {
 			life := s.serve(process, &everReady, deadline)
+			if everReady {
+				// the time to become ready bounds the first wait alone
+				expired = nil
+			}
 			switch life {
 			case lifeStopped:
 				return // Close stops the server
@@ -507,6 +527,11 @@ func (s *Server) run() {
 			// worker that outlives its parent still holds the port and the
 			// memory that the next server needs.
 			process.Stop(0)
+			// and it is not there to stop any more: its number may be given
+			// to another process
+			s.mu.Lock()
+			s.process = nil
+			s.mu.Unlock()
 			exitCode, _ := process.ExitCode()
 			s.setReady(false, fmt.Sprintf("the server exited with status %d", exitCode))
 			s.opts.Logger.Error("the server exited", "exit_code", exitCode, "was_ready", life == lifeServed)
@@ -525,7 +550,7 @@ func (s *Server) run() {
 			s.gate(GateStarted, state, detail)
 			s.gate(GateInitialized, state, detail)
 			if s.opts.Readiness.Warmup != nil {
-				s.gate(GateWarm, Pending, "")
+				s.gate(GateWarm, state, "")
 			}
 		}
 
@@ -534,20 +559,22 @@ func (s *Server) run() {
 			s.opts.OnRestartsExhausted()
 		}
 		wait := time.NewTimer(delay)
-		select {
-		case <-s.stop:
-			wait.Stop()
-			return
-		case <-expired:
-			// the time to become ready passed between two starts
-			wait.Stop()
-			if !everReady {
-				notReady()
+		for waiting := true; waiting; {
+			select {
+			case <-s.stop:
+				wait.Stop()
 				return
+			case <-expired:
+				// the time to become ready passed between two starts
+				if !everReady {
+					wait.Stop()
+					notReady()
+					return
+				}
+				expired = nil
+			case <-wait.C:
+				waiting = false
 			}
-			expired = nil
-			<-wait.C
-		case <-wait.C:
 		}
 	}
 }
@@ -616,7 +643,7 @@ func (s *Server) serve(process *supervisor.Process, everReady *bool, deadline ti
 		s.gate(GateStarted, s.unready(*everReady), "connecting to "+s.dialled().String())
 	}
 	if !warm {
-		s.gate(GateWarm, Pending, "")
+		s.gate(GateWarm, s.unready(*everReady), "")
 	}
 	// end says why this life is over, once something of it was cancelled
 	end := func() life {
@@ -685,7 +712,7 @@ func (s *Server) serve(process *supervisor.Process, everReady *bool, deadline ti
 				s.gate(GateStarted, s.unready(*everReady), detail)
 				s.gate(GateInitialized, s.unready(*everReady), detail)
 				if !warm {
-					s.gate(GateWarm, Pending, "")
+					s.gate(GateWarm, s.unready(*everReady), "")
 				}
 				continue
 			case err != nil && connected:
@@ -729,13 +756,16 @@ func (s *Server) serve(process *supervisor.Process, everReady *bool, deadline ti
 		if !warm {
 			detail := s.warmup(asking())
 			if asking().Err() != nil {
-				// what it was waiting for, for the error that says so
-				s.setReady(false, "the warm-up request was not answered in time")
-				return end()
+				how := end()
+				if how == lifeExpired {
+					// what it was waiting for, for the error that says so
+					s.setReady(false, "the warm-up request was not answered in time")
+				}
+				return how
 			}
 			if detail != "" {
 				s.setReady(false, detail)
-				s.gate(GateWarm, Pending, detail)
+				s.gate(GateWarm, s.unready(*everReady), detail)
 				continue
 			}
 			warm = true

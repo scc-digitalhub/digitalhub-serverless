@@ -537,7 +537,9 @@ Content capture as implemented (`pkg/pipeline/content.go`):
 - **gRPC.** The messages of a relayed call are counted and not kept, whatever format
   the client names for them. With `translate` the call is a REST request to the
   workload: its JSON and the JSON of the answer are kept, tensor data included up to
-  the limit, and tensors sent as bytes after the JSON are counted.
+  the limit, and tensors sent as bytes after the JSON are counted. Such a body is on the
+  span with its JSON, the size of the whole, `truncated`, and the content type it was
+  sent with, `application/octet-stream`.
 - **Size of the spans.** At the largest limit, 1 MiB, a batch of spans can pass what a
   collector accepts in one request (4 MiB by default over gRPC), and the whole batch is
   then lost. The limit is to be raised with the collector in mind.
@@ -739,12 +741,18 @@ As implemented in phase 5 (`pkg/iface/relay`, used by the three interfaces):
   is carried as the deadline, `grpc-encoding` and `grpc-accept-encoding`, since a
   message that the client compressed reaches the workload uncompressed over the
   loopback interface, and the `user-agent`, which is that of the gateway. The limits on
-  the size of a message are the workload's: the relay has none.
+  the size of a message are the workload's: the relay has none, except for the message
+  that `validate` decodes (below).
 - **Reading the first message.** An interface that reads the first message of a call
   (`openinference`, for the name and the version of the model and the `id` of the
   request, which is the span attribute `dh.request.id`) is shown it before the call is
   opened on the workload. A call it refuses, with `validate`, is one the workload never
-  hears of.
+  hears of. Nothing flows until that message is there, in either direction, which fits
+  the methods it is read of: their client sends first. The wait is part of the call:
+  the `timeout` of the workload ends it (`timeout`), and so does a shutdown that stops
+  waiting (`shutdown`). The `ModelInfer` message that `validate` decodes has the limit
+  of a REST request, 512 MiB: a larger one is refused with `RESOURCE_EXHAUSTED`, and
+  its span still has the model and the `id`, read from where the message begins.
 - **Whose error it is.** An `UNAVAILABLE` without an answer from the workload, while
   the connection to it is not established, is the gateway's (`upstream`). A deadline
   that passed is the client's when the client set it, and then not an error of the
@@ -767,7 +775,9 @@ As implemented in phase 5 (`pkg/iface/relay`, used by the three interfaces):
   that sent typed contents. A server without the extension refuses the request in its
   own words, which the client is given. A model name or version that is empty, `.` or
   `..` is refused with `INVALID_ARGUMENT`: in a path it would name another route. An
-  answer over 512 MiB is refused with `RESOURCE_EXHAUSTED`.
+  answer over 512 MiB is refused with `RESOURCE_EXHAUSTED`. An answer that cannot be
+  read, a wrong `Inference-Header-Content-Length` included, is `INTERNAL`: the workload
+  answered, so the call is not one to send again, as `UNAVAILABLE` would say it is.
 - **`validate`** checks what it can read and leaves the rest to the workload,
   unchecked: a REST request that carries tensors as binary data after the JSON (the
   binary data extension), a compressed REST request, and a tensor whose data are in
@@ -963,17 +973,20 @@ As implemented in phase 5 (`pkg/workload/server`):
   attempts grows to two minutes, and a server that listens late would be seen that
   late, by the checks and by the relay alike.
 - The warm-up request carries the header `X-DH-Warmup: 1`. An answer that is not 2xx
-  leaves the gate pending, and the request is sent again at the next period: an engine
-  that answers 503 while it loads is waited for.
+  leaves the gate as it is (`pending` while the gateway starts, `failed` once it had
+  been ready), and the request is sent again at the next period: an engine that answers
+  503 while it loads is waited for.
 - An external server that can no longer be connected to is taken to have restarted:
-  `workload.started` fails, and the warm-up request is sent again when it is back. A
+  `workload.started` fails, with `workload.initialized` and `workload.warm`, and the
+  warm-up request is sent again when it is back. A
   connection that is refused says so at once. One that only takes too long, as with a
   server under load, does when `failureThreshold` of them failed in a row: a warm-up
   request may cost an inference.
 - `initTimeout` bounds the first wait for the server, all of it: the checks, the
   warm-up request, which is cancelled when the time is over, and the waits between
   two starts with `restart: always`. When it passes the gateway exits with 126, and the
-  log has what did not pass.
+  log has what did not pass. It bounds nothing after the first readiness: a server that
+  exits later is started again however long ago that was.
 - A managed server that exits before it was ever ready ends the gateway with its own
   exit code (1 when that is 0), as one that exits later does. With `restart: always`
   the gates go back while it is started again, `workload.warm` included: to `pending`
@@ -1061,8 +1074,9 @@ and the body is never rebuilt.
   top-level keys only (`model`, `stream`, `max_tokens`, `temperature`). It skips over
   values without decoding them, which matters for prompts with inline images.
 - JSON response: the same scanner for `id`, `model`, `usage`, `choices[].finish_reason`.
-- SSE response: the time of the first data event; then each event is checked with a byte
-  search for `"usage"` and only matching events are parsed.
+- SSE response: the time of the first event that carries output (as implemented,
+  below); then each event is checked with a byte search for `"usage"` and only matching
+  events are parsed.
 - A compressed response body is not decoded: its usage attributes are left unset and
   `dh.gateway.observe.skipped` is incremented.
 - A scan error leaves the attribute unset. It never affects the relayed call.
@@ -1096,20 +1110,23 @@ OpenTelemetry Go module carries for generative AI:
 - Span attributes also carry `gen_ai.request.stream`, `gen_ai.request.max_tokens`,
   `gen_ai.request.temperature` and `gen_ai.response.time_to_first_chunk`. Metrics carry
   `error.type` for a call that failed: the status of the server, the reason of a
-  gateway error, or `client_closed`.
+  gateway error, `client_closed`, or `internal` for a defect of the gateway.
 - The token usage is the metric the conventions define, `gen_ai.client.token.usage`,
   though it is measured at the server side of the call.
 - `/realtime` is relayed as an upgraded connection, whose frames the gateway does not
   read: the duration of the session is recorded, the count of messages is not.
 - The time to the first token of a stream is taken at its first event that carries
-  output: an event whose type ends with `delta`, or a chunk with a text that is not
-  empty, a tool call or audio. Events that only say the answer has begun
-  (`response.created`, a chunk with the role alone) do not count. A stream in which
-  nothing is recognised as output is timed at its first event.
+  output. An event that has a `type` is read by it alone, and carries output when the
+  type ends with `delta`: `response.created` repeats the request, whose metadata and
+  tools have keys of the client's choosing. A chunk without a type, of a chat or of a
+  completion, carries output with a text that is not empty, a tool call or audio.
+  Events that only say the answer has begun (`response.created`, a chunk with the role
+  alone) do not count. A stream in which nothing is recognised as output is timed at
+  its first event.
 - A `null` in a request leaves its attribute unset.
 - An event of a stream that is longer than 256 KiB, as the last event of a response
-  that repeats the whole of it, is not held: its usage, model and id are read as its
-  pieces pass.
+  that repeats the whole of it, is not held: its usage, model, id and the reasons its
+  choices ended are read as its pieces pass.
 - `dh.gateway.observe.skipped` has the attributes `body` (`request` or `response`) and
   `reason`: `compressed`, or `split_event` for a stream with an event in several data
   lines, which are read one by one.
@@ -2001,7 +2018,11 @@ the review found is corrected: the stop and the restart of a managed server, wha
 connections at a stop, `BYTES` tensors that are not text with `translate`, the pod
 manifest of the sidecar, and the smaller defects of telemetry and validation. Sections
 6.5, 6.6.3, 6.6.7, 6.7.1 and 6.8 say what the code does now, where the review found the
-two apart.
+two apart. Its follow-up of the same day found defects in those corrections, which are
+corrected too: a server that exits after `initTimeout` has passed is started again, the
+wait for the first message of a gRPC call is under the `timeout`, the event path of
+`openinference` is serialised as before, and an answer that `translate` cannot read is
+`INTERNAL`.
 
 What is left of the design of this phase, and not done: the count of messages of
 `/realtime`, which comes with the frame relay of `websocket` in phase 6, and a route

@@ -35,6 +35,12 @@ type RESTInferenceRequest struct {
 // as []byte (a scalar) or [][]byte becomes JSON strings: plain text when valid
 // UTF-8, otherwise base64 with the "content_type": "base64" tensor parameter.
 func Serialize(r *RESTInferenceRequest) ([]byte, error) {
+	prepareForJSON(r)
+	return json.Marshal(r)
+}
+
+// prepareForJSON gives the data of the inputs the form they are written in.
+func prepareForJSON(r *RESTInferenceRequest) {
 	for i := range r.Inputs {
 		input := &r.Inputs[i]
 		// floats that came in a binary form are written as floats
@@ -70,7 +76,6 @@ func Serialize(r *RESTInferenceRequest) ([]byte, error) {
 			input.Parameters[ContentTypeParameter] = ContentTypeBase64
 		}
 	}
-	return json.Marshal(r)
 }
 
 type RESTInferenceResponse struct {
@@ -130,24 +135,6 @@ type RESTInferInputTensor struct {
 	Datatype   string         `json:"datatype"`
 	Parameters map[string]any `json:"parameters,omitempty"`
 	Data       any            `json:"data"`
-}
-
-// MarshalJSON writes a tensor whose data follow the JSON as bytes (the
-// binary data extension) without a data field, as the extension has it.
-// Every other tensor is written with its data, null included.
-func (t RESTInferInputTensor) MarshalJSON() ([]byte, error) {
-	if t.Data == nil {
-		if _, binary := t.Parameters["binary_data_size"]; binary {
-			return json.Marshal(struct {
-				Name       string         `json:"name"`
-				Shape      []int64        `json:"shape"`
-				Datatype   string         `json:"datatype"`
-				Parameters map[string]any `json:"parameters"`
-			}{t.Name, t.Shape, t.Datatype, t.Parameters})
-		}
-	}
-	type plain RESTInferInputTensor
-	return json.Marshal(plain(t))
 }
 
 type RESTInferOutputTensor struct {

@@ -52,6 +52,12 @@ func (s *sseScanner) Write(p []byte) {
 			continue
 		case len(s.partial) > 0:
 			if len(s.partial)+len(line) > maxEventLine {
+				// what the line is shows in its first bytes, wherever the
+				// piece before this one was cut
+				if missing := len(dataField) + 1 - len(s.partial); missing > 0 {
+					s.partial = append(s.partial, line[:missing]...)
+					line = line[missing:]
+				}
 				s.begin(s.partial)
 				s.more(line)
 				if s.passing {

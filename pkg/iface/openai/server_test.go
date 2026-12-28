@@ -745,6 +745,29 @@ func TestAClientThatLeavesStopsTheGeneration(t *testing.T) {
 	}
 }
 
+// brokenTransport is a defect of the gateway on the way to the server.
+type brokenTransport struct{}
+
+func (brokenTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	panic("a bug in the gateway")
+}
+
+func TestADefectOfTheGatewayIsNotAClientThatLeft(t *testing.T) {
+	s := serve(t, func(options *Options, _ *pipeline.Options) {
+		workload := options.Upstream.(upstream)
+		workload.transport = brokenTransport{}
+		options.Upstream = workload
+	})
+	status, headers, _ := post(t, s.URL+"/v1/chat/completions", chat("mock-model", false, false, "hi"))
+	if status != http.StatusInternalServerError || headers.Get(core.GatewayErrorHeader) != "" {
+		t.Errorf("The client got %d %q", status, headers.Get(core.GatewayErrorHeader))
+	}
+	s.span()
+	if got := s.points("gen_ai.server.request.duration"); got["error.type=internal,gen_ai.operation.name=chat"] != "1" {
+		t.Errorf("Duration: %v", got)
+	}
+}
+
 func TestOperationsAreRecognisedByTheEndOfThePath(t *testing.T) {
 	cases := map[string]string{
 		"POST /v1/chat/completions":         "chat",

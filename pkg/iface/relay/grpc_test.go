@@ -478,14 +478,19 @@ func TestAMessageShownWholeHasALimit(t *testing.T) {
 		options.Describe = func(string) GRPCCall {
 			return GRPCCall{Whole: true, Limit: 1 << 20, First: func(message []byte) ([]attribute.KeyValue, error) {
 				shownBytes.Store(int64(len(message)))
-				return nil, nil
+				return []attribute.KeyValue{attribute.String("test.model", string(message[:5]))}, nil
 			}}
 		}
 	})
 	calls := s.echo.calls.Load()
-	_, _, _, err := invoke(s.conn, context.Background(), "/test.Echo/Unary", make([]byte, 1<<20+1))
-	if status.Code(err) != codes.ResourceExhausted || shownBytes.Load() != 0 || s.echo.calls.Load() != calls {
+	_, _, _, err := invoke(s.conn, context.Background(), "/test.Echo/Unary", append([]byte("model"), make([]byte, 1<<20)...))
+	// of a message over the limit the interface is shown the beginning,
+	// to say what the call was about
+	if status.Code(err) != codes.ResourceExhausted || shownBytes.Load() != headBytes || s.echo.calls.Load() != calls {
 		t.Errorf("Over the limit: %v, %d bytes shown, %d calls", err, shownBytes.Load(), s.echo.calls.Load()-calls)
+	}
+	if span := attributesOf(t, s.spans); span["test.model"] != "model" || span["rpc.grpc.status_code"] != "8" {
+		t.Errorf("Span of a call refused for its size: %v", span)
 	}
 	if _, _, _, err := invoke(s.conn, context.Background(), "/test.Echo/Unary", make([]byte, 1<<20)); err != nil || shownBytes.Load() != 1<<20 {
 		t.Errorf("At the limit: %v, %d bytes shown", err, shownBytes.Load())
@@ -498,6 +503,42 @@ func TestAMessageShownWholeHasALimit(t *testing.T) {
 	stream.CloseSend() // nolint: errcheck
 	if err := stream.RecvMsg(&frame{}); !errors.Is(err, io.EOF) {
 		t.Errorf("A call without a message ended with %v", err)
+	}
+}
+
+func TestTheWaitForTheFirstMessageIsPartOfTheCall(t *testing.T) {
+	s := relayGRPC(t, func(options *GRPCOptions, limits *pipeline.Options) {
+		limits.Timeout = 200 * time.Millisecond
+		options.Describe = func(string) GRPCCall {
+			return GRPCCall{First: func([]byte) ([]attribute.KeyValue, error) { return nil, nil }}
+		}
+	})
+	// a client with all the time in the world that opens a call and sends
+	// nothing: the gateway ends the call at its own timeout
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	began := time.Now()
+	stream, err := s.conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, "/test.Echo/Stream", grpc.ForceCodecV2(frameCodec{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = stream.RecvMsg(&frame{})
+	if status.Code(err) != codes.DeadlineExceeded || fmt.Sprint(stream.Trailer().Get("x-dh-gateway-error")) != "[timeout]" {
+		t.Errorf("A call without a first message ended with %v and %v", err, stream.Trailer())
+	}
+	if elapsed := time.Since(began); elapsed > 2*time.Second {
+		t.Errorf("The call ended after %s, with a timeout of 200 ms", elapsed)
+	}
+	if s.echo.calls.Load() != 0 {
+		t.Error("The workload was asked about a call that never had a message")
+	}
+	if span := attributesOf(t, s.spans); span["dh.gateway.error"] != "timeout" {
+		t.Errorf("Span: %v", span)
+	}
+
+	// a message that comes in time is relayed as before
+	if answer, _, _, err := invoke(s.conn, context.Background(), "/test.Echo/Unary", []byte("in time")); err != nil || string(answer) != "in time" {
+		t.Errorf("Got %q, %v", answer, err)
 	}
 }
 

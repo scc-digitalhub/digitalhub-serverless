@@ -183,7 +183,6 @@ type responseObserver struct {
 	firstOutput time.Duration
 	// the scanner of a line of the stream that is too long to keep
 	long         *jsonScanner
-	events       int
 	id, model    string
 	reasons      []string
 	input        int64
@@ -265,38 +264,80 @@ func containsAny(data []byte, marks [][]byte) bool {
 	return false
 }
 
-// What says that an event of a stream carries output: an event of the
-// responses API, or of another typed stream, whose type ends with "delta",
-// or a chunk of a chat or of a completion with a text that is not empty, a
-// call of a tool, or audio.
+// What says that a chunk of a chat or of a completion carries output: one of
+// these keys with a text that is not empty, with a call of a tool, or with
+// audio.
 var (
-	deltaEvent  = []byte(`.delta"`)
-	outputTexts = [][]byte{[]byte(`"content":"`), []byte(`"content": "`), []byte(`"text":"`), []byte(`"text": "`),
-		[]byte(`"reasoning_content":"`), []byte(`"reasoning_content": "`), []byte(`"reasoning":"`), []byte(`"reasoning": "`),
-		[]byte(`"refusal":"`), []byte(`"refusal": "`)}
-	outputOthers = [][]byte{[]byte(`"tool_calls":[{`), []byte(`"tool_calls": [{`), []byte(`"function_call":{`), []byte(`"audio":{`), []byte(`"audio": {`)}
+	outputTexts   = [][]byte{[]byte(`"content"`), []byte(`"text"`), []byte(`"reasoning_content"`), []byte(`"reasoning"`), []byte(`"refusal"`)}
+	outputObjects = [][]byte{[]byte(`"function_call"`), []byte(`"audio"`)}
+	outputCalls   = []byte(`"tool_calls"`)
 )
+
+const jsonSpace = " \t\r\n"
+
+// eventType reads the type of an event: the "type" at the top of its data,
+// which the events of the responses API and of the other typed streams
+// have, and the chunks of a chat or of a completion do not.
+func eventType(data []byte) (kind string, typed bool) {
+	scanner := newJSONScanner(func(_ string, raw []byte) {
+		typed = json.Unmarshal(raw, &kind) == nil
+	}, "type")
+	scanner.Write(data)
+	return kind, typed
+}
+
+// valueOf finds each place where key is followed by a colon, and reports
+// whether is holds for what comes after one of them, white space aside.
+func valueOf(data, key []byte, is func(value []byte) bool) bool {
+	for rest := data; ; {
+		at := bytes.Index(rest, key)
+		if at < 0 {
+			return false
+		}
+		rest = rest[at+len(key):]
+		value := bytes.TrimLeft(rest, jsonSpace)
+		if len(value) == 0 || value[0] != ':' {
+			continue
+		}
+		if is(bytes.TrimLeft(value[1:], jsonSpace)) {
+			return true
+		}
+	}
+}
 
 // carriesOutput reports whether the data of an event has something the
 // model generated, as opposed to an event that only says the answer began.
+//
+// An event that has a type says so with it: it carries output when the type
+// ends with "delta". What else it holds is not looked at: the event that
+// says a response was created repeats the request, with its metadata and
+// its tools, whose keys are the client's to name. A chunk without a type is
+// read for its keys.
 func carriesOutput(data []byte) bool {
-	if bytes.Contains(data, deltaEvent) || containsAny(data, outputOthers) {
-		return true
+	if kind, typed := eventType(data); typed {
+		return strings.HasSuffix(kind, "delta")
 	}
-	for _, mark := range outputTexts {
-		for rest := data; ; {
-			at := bytes.Index(rest, mark)
-			if at < 0 {
-				break
-			}
-			rest = rest[at+len(mark):]
-			// a text that is not the empty one
-			if len(rest) > 0 && rest[0] != '"' {
-				return true
-			}
+	// a text that is not the empty one
+	text := func(value []byte) bool { return len(value) > 1 && value[0] == '"' && value[1] != '"' }
+	for _, key := range outputTexts {
+		if valueOf(data, key, text) {
+			return true
 		}
 	}
-	return false
+	object := func(value []byte) bool { return len(value) > 0 && value[0] == '{' }
+	for _, key := range outputObjects {
+		if valueOf(data, key, object) {
+			return true
+		}
+	}
+	// a list of calls that is not the empty one
+	return valueOf(data, outputCalls, func(value []byte) bool {
+		if len(value) == 0 || value[0] != '[' {
+			return false
+		}
+		value = bytes.TrimLeft(value[1:], jsonSpace)
+		return len(value) > 0 && value[0] == '{'
+	})
 }
 
 // noteEvent takes the time of an event of a stream.
@@ -311,12 +352,13 @@ func (o *responseObserver) noteEvent(data []byte) {
 
 // longEvent takes, piece by piece, the data of an event that is too long to
 // keep: the last event of a response, which repeats the whole of it. Its
-// usage, its model and its id are read as the pieces pass.
+// usage, its model, its id and why its choices ended are read as the pieces
+// pass.
 func (o *responseObserver) longEvent(piece []byte, first, last bool) {
 	if first {
 		o.noteEvent(piece)
-		o.events++
-		o.long = newJSONScanner(o.longValue, "id", "model", "usage", "response.id", "response.model", "response.usage")
+		o.long = newJSONScanner(o.longValue, "id", "model", "usage", "choices.[].finish_reason",
+			"response.id", "response.model", "response.usage")
 	}
 	if o.long != nil {
 		o.long.Write(piece)
@@ -327,11 +369,26 @@ func (o *responseObserver) longEvent(piece []byte, first, last bool) {
 }
 
 func (o *responseObserver) longValue(path string, raw []byte) {
+	// as for an event that is kept: a value that is empty, or not a text,
+	// does not take the place of one that was read
+	text := func() string {
+		var value string
+		json.Unmarshal(raw, &value) // nolint: errcheck
+		return value
+	}
 	switch strings.TrimPrefix(path, "response.") {
 	case "id":
-		json.Unmarshal(raw, &o.id) // nolint: errcheck
+		if id := text(); id != "" {
+			o.id = id
+		}
 	case "model":
-		json.Unmarshal(raw, &o.model) // nolint: errcheck
+		if model := text(); model != "" {
+			o.model = model
+		}
+	case "choices.[].finish_reason":
+		if reason := text(); reason != "" {
+			o.reasons = append(o.reasons, reason)
+		}
 	case "usage":
 		var counted usage
 		if json.Unmarshal(raw, &counted) == nil {
@@ -348,7 +405,6 @@ func (o *responseObserver) event(data []byte) {
 	if len(data) == 0 || data[0] != '{' {
 		return // [DONE], or not JSON
 	}
-	o.events++
 	if o.parsedHeader && !containsAny(data, usageMarks) && !containsAny(data, finishMarks) {
 		return
 	}

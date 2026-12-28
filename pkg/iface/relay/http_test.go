@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -563,6 +564,59 @@ func TestADefectOfAnInterfaceIsNotBlamedOnTheWorkload(t *testing.T) {
 	}
 	if text := logged.String(); !strings.Contains(text, "a bug in the interface") || !strings.Contains(text, "level=ERROR") {
 		t.Errorf("Log: %s", text)
+	}
+}
+
+// brokenObserver is an observer with a defect that shows when the body passes.
+type brokenObserver struct{}
+
+func (brokenObserver) Write([]byte)                     { panic("a bug that shows late") }
+func (brokenObserver) Attributes() []attribute.KeyValue { return nil }
+
+func TestADefectAfterTheAnswerBeganIsLoggedOnce(t *testing.T) {
+	// what the server of net/http says of a handler that panics goes here
+	var logged, standard syncedBuffer
+	previous := log.Writer()
+	log.SetOutput(&standard)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	s := relayTo(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("fine")) }), // nolint: errcheck
+		func(options *HTTPOptions, _ *pipeline.Options) {
+			options.Logger = slog.New(slog.NewTextHandler(&logged, nil))
+			options.Describe = func(*http.Request) Exchange {
+				return Exchange{Response: func(*http.Response) pipeline.BodyObserver { return brokenObserver{} }}
+			}
+		})
+	// the head was on its way: the connection is cut, for the client not to
+	// take what it has for the whole
+	response, err := http.Get(s.URL + "/")
+	if err == nil {
+		_, err = io.ReadAll(response.Body)
+		response.Body.Close()
+	}
+	if err == nil {
+		t.Error("The answer that a defect cut came whole")
+	}
+	attributesOf(t, s.spans) // the call is over
+	time.Sleep(50 * time.Millisecond)
+	if text := logged.String(); strings.Count(text, "a bug that shows late") != 1 || !strings.Contains(text, "stack=") {
+		t.Errorf("Log of the relay: %s", text)
+	}
+	if text := standard.String(); strings.Contains(text, "panic") {
+		t.Errorf("The panic was logged again, without the stack of where it happened: %s", text)
+	}
+}
+
+func TestAnUpgradeThatCannotBeTakenIsNotCounted(t *testing.T) {
+	var counted []bool
+	writer := &recorder{ResponseWriter: httptest.NewRecorder(), onHijack: func(taken bool) { counted = append(counted, taken) }}
+	// a writer that cannot give its connection away
+	if _, _, err := writer.Hijack(); err == nil || writer.hijacked {
+		t.Fatalf("Hijack: %v, hijacked %v", err, writer.hijacked)
+	}
+	// counted before it is tried, for a shutdown that looks meanwhile, and
+	// taken back when it fails
+	if fmt.Sprint(counted) != "[true false]" {
+		t.Errorf("Counted: %v", counted)
 	}
 }
 

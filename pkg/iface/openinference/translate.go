@@ -104,9 +104,10 @@ type answered struct {
 }
 
 // request sends one REST request to the workload, through the pipeline, and
-// returns its answer. headers are added to the request. The error is a
-// failure of the gateway, as a gRPC status, with the trailer that says so.
-func (t *translator) request(ctx context.Context, operation, method, path string, body []byte, headers map[string]string, model, version string) (*answered, error) {
+// returns its answer. tensors are the bytes that follow the JSON of the body,
+// with the binary data extension, or nil. The error is a failure of the
+// gateway, as a gRPC status, with the trailer that says so.
+func (t *translator) request(ctx context.Context, operation, method, path string, body, tensors []byte, model, version string) (*answered, error) {
 	carrier := grpcCarrier(ctx)
 	call := pipeline.Call{
 		Interface: Kind, Name: t.configuration.Name,
@@ -118,18 +119,19 @@ func (t *translator) request(ctx context.Context, operation, method, path string
 		Carrier: carrier,
 	}
 	contentType := "application/json"
-	if given := headers["Content-Type"]; given != "" {
-		contentType = given
+	if len(tensors) > 0 {
+		contentType = "application/octet-stream"
 	}
 	// The request and the answer as they go to the workload and come back,
-	// when content is captured: JSON, which is kept, or tensors as bytes,
-	// which are counted.
+	// when content is captured: the JSON is kept, and tensors that follow
+	// it as bytes are counted.
 	var capturer pipeline.ContentCapturer
 	if able, can := t.pipeline.(pipeline.ContentCapturer); can {
 		capturer = able
 		sent := capturer.CaptureBody(pipeline.RequestBody, contentType, "")
 		if sent != nil && len(body) > 0 {
-			sent.Write(body)
+			sent.WriteText(body)
+			sent.Add(len(tensors))
 		}
 		call.RequestObserver = pipeline.Observers(sent)
 	}
@@ -137,9 +139,22 @@ func (t *translator) request(ctx context.Context, operation, method, path string
 	call.ResponseObserver = &received
 	answer := &answered{jsonLength: -1}
 	err := t.pipeline.Stream(ctx, call, func(ctx context.Context) (int, error) {
-		outgoing, err := http.NewRequestWithContext(ctx, method, t.upstream.BaseURL().JoinPath(path).String(), bytes.NewReader(body))
+		sending := io.Reader(bytes.NewReader(body))
+		if len(tensors) > 0 {
+			sending = io.MultiReader(sending, bytes.NewReader(tensors))
+		}
+		outgoing, err := http.NewRequestWithContext(ctx, method, t.upstream.BaseURL().JoinPath(path).String(), sending)
 		if err != nil {
 			return 0, err
+		}
+		if len(tensors) > 0 {
+			outgoing.ContentLength = int64(len(body) + len(tensors))
+			// as for a body in one piece: the request can be sent again on
+			// another connection when the one it took was closed
+			outgoing.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(io.MultiReader(bytes.NewReader(body), bytes.NewReader(tensors))), nil
+			}
+			outgoing.Header.Set(binaryHeader, strconv.Itoa(len(body)))
 		}
 		// what the client sent with the call goes with the request
 		if incoming, has := metadata.FromIncomingContext(ctx); has {
@@ -158,9 +173,6 @@ func (t *translator) request(ctx context.Context, operation, method, path string
 		}
 		if body != nil {
 			outgoing.Header.Set("Content-Type", contentType)
-		}
-		for name, value := range headers {
-			outgoing.Header.Set(name, value)
 		}
 		response, err := t.client.Do(outgoing)
 		if err != nil {
@@ -181,12 +193,20 @@ func (t *translator) request(ctx context.Context, operation, method, path string
 		}
 		if length := response.Header.Get(binaryHeader); length != "" {
 			if answer.jsonLength, err = strconv.Atoi(length); err != nil || answer.jsonLength < 0 || answer.jsonLength > len(answer.body) {
-				return answer.status, fmt.Errorf("%w: the answer has %s %q and %d bytes", core.ErrUpstream, binaryHeader, length, len(answer.body))
+				// The workload answered, and what it did with the request
+				// is not known: this is not a call to send again, as one
+				// that never reached it is.
+				return answer.status, &invalidAnswer{detail: fmt.Sprintf("it has %s %q and %d bytes", binaryHeader, length, len(answer.body))}
 			}
 		}
 		if capturer != nil {
 			if capture := capturer.CaptureBody(pipeline.ResponseBody, response.Header.Get("Content-Type"), response.Header.Get("Content-Encoding")); capture != nil {
-				capture.Write(answer.body)
+				if answer.jsonLength >= 0 {
+					capture.WriteText(answer.body[:answer.jsonLength])
+					capture.Add(len(answer.body) - answer.jsonLength)
+				} else {
+					capture.Write(answer.body)
+				}
 				received.capture = capture
 			}
 		}
@@ -195,6 +215,10 @@ func (t *translator) request(ctx context.Context, operation, method, path string
 	if err != nil {
 		if errors.Is(err, errAnswerTooLarge) {
 			return nil, status.Error(codes.ResourceExhausted, "the answer of the workload is more than 512 MiB, the most that is converted")
+		}
+		var invalid *invalidAnswer
+		if errors.As(err, &invalid) {
+			return nil, status.Errorf(codes.Internal, "invalid answer of the workload: %s", invalid.detail)
 		}
 		if reason := core.Reason(err); reason != "" {
 			grpc.SetTrailer(ctx, metadata.Pairs(strings.ToLower(core.GatewayErrorHeader), reason)) // nolint: errcheck
@@ -209,6 +233,12 @@ func (t *translator) request(ctx context.Context, operation, method, path string
 
 // errAnswerTooLarge is an answer of the workload that is too large to convert.
 var errAnswerTooLarge = errors.New("the answer of the workload is too large")
+
+// invalidAnswer is an answer of the workload that cannot be read. It is the
+// workload's, not a failure to reach it.
+type invalidAnswer struct{ detail string }
+
+func (e *invalidAnswer) Error() string { return "invalid answer of the workload: " + e.detail }
 
 // lateCapture is the capture of an answer, which is made when its head has
 // arrived and says what it is.
@@ -344,8 +374,7 @@ func packBytes(elements [][]byte) []byte {
 // returns them packed, in the order of the inputs. Each is left in the
 // request without data and with the size of its bytes, as the binary data
 // extension has it.
-func binaryInputs(request *RESTInferenceRequest) []byte {
-	var packed []byte
+func binaryInputs(request *RESTInferenceRequest) (packed []byte, binary map[int]bool) {
 	for index := range request.Inputs {
 		input := &request.Inputs[index]
 		if input.Datatype != "BYTES" {
@@ -374,8 +403,42 @@ func binaryInputs(request *RESTInferenceRequest) []byte {
 		}
 		input.Parameters[binarySize] = len(bytesOfInput)
 		input.Data = nil
+		if binary == nil {
+			binary = map[int]bool{}
+		}
+		binary[index] = true
 	}
-	return packed
+	return packed, binary
+}
+
+// binaryInput is an input whose data follow the JSON as bytes: it is written
+// without a data field, as the binary data extension has it.
+type binaryInput struct {
+	Name       string         `json:"name"`
+	Shape      []int64        `json:"shape"`
+	Datatype   string         `json:"datatype"`
+	Parameters map[string]any `json:"parameters"`
+}
+
+// serializeWithBinary is Serialize for a request of which the inputs named
+// in binary are sent as bytes after the JSON.
+func serializeWithBinary(request *RESTInferenceRequest, binary map[int]bool) ([]byte, error) {
+	prepareForJSON(request)
+	inputs := make([]any, len(request.Inputs))
+	for index := range request.Inputs {
+		input := &request.Inputs[index]
+		if binary[index] {
+			inputs[index] = binaryInput{Name: input.Name, Shape: input.Shape, Datatype: input.Datatype, Parameters: input.Parameters}
+		} else {
+			inputs[index] = input
+		}
+	}
+	return json.Marshal(struct {
+		ID         string                  `json:"id,omitempty"`
+		Parameters map[string]any          `json:"parameters,omitempty"`
+		Inputs     []any                   `json:"inputs"`
+		Outputs    []RESTInferOutputTensor `json:"outputs,omitempty"`
+	}{request.ID, request.Parameters, inputs, request.Outputs})
 }
 
 // ModelInfer asks POST /v2/models/{name}/infer with the request in the JSON
@@ -391,8 +454,7 @@ func (t *translator) ModelInfer(ctx context.Context, req *pb.ModelInferRequest) 
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	var headers map[string]string
-	packed := binaryInputs(restRequest)
+	packed, binary := binaryInputs(restRequest)
 	if len(packed) > 0 {
 		// A server that takes tensors as bytes gives them back as bytes:
 		// its outputs may be no more text than the inputs were.
@@ -403,16 +465,17 @@ func (t *translator) ModelInfer(ctx context.Context, req *pb.ModelInferRequest) 
 			restRequest.Parameters[binaryOutputFlag] = true
 		}
 	}
-	body, err := Serialize(restRequest)
+	var body []byte
+	if len(packed) > 0 {
+		body, err = serializeWithBinary(restRequest, binary)
+	} else {
+		body, err = Serialize(restRequest)
+	}
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid tensor values: %v", err)
 	}
-	if len(packed) > 0 {
-		headers = map[string]string{binaryHeader: strconv.Itoa(len(body)), "Content-Type": "application/octet-stream"}
-		body = append(body, packed...)
-	}
 	answer, err := t.request(ctx, "inference.GRPCInferenceService/ModelInfer", http.MethodPost,
-		modelPath(req.GetModelName(), req.GetModelVersion())+"/infer", body, headers, req.GetModelName(), req.GetModelVersion())
+		modelPath(req.GetModelName(), req.GetModelVersion())+"/infer", body, packed, req.GetModelName(), req.GetModelVersion())
 	if err != nil {
 		return nil, err
 	}
