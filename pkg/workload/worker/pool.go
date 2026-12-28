@@ -665,14 +665,14 @@ type proc struct {
 	// late is how many of its calls were given up AbandonTimeout ago or
 	// more: with any, the worker is replaced once none of its calls is
 	// waited for. retiring: it is given no new call, to get there, until
-	// patience runs out. held: it was kept from new calls already, and is
-	// not again until there was a moment with none of its calls waited for.
-	// ending: it is being ended.
-	late     int
-	held     bool
-	retiring bool
-	ending   bool
-	patience *time.Timer
+	// patience runs out. outlasting is how many calls lasted longer than
+	// that and are still waited for: while there are any, it is not kept
+	// from new calls again. ending: it is being ended.
+	late       int
+	outlasting int
+	retiring   bool
+	ending     bool
+	patience   *time.Timer
 }
 
 // waitingFor says what an external worker that is not ready is at, and how
@@ -708,6 +708,9 @@ type call struct {
 	// late says that it did
 	overdue *time.Timer
 	late    bool
+	// outlasted: it was waited for when the worker was given calls again,
+	// and is one of those the worker counts as outlasting
+	outlasted bool
 }
 
 // leave says that nobody reads the answer of the call any more, whatever has
@@ -1169,7 +1172,7 @@ func (p *Pool) attach(worker *proc, conn net.Conn, other peer, readDone chan str
 	worker.process, worker.link = other, connection
 	worker.state, worker.stage = procStarting, "starting"
 	worker.concurrency, worker.inflight = 1, 0
-	worker.late, worker.held, worker.retiring, worker.ending = 0, false, false, false
+	worker.late, worker.outlasting, worker.retiring, worker.ending = 0, 0, false, false
 	worker.pending = map[string]*call{}
 	worker.initErr = nil
 	if !p.external() {
@@ -1865,8 +1868,11 @@ func (p *Pool) abandon(worker *proc, id string, pending *call) {
 
 // release ends a call: its place is free. The caller holds mu.
 func (p *Pool) release(worker *proc, id string) {
-	if pending := worker.pending[id]; pending != nil && pending.late {
-		worker.late--
+	if pending := worker.pending[id]; pending != nil {
+		if pending.late {
+			worker.late--
+		}
+		worker.unwait(pending)
 	}
 	delete(worker.pending, id)
 	worker.inflight--
@@ -1874,11 +1880,23 @@ func (p *Pool) release(worker *proc, id string) {
 	p.retire(worker)
 }
 
+// unwait takes a call that is answered, or given up, from those that keep the
+// worker from being held back again. The caller holds Pool.mu.
+func (w *proc) unwait(pending *call) {
+	if pending.outlasted {
+		pending.outlasted = false
+		w.outlasting--
+	}
+}
+
 // giveUp marks a call that a worker handles as one that nobody waits for.
 // It keeps its place until the worker answers it or, with AbandonTimeout,
 // until the worker is replaced for not doing so. The caller holds mu.
 func (p *Pool) giveUp(worker *proc, id string, pending *call) {
 	pending.abandoned = true
+	if worker.pending[id] == pending {
+		worker.unwait(pending)
+	}
 	if p.opts.OnAbandoned != nil {
 		p.opts.OnAbandoned()
 	}
@@ -1891,8 +1909,8 @@ func (p *Pool) giveUp(worker *proc, id string, pending *call) {
 // overdue has a worker replaced that still handles a call AbandonTimeout
 // after it was given up. The worker takes no new call from here on, so that
 // those it has can end, but not for longer than AbandonTimeout: see resume.
-// It is kept from new calls once: the calls that are given up while the same
-// long call lasts do not each take it out of use again.
+// While a call lasts that outlasted such a wait, the worker is not kept from new
+// calls again: another wait would end as the first did.
 func (p *Pool) overdue(worker *proc, id string, pending *call) {
 	p.mu.Lock()
 	// The worker may have answered, or have been replaced meanwhile: its
@@ -1903,12 +1921,12 @@ func (p *Pool) overdue(worker *proc, id string, pending *call) {
 	}
 	pending.late = true
 	worker.late++
-	if worker.held {
+	if worker.retiring || worker.outlasting > 0 {
 		p.retire(worker) // when nobody waits for any of its calls now
 		p.mu.Unlock()
 		return
 	}
-	worker.held, worker.retiring = true, true
+	worker.retiring = true
 	connection := worker.link
 	worker.patience = time.AfterFunc(p.opts.AbandonTimeout, func() { p.resume(worker, connection) })
 	p.opts.Logger.Warn("a worker is to be replaced: it still handles a call that was given up",
@@ -1929,6 +1947,12 @@ func (p *Pool) resume(worker *proc, connection *link) {
 		return
 	}
 	worker.retiring = false
+	for _, pending := range worker.pending {
+		if !pending.abandoned {
+			pending.outlasted = true
+			worker.outlasting++
+		}
+	}
 	p.opts.Logger.Warn("a worker takes calls again before it is replaced: others of its calls are still waited for",
 		"worker_id", worker.id, "after", p.opts.AbandonTimeout.String())
 	p.signalChanged()
@@ -1940,7 +1964,14 @@ func (p *Pool) resume(worker *proc, connection *link) {
 // waited for: watch then starts it again. A worker that has answered the
 // calls it was to be replaced for is left as it is. The caller holds mu.
 func (p *Pool) retire(worker *proc) {
-	if !worker.held || worker.ending || p.closed || worker.state != procReady {
+	if worker.late == 0 && !worker.retiring || worker.ending || p.closed || worker.state != procReady {
+		return
+	}
+	if worker.late == 0 {
+		worker.retiring = false
+		worker.patience.Stop()
+		p.signalChanged()
+		go p.notify()
 		return
 	}
 	// a call that has its place and is not yet among the pending ones is
@@ -1950,16 +1981,6 @@ func (p *Pool) retire(worker *proc) {
 		if pending.abandoned {
 			waited--
 		}
-	}
-	if worker.late == 0 {
-		worker.held = waited > 0
-		if worker.retiring {
-			worker.retiring = false
-			worker.patience.Stop()
-			p.signalChanged()
-			go p.notify()
-		}
-		return
 	}
 	if waited > 0 {
 		return

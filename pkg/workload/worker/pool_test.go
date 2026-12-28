@@ -900,6 +900,69 @@ func TestAWorkerIsKeptOutOfUseOnceForALongCall(t *testing.T) {
 	eventually(t, "the worker is replaced", func() bool { return restarts.Load() == 1 && pool.State().Ready == 1 })
 }
 
+// Calls that overlap leave no moment without one that is waited for. A worker
+// that was held back before is replaced for a later call all the same, once the
+// long calls of that time are over.
+func TestAWorkerUnderSteadyTrafficIsReplacedForALaterCall(t *testing.T) {
+	for name, c := range map[string]struct{ long, late float64 }{
+		"the late call is answered while the worker is held back": {long: 1.5, late: 0.9},
+		"a long call outlasts the wait":                           {long: 2, late: 1.6},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var restarts atomic.Int32
+			pool := startPool(t, "sample:handler", func(o *Options) {
+				o.MaxFrameSize = -6 // six at a time
+				o.AbandonTimeout = 500 * time.Millisecond
+				o.OnRestart = func() { restarts.Add(1) }
+			})
+			answered := make(chan error, 1)
+			go func() {
+				_, err := pool.Invoke(context.Background(), sleepEvent(c.long))
+				answered <- err
+			}()
+			time.Sleep(100 * time.Millisecond)
+			giveUpOn(t, pool, sleepEvent(c.late))
+			eventually(t, "the worker is held back", func() bool { return pool.State().Ready == 0 })
+			eventually(t, "the worker takes calls again", func() bool { return pool.State().Ready == 1 })
+
+			var clients sync.WaitGroup
+			stop := make(chan struct{})
+			defer func() { close(stop); clients.Wait() }()
+			for index := range 3 {
+				clients.Add(1)
+				go func() {
+					defer clients.Done()
+					time.Sleep(time.Duration(index) * 100 * time.Millisecond)
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						if _, err := pool.Invoke(context.Background(), sleepEvent(0.3)); err != nil {
+							t.Errorf("A call of the traffic was cut: %v", err)
+							return
+						}
+					}
+				}()
+			}
+			if err := <-answered; err != nil {
+				t.Errorf("The long call was cut: %v", err)
+			}
+			time.Sleep(500 * time.Millisecond) // the late call is answered too
+			if restarts.Load() != 0 {
+				t.Fatal("The worker was replaced with no call left to replace it for")
+			}
+			giveUpOn(t, pool, sleepEvent(60))
+			for until := time.Now().Add(6 * time.Second); restarts.Load() == 0; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(until) {
+					t.Fatal("The worker is not replaced for the call that is stuck")
+				}
+			}
+		})
+	}
+}
+
 func TestAWorkerThatAnswersAfterAllIsKept(t *testing.T) {
 	var restarts atomic.Int32
 	pool := startPool(t, "sample:handler", func(o *Options) {
