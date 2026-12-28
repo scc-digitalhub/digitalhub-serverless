@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/serving"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 )
 
@@ -286,5 +287,40 @@ func TestAClientBehindAStreamThatWasCutIsNotWaitedFor(t *testing.T) {
 	answer, err := io.ReadAll(conn)
 	if strings.HasSuffix(string(answer), "0\r\n\r\n") {
 		t.Errorf("The client got an answer that ends well, of %d bytes (%v)", len(answer), err)
+	}
+}
+
+func TestACallIsNamedByItsRoute(t *testing.T) {
+	routes, err := serving.NewRoutes([]string{"/items/{id}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakePipeline{invoke: func(*core.Event) (*core.Response, error) { return &core.Response{StatusCode: 200}, nil }}
+	server, err := New(Options{Name: "api", Address: "127.0.0.1:0", MaxBodySize: 1024, Pipeline: fake, Routes: routes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Shutdown(context.Background()) }) // nolint: errcheck
+	for path, want := range map[string]string{"/items/7": "GET /items/{id}", "/other": "GET"} {
+		response, err := http.Get("http://" + server.Addr() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != 200 || fake.call.Operation != want || fake.last.Path != path {
+			t.Errorf("%s: status %d, named %q", path, response.StatusCode, fake.call.Operation)
+		}
+		route := ""
+		for _, kv := range fake.call.Attributes {
+			if kv.Key == serving.AttrRoute {
+				route = kv.Value.AsString()
+			}
+		}
+		if (path == "/other") != (route == "") {
+			t.Errorf("%s: %s is %q", path, serving.AttrRoute, route)
+		}
 	}
 }

@@ -420,7 +420,7 @@ func TestAudioBecomesWindowsAndAnswersReachTheSink(t *testing.T) {
 		t.Errorf("Fields = %v, want %v", first.Fields, want)
 	}
 	call := recorder.Calls()[0]
-	if call.Interface != "rtsp" || call.Name != "microphone" || call.Operation != "window" {
+	if call.Interface != "rtsp" || call.Name != "microphone" || call.Operation != "process microphone" {
 		t.Errorf("Unexpected call: %+v", call)
 	}
 	for _, attribute := range call.Attributes {

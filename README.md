@@ -83,12 +83,14 @@ workload:
   timeout: 0s                     # per call; 0 for none
   initTimeout: 0s                 # for init_context; 0 for none
   stallTimeout: 20s               # a worker that takes nothing for this long is frozen; 0 for never
+  abandonTimeout: 0s              # replace a worker still busy this long after its caller gave up; 0 for never
   prepare: {command: ["/bin/bash", "prepare.sh"]}   # run once before the workers start
 
 interfaces:
   - kind: http                    # job, http, openai, openinference, extproc, websocket, rtsp, mjpeg
     name: api                     # optional; the default is the kind
     port: 8080                    # the attributes of the kind sit next to it
+    routes: ["/items/{id}"]       # http, optional: templates that name the requests in traces and metrics
 
 health: {address: ":8082"}
 metrics: {prometheus: false}      # true adds GET /metrics on the health port
@@ -130,6 +132,13 @@ it an `http` interface in front of the server at that address.
   as a plain `def`, which runs on threads when `concurrency` is above 1. If the code
   cannot be moved, set `stallTimeout` above the longest time it blocks, or to `0s` for
   never; a worker that is truly frozen is then found only by the deadline of its calls.
+- A plain `def` handler cannot be interrupted. When its caller gives up, because of
+  `timeout` or because the client left, it goes on and keeps its place in the worker until
+  it returns. With `abandonTimeout: 30s` a worker still at such a call 30 seconds later is
+  replaced: it takes no new call, finishes those that are still waited for, and its
+  process is started again, which runs `init_context` again. It cannot be used with
+  `restart: never`, nor with a worker at an `address`. The metric `dh.workload.abandoned`
+  says how often calls are given up.
 - The worker package, `dhserverless`, uses only the standard library: nothing is
   installed for it.
 
@@ -777,7 +786,9 @@ socket. Any other address is refused unless `allowRemote: true`.
 **Readiness.** The interfaces open their ports when the server has passed its checks,
 so a client is refused a connection, and is never left waiting on a model that is still
 loading. Without `readiness`, the check is the one of the protocol: a connection for
-`http`, `GET /v2/health/ready` (or the gRPC `ServerReady`) for `openinference`. With
+`http` and `websocket`, `GET /v1/models` for `openai`, `GET /v2/health/ready` (or the gRPC
+`ServerReady`) for `openinference`, a gRPC connection for `extproc`. An engine that has no
+`/v1/models` needs `httpGet` with a route of its own, or `tcp: true`. With
 `models`, `openai` asks `GET /v1/models` and wants every name listed, and
 `openinference` asks the readiness of each model. `grpc: true` asks over gRPC what is
 asked over HTTP by default, and `tcp: true` asks for a connection only. The warm-up
@@ -975,8 +986,13 @@ interfaces:
   the interfaces).
 - **Telemetry**: OpenTelemetry, configured only through the standard `OTEL_*` variables,
   and off when no exporter is configured. One server span for each call, with the trace
-  context of the client honoured and passed on to the function; metrics for durations,
-  rejections and dropped media frames. `metrics.prometheus: true` adds a scrape endpoint,
+  context of the client honoured and passed on to the function; metrics for the durations
+  of HTTP and gRPC calls, rejections, dropped media frames, and the life of the workload:
+  whether it is ready, how long each readiness gate took, restarts, calls given up. The
+  requests of `http` are named by their method, since any path may come, and by the
+  template of `routes` they match, as in `GET /items/{id}`. Templates have the syntax of
+  Go's `net/http`: `{path...}` for the rest of a path, `/{$}` for the root alone. They
+  route nothing. `metrics.prometheus: true` adds a scrape endpoint,
   `GET /metrics`, on the health port.
 - **Content capture**, off by default: `OTEL_TRACING_CONTENT=true` puts the beginning
   of the body of each request and of each answer on the span of its call, as
@@ -994,6 +1010,9 @@ interfaces:
   one request, 4 MiB by default over gRPC, and the whole batch is then lost.
 - **Logs**: JSON lines on standard output, from the gateway and from `context.logger`,
   with `trace_id` and `span_id` where there is a trace.
+- **Memory**: the gateway asks its own runtime to stay within half of the memory limit of
+  its container, or nine tenths when the workload is in another container. It is a soft
+  limit, for the gateway alone; set `GOMEMLIMIT` for another value.
 - **Stop**: on SIGTERM the gateway stops accepting work, lets the calls in flight finish
   within `drainTimeout`, stops the workers and exits.
 

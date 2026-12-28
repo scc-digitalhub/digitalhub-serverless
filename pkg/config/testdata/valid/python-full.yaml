@@ -12,10 +12,11 @@ workload:
   timeout: 1m30s
   initTimeout: 5m
   stallTimeout: 2m
+  abandonTimeout: 30s
   restart: always
   prepare: {command: ["/bin/bash", "prepare.sh"], timeout: 10m}
 interfaces:
-  - {kind: http, name: api, port: 8080, maxBodySize: 16Mi}
+  - {kind: http, name: api, port: 8080, maxBodySize: 16Mi, routes: ["/items/{id}", "/files/{path...}", "/{$}"]}
 health: {address: ":8082"}
 metrics: {prometheus: true}
 log: {level: debug, accessLog: true}

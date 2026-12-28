@@ -19,12 +19,14 @@ import (
 	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/serving"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 	pb "github.com/scc-digitalhub/digitalhub-serverless/pkg/proto/inference/v2"
 )
@@ -48,7 +50,7 @@ type translator struct {
 	converter     *grpcInferenceServer
 }
 
-func newTranslator(configuration *Configuration, upstream core.HTTPUpstream, calls pipeline.Pipeline, logger *slog.Logger) *grpc.Server {
+func newTranslator(configuration *Configuration, upstream core.HTTPUpstream, calls pipeline.Pipeline, meters metric.MeterProvider, logger *slog.Logger) (*grpc.Server, error) {
 	t := &translator{
 		configuration: configuration, upstream: upstream, pipeline: calls, logger: logger,
 		client: &http.Client{
@@ -57,9 +59,13 @@ func newTranslator(configuration *Configuration, upstream core.HTTPUpstream, cal
 		},
 		converter: &grpcInferenceServer{trigger: &openInference{configuration: configuration, logger: logger}},
 	}
-	server := grpc.NewServer(grpc.MaxRecvMsgSize(512 * 1024 * 1024))
+	options, err := serving.GRPCMetrics(meters)
+	if err != nil {
+		return nil, err
+	}
+	server := grpc.NewServer(append(options, grpc.MaxRecvMsgSize(512*1024*1024))...)
 	pb.RegisterGRPCInferenceServiceServer(server, t)
-	return server
+	return server, nil
 }
 
 // modelPath is the REST path of a model, with its version when one is named.

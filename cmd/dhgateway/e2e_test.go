@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -532,7 +533,8 @@ func TestTelemetryExport(t *testing.T) {
 	}
 	scraped, _ := io.ReadAll(response.Body)
 	response.Body.Close()
-	for _, metric := range []string{"http_server_request_duration_seconds", "dh_gateway_upstream_duration_seconds", "dh_gateway_wait_duration_seconds"} {
+	for _, metric := range []string{"http_server_request_duration_seconds", "dh_gateway_upstream_duration_seconds", "dh_gateway_wait_duration_seconds",
+		"dh_workload_ready", "dh_workload_restarts", "dh_workload_abandoned", "dh_workload_startup_duration_seconds"} {
 		if !strings.Contains(string(scraped), metric) {
 			t.Errorf("Expected %s in the scrape:\n%.600s", metric, scraped)
 		}
@@ -618,5 +620,53 @@ func TestPrometheusEndpointFromTheEnvironment(t *testing.T) {
 	response.Body.Close()
 	if response.StatusCode != http.StatusOK || !strings.Contains(string(scraped), "http_server_request_duration_seconds") {
 		t.Errorf("Expected the scrape endpoint, got %d: %.200s", response.StatusCode, scraped)
+	}
+}
+
+// TestARequestIsNamedByItsRouteInTheMetrics is the route templates of the
+// http interface, in front of a function.
+func TestARequestIsNamedByItsRouteInTheMetrics(t *testing.T) {
+	g := start(t, strings.Replace(serviceConfig, "kind: http,", `kind: http, routes: ["/echo/{id}"],`, 1)+"metrics: {prometheus: true}\n")
+	g.waitReady()
+	g.get("/echo/7")
+	g.get("/other/8")
+	response, err := http.Get(g.Health + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scraped, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	if !strings.Contains(string(scraped), `http_route="/echo/{id}"`) || strings.Contains(string(scraped), "/other/8") {
+		t.Errorf("Expected the route and no path in the scrape:\n%.1500s", scraped)
+	}
+}
+
+// TestAWorkerThatKeepsAnAbandonedCallIsReplaced is the caller that gave up
+// on a plain handler, with abandonTimeout: the function is served again long
+// before the handler returns.
+func TestAWorkerThatKeepsAnAbandonedCallIsReplaced(t *testing.T) {
+	g := start(t, strings.Replace(serviceConfig, "workers: 1", "workers: 1, queueTimeout: 20s, abandonTimeout: 300ms", 1)+"metrics: {prometheus: true}\n")
+	g.waitReady()
+	impatient := &http.Client{Timeout: 200 * time.Millisecond}
+	if response, err := impatient.Get(g.URL + "/slow?seconds=60"); err == nil {
+		response.Body.Close()
+		t.Fatal("Expected the client to give up on the slow call")
+	}
+	if code, _, _ := g.get("/"); code != 200 {
+		t.Errorf("The next call is answered %d", code)
+	}
+	response, err := http.Get(g.Health + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scraped, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	for _, name := range []string{"dh_workload_restarts", "dh_workload_abandoned"} {
+		if !regexp.MustCompile(name + `[a-z_]*\{[^}]*dh_workload_kind="python"[^}]*\} 1\n`).Match(scraped) {
+			t.Errorf("Expected one of %s in the scrape:\n%s", name, scraped)
+		}
+	}
+	if !strings.Contains(g.log.String(), "a worker is replaced: it still handles a call that was given up") {
+		t.Error("The log does not say why the worker was replaced")
 	}
 }

@@ -63,7 +63,7 @@ Against an inference of tens of milliseconds to seconds, none of it shows.
 | `teiserve` (`+serve`) | Text Embeddings Inference, HTTP on 3000 | `openai` | `httpGet: /health` | Good. `/v1/embeddings` is read for its model and its usage; the engine's own `/embed`, `/rerank` and `/predict` are relayed with route-level telemetry. No `models:` unless the engine is seen to list them |
 | `ollamaserve` (`+serve`) | Ollama on 11434, started by a script of Core's that pulls the model and gives it an alias | `openai` | `models: [<alias>:latest]`, and a warm-up request | Good, with two things for Core to settle: the script names the server's port, and the engine lists a model by name and tag (section 4). The engine's own `/api/*` is relayed with route-level telemetry |
 | `sklearnserve`, `mlflowserve` (`+serve`) | MLServer, Open Inference Protocol v2, REST on 8080 and gRPC on 8081 | `openinference` in front of a server | the protocol's own (`/v2/health/ready`), and `models: [<model_name>]` | Good. Validated against a real MLServer, REST and gRPC, with Triton's clients |
-| `container` (`+serve`) | anything that listens | `http`; `websocket` or `extproc` when the container is one | a connection, or `httpGet` when the run names a path | Good, as an option of the run: Core cannot know what the container speaks |
+| `container` (`+serve`) | anything that listens | `http`; `websocket` or `extproc` when the container is one | a connection (a gRPC one for `extproc`), or `httpGet` when the run names a path | Good, as an option of the run: Core cannot know what the container speaks |
 | `container` (`+deploy`) | a process without a Service | – | – | Nothing to put a gateway in front of |
 | `container` (`+job`) | a process that runs to completion | `job` with a `command` workload | – | Possible, small gain: the exit code and a timeout Core has already. Not proposed now |
 | `servicegraph` (`+serve`) | a service graph, HTTP on 8080, with a command Core writes | `http` | a connection | Possible, as a container with a known command is. Not looked at further |
@@ -211,9 +211,10 @@ interfaces:
 For SGLang, Core also sets `SGLANG_HOST_IP` and `SGLANG_PORT` in the environment, which
 change with the arguments.
 
-With an `openai` interface and no check named, the gateway asks only for a connection:
-`httpGet: /health` is what holds a run back until the engine says it is up. `models:`
-adds `GET /v1/models`, and fits an engine that answers it.
+With an `openai` interface and no check named, the gateway asks for `GET /v1/models`, and
+a run whose engine does not answer it never becomes ready: Core names `httpGet: /health`
+for every engine that has the route. `models:` asks for `GET /v1/models` as well, and
+wants the names listed.
 
 **Ollama (T1).** Core starts it with a script of its own, which starts the server,
 waits for it, pulls the model, gives it the name of the run and then waits on the

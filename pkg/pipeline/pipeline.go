@@ -12,6 +12,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
 )
@@ -25,6 +26,9 @@ type Call struct {
 	// Operation is the route or RPC name. It names the span and labels the
 	// metrics, so it must have low cardinality: a route template, not a path.
 	Operation string
+	// SpanKind is the kind of the span: that of a server when it is not
+	// set, and of a consumer for an item that the gateway took itself.
+	SpanKind trace.SpanKind
 	// Attributes are added to the span of the call.
 	Attributes []attribute.KeyValue
 	// StatusAttribute names the span attribute that receives the status of

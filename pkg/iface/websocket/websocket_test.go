@@ -190,7 +190,7 @@ func TestAnswersGoToTheClientThatSentTheMessage(t *testing.T) {
 	if ev.Fields["connection"] == "" || ev.Fields["connection"] == events[1].Fields["connection"] {
 		t.Errorf("Connections: %v and %v", ev.Fields, events[1].Fields)
 	}
-	if call := recorder.Calls()[0]; call.Interface != "websocket" || call.Name != "chat" || call.Operation != "message" {
+	if call := recorder.Calls()[0]; call.Interface != "websocket" || call.Name != "chat" || call.Operation != "process chat" {
 		t.Errorf("Unexpected call: %+v", call)
 	}
 }

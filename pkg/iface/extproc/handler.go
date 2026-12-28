@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
@@ -37,6 +38,8 @@ type Options struct {
 	Configuration *Configuration
 	Pipeline      pipeline.Pipeline
 	Logger        *slog.Logger
+	// MeterProvider defaults to the global one.
+	MeterProvider metric.MeterProvider
 }
 
 // Interface is an extproc interface: the gRPC server and the handler that
@@ -79,6 +82,7 @@ func New(opts Options) (*Interface, error) {
 	}
 
 	serverOptions := DefaultServerOptions()
+	serverOptions.MeterProvider = opts.MeterProvider
 	if opts.Configuration.GracefulShutdownTimeout != 0 {
 		serverOptions.GracefulShutdownTimeout = opts.Configuration.GracefulShutdownTimeout
 	}

@@ -360,7 +360,7 @@ func (g *Gateway) Stream(ctx context.Context, call Call, fn func(ctx context.Con
 	return err
 }
 
-// start opens the server span of a call, as a child of the trace the client
+// start opens the span of a call, as a child of the trace the client
 // sent, and writes the context of that span to the carrier.
 func (g *Gateway) start(ctx context.Context, call Call) (context.Context, trace.Span) {
 	if call.Carrier != nil {
@@ -370,7 +370,11 @@ func (g *Gateway) start(ctx context.Context, call Call) (context.Context, trace.
 		attribute.String("dh.interface", call.Interface),
 		attribute.String("dh.interface.name", call.Name),
 	}, call.Attributes...)
-	ctx, span := g.tracer.Start(ctx, call.Operation, trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attributes...))
+	kind := call.SpanKind
+	if kind == trace.SpanKindUnspecified {
+		kind = trace.SpanKindServer
+	}
+	ctx, span := g.tracer.Start(ctx, call.Operation, trace.WithSpanKind(kind), trace.WithAttributes(attributes...))
 	if call.Carrier != nil {
 		propagator.Inject(ctx, call.Carrier)
 	}

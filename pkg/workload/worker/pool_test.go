@@ -743,3 +743,91 @@ func TestAForkedWorkerHasTheStopGraceForWhatItRunsAtExit(t *testing.T) {
 		}
 	}
 }
+
+// giveUpOn sends a call and leaves it after a moment.
+func giveUpOn(t *testing.T, pool *Pool, ev *core.Event) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := pool.Invoke(ctx, ev); !errors.Is(err, core.ErrTimeout) {
+		t.Fatalf("Expected a timeout, got %v", err)
+	}
+}
+
+func TestAWorkerThatKeepsAnAbandonedCallIsReplaced(t *testing.T) {
+	var restarts, abandoned atomic.Int32
+	pool := startPool(t, "sample:handler", func(o *Options) {
+		o.AbandonTimeout = 300 * time.Millisecond
+		o.OnRestart = func() { restarts.Add(1) }
+		o.OnAbandoned = func() { abandoned.Add(1) }
+	})
+	before := pool.Pids()
+	// one that ends in time costs nothing
+	giveUpOn(t, pool, sleepEvent(0.35))
+	if response := invoke(t, pool, event("/")); response.StatusCode != 200 {
+		t.Fatalf("Unexpected status %d", response.StatusCode)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if after := pool.Pids(); after[0] != before[0] || restarts.Load() != 0 || abandoned.Load() != 1 {
+		t.Fatalf("The worker answered in time: had %v, have %v, %d restarts, %d abandoned", before, after, restarts.Load(), abandoned.Load())
+	}
+	giveUpOn(t, pool, sleepEvent(60))
+	begin := time.Now()
+	if response := invoke(t, pool, event("/")); response.StatusCode != 200 {
+		t.Errorf("Unexpected status %d", response.StatusCode)
+	}
+	if waited := time.Since(begin); waited > 20*time.Second {
+		t.Errorf("The next call waited %s", waited)
+	}
+	if after := pool.Pids(); len(after) != 1 || after[0] == before[0] || restarts.Load() != 1 || abandoned.Load() != 2 {
+		t.Errorf("Had %v, have %v, %d restarts, %d abandoned", before, after, restarts.Load(), abandoned.Load())
+	}
+}
+
+func TestAWorkerIsReplacedOnceTheOtherCallsAreAnswered(t *testing.T) {
+	var restarts atomic.Int32
+	pool := startPool(t, "sample:handler", func(o *Options) {
+		o.MaxFrameSize = -2 // two at a time
+		o.AbandonTimeout = 200 * time.Millisecond
+		o.OnRestart = func() { restarts.Add(1) }
+	})
+	answered := make(chan error, 1)
+	go func() {
+		response, err := pool.Invoke(context.Background(), sleepEvent(1.5))
+		if err == nil && response.StatusCode != 200 {
+			err = fmt.Errorf("status %d", response.StatusCode)
+		}
+		answered <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	giveUpOn(t, pool, sleepEvent(60))
+	time.Sleep(400 * time.Millisecond)
+	// the worker is to be replaced: it is given nothing new, and what it
+	// still does is not cut
+	ctx := core.WithQueueDeadline(context.Background(), time.Now())
+	if _, err := pool.Invoke(ctx, event("/")); !errors.Is(err, core.ErrBusy) {
+		t.Errorf("Expected busy while the worker is replaced, got %v", err)
+	}
+	if restarts.Load() != 0 {
+		t.Error("The worker was replaced while a call was waited for")
+	}
+	if err := <-answered; err != nil {
+		t.Errorf("The other call was cut: %v", err)
+	}
+	if response := invoke(t, pool, event("/")); response.StatusCode != 200 || restarts.Load() != 1 {
+		t.Errorf("After the replacement: %d, %d restarts", response.StatusCode, restarts.Load())
+	}
+}
+
+func TestTheSocketOfThePreloaderIsPrivate(t *testing.T) {
+	pool := startPool(t, "sample:handler", func(o *Options) {
+		o.Preload = PythonPreloadCommand(o.Env, "sample:handler", 1)
+	})
+	info, err := os.Stat(pool.preloadedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Errorf("The socket has mode %o", mode)
+	}
+}

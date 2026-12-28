@@ -45,6 +45,9 @@ type Gates struct {
 	started  bool // all gates passed at least once
 	draining bool
 	dead     string // why the gateway is not live, empty when it is
+	// firstPass is told how long each gate was pending, the first time it
+	// passes
+	firstPass func(gate string, took time.Duration)
 }
 
 type gate struct {
@@ -53,6 +56,7 @@ type gate struct {
 	detail string
 	since  time.Time     // when the gate entered its state
 	took   time.Duration // how long it was pending before it passed
+	passed bool          // it has passed once
 }
 
 // GateStatus is a gate as the health endpoint reports it.
@@ -86,7 +90,11 @@ func NewGates(logger *slog.Logger) *Gates {
 // detail only is not.
 func (g *Gates) Set(name string, state GateState, detail string) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	tell := func() {}
+	defer func() {
+		g.mu.Unlock()
+		tell() // not under the lock, which the metrics take to read the gates
+	}()
 	for _, current := range g.gates {
 		if current.name != name {
 			continue
@@ -100,6 +108,12 @@ func (g *Gates) Set(name string, state GateState, detail string) {
 		previous := current.state
 		if state == GatePassed && previous == GatePending {
 			current.took = elapsed
+			if told := g.firstPass; told != nil && !current.passed {
+				tell = func() { told(name, elapsed) }
+			}
+		}
+		if state == GatePassed {
+			current.passed = true
 		}
 		current.state, current.detail, current.since = state, detail, now
 		if g.logger != nil {
@@ -117,6 +131,14 @@ func (g *Gates) Set(name string, state GateState, detail string) {
 		}
 		return
 	}
+}
+
+// onFirstPass sets what is told how long each gate was pending, the first
+// time it passes.
+func (g *Gates) onFirstPass(told func(gate string, took time.Duration)) {
+	g.mu.Lock()
+	g.firstPass = told
+	g.mu.Unlock()
 }
 
 func (g *Gates) allPassed() bool {

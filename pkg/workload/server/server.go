@@ -57,6 +57,7 @@ const (
 	ProtocolHTTP          = "http"
 	ProtocolOpenAI        = "openai"
 	ProtocolOpenInference = "openinference"
+	ProtocolExtProc       = "extproc"
 )
 
 // Defaults of the readiness checks.
@@ -83,7 +84,8 @@ const loopGrace = 2 * time.Second
 type Readiness struct {
 	// HTTPGet is a path that must answer 2xx.
 	HTTPGet string
-	// GRPC asks over gRPC what the protocol asks over HTTP by default.
+	// GRPC asks over gRPC what the protocol asks over HTTP by default; for a
+	// protocol that defines no check, that the gRPC connection is there.
 	GRPC bool
 	// TCP asks only for a connection, in place of the check of the protocol.
 	TCP bool
@@ -133,6 +135,8 @@ type Options struct {
 	// OnExit is called when a managed server that was ready exited and is
 	// not restarted.
 	OnExit func(exitCode int)
+	// OnRestart is called each time a managed server is started again.
+	OnRestart func()
 	// OnRestartsExhausted is called when a managed server did not come back
 	// to ready maxFailedRestarts times in a row.
 	OnRestartsExhausted func()
@@ -453,6 +457,7 @@ func (s *Server) run() {
 	defer close(s.finished)
 	var (
 		restarts  supervisor.Backoff
+		launched  bool // the server was started once
 		everReady bool
 		// until when the server has to be ready for the first time; zero
 		// for no bound
@@ -500,6 +505,10 @@ func (s *Server) run() {
 				s.mu.Lock()
 				s.process = process
 				s.mu.Unlock()
+				if launched && s.opts.OnRestart != nil {
+					s.opts.OnRestart()
+				}
+				launched = true
 				s.gate(GateStarted, Passed, fmt.Sprintf("pid %d", process.Pid()))
 			}
 		}

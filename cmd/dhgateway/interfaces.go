@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/config"
@@ -20,6 +21,7 @@ import (
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/openinference"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/relay"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/rtsp"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/serving"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/websocket"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/workload/server"
@@ -181,7 +183,7 @@ var interfaceKinds = []interfaceKind{
 	{
 		name:   config.InterfaceHTTP,
 		serves: func(can abilities) bool { return can.events || can.relays },
-		check:  checkEvents,
+		check:  checkRequests,
 		start:  startHTTP,
 	},
 	{
@@ -203,10 +205,11 @@ var interfaceKinds = []interfaceKind{
 		readiness: server.ProtocolOpenAI,
 	},
 	{
-		name:   config.InterfaceExtProc,
-		serves: func(can abilities) bool { return can.events || can.relays },
-		check:  checkExtProc,
-		start:  startExtProc,
+		name:      config.InterfaceExtProc,
+		serves:    func(can abilities) bool { return can.events || can.relays },
+		check:     checkExtProc,
+		start:     startExtProc,
+		readiness: server.ProtocolExtProc,
 	},
 	{
 		name:   config.InterfaceWebSocket,
@@ -356,8 +359,8 @@ func checkHTTP(iface config.Interface, can abilities) error {
 	return nil
 }
 
-// checkEvents is the check of the http kind: that of checkHTTP, and the
-// bounds of a body that becomes an event. A body that is relayed has none.
+// checkEvents is the check of what the http kind makes events of: that of
+// checkHTTP, and the bounds of a body that becomes an event. A body that is relayed has none.
 func checkEvents(iface config.Interface, can abilities) error {
 	if !can.events {
 		return checkHTTP(iface, can)
@@ -377,6 +380,21 @@ func checkEvents(iface config.Interface, can abilities) error {
 	return nil
 }
 
+// checkRequests is the check of the http kind: that of checkEvents, and that
+// its route templates can be used.
+func checkRequests(iface config.Interface, can abilities) error {
+	var attributes config.HTTPInterface
+	if err := iface.Decode(&attributes); err != nil {
+		return err
+	}
+	_, err := serving.NewRoutes(attributes.Routes)
+	var unusable *serving.RouteError
+	if errors.As(err, &unusable) {
+		return &attributeError{fmt.Sprintf("routes/%d", unusable.Index), err}
+	}
+	return checkEvents(iface, can)
+}
+
 func startHTTP(iface config.Interface, with backing) (service, string, error) {
 	var attributes config.HTTPInterface
 	if err := iface.Decode(&attributes); err != nil {
@@ -386,6 +404,10 @@ func startHTTP(iface config.Interface, with backing) (service, string, error) {
 		attributes.Port = config.DefaultHTTPPort
 	}
 	address := fmt.Sprintf(":%d", attributes.Port)
+	routes, err := serving.NewRoutes(attributes.Routes)
+	if err != nil {
+		return nil, "", invalid(err)
+	}
 	if with.can.relays {
 		// a server workload: requests are relayed, and a body is bounded
 		// only when the configuration says so
@@ -396,6 +418,7 @@ func startHTTP(iface config.Interface, with backing) (service, string, error) {
 		return listening(relay.NewHTTP(relay.HTTPOptions{
 			Kind: httpiface.Kind, Name: iface.Name, Address: address,
 			Upstream: with.http, Pipeline: with.pipeline, MaxBodySize: limit, Logger: with.logger,
+			Describe: func(request *http.Request) relay.Exchange { return relay.Exchange{Route: routes.Match(request)} },
 		}))
 	}
 	maxBodySize := int64(config.DefaultMaxBodySize)
@@ -403,7 +426,7 @@ func startHTTP(iface config.Interface, with backing) (service, string, error) {
 		maxBodySize = int64(*attributes.MaxBodySize)
 	}
 	return listening(httpiface.New(httpiface.Options{
-		Name: iface.Name, Address: address, MaxBodySize: maxBodySize,
+		Name: iface.Name, Address: address, MaxBodySize: maxBodySize, Routes: routes,
 		Pipeline: with.pipeline, Logger: with.logger,
 	}))
 }

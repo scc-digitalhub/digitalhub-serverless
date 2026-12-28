@@ -148,6 +148,8 @@ func runGateway(path string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
+	limitMemory(cfg, logger)
+
 	gates := obs.NewGates(logger)
 	health := obs.NewHealthServer(gates)
 	telemetry, err := obs.SetupTelemetry(ctx, obs.TelemetryOptions{ServiceName: cfg.Name, Prometheus: cfg.Metrics.Prometheus})
@@ -157,6 +159,11 @@ func runGateway(path string) int {
 		telemetry = &obs.Telemetry{}
 	}
 	defer telemetry.Shutdown(2 * time.Second) // nolint: errcheck
+	metrics, err := obs.NewWorkloadMetrics(cfg.Workload.Kind, gates, nil)
+	if err != nil {
+		logger.Error("the gateway could not start", "error", err.Error())
+		return 1
+	}
 	if telemetry.MetricsHandler != nil {
 		health.Mux.Handle("GET /metrics", telemetry.MetricsHandler)
 	}
@@ -187,7 +194,7 @@ func runGateway(path string) int {
 	if cfg.IsJob() {
 		return runJob(ctx, cfg, env, gates, logger)
 	}
-	return runService(ctx, cfg, env, gates, logger, contentCapture(telemetry, logger))
+	return runService(ctx, cfg, env, gates, metrics, logger, contentCapture(telemetry, logger))
 }
 
 // Variables that put the bodies of calls on their spans.
@@ -277,11 +284,11 @@ func runJob(ctx context.Context, cfg *config.Config, env []string, gates *obs.Ga
 	return job.Run(ctx, opts)
 }
 
-func runService(ctx context.Context, cfg *config.Config, env []string, gates *obs.Gates, logger *slog.Logger, captured content) int {
+func runService(ctx context.Context, cfg *config.Config, env []string, gates *obs.Gates, metrics *obs.WorkloadMetrics, logger *slog.Logger, captured content) int {
 	// fatal receives the exit code of the gateway when it cannot go on
 	fatal := make(chan int, 1)
 	// each way of starting a workload says where it is through this
-	report := reporter{ctx: ctx, gates: gates, fatal: fatal}
+	report := reporter{ctx: ctx, gates: gates, metrics: metrics, fatal: fatal}
 	gates.Set(obs.GateStarted, obs.GatePending, "")
 	gates.Set(obs.GateInitialized, obs.GatePending, "")
 	gates.Set(obs.GateWarm, obs.GateSkipped, "")

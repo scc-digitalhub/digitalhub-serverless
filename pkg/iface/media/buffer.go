@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
@@ -29,11 +30,11 @@ const DefaultRetryInterval = 250 * time.Millisecond
 // Options configure a Buffer.
 type Options struct {
 	// Interface is the kind of the interface, Name its name in the
-	// configuration and Operation what one item is called: "frame", "window",
+	// configuration and Item what one item is called: "frame", "window",
 	// "message". They label the calls, the logs and the metrics.
 	Interface string
 	Name      string
-	Operation string
+	Item      string
 	// Attributes are added to the span of each call.
 	Attributes []attribute.KeyValue
 	Pipeline   pipeline.Pipeline
@@ -100,8 +101,8 @@ func NewBuffer(opts Options) (*Buffer, error) {
 	if opts.RetryInterval <= 0 {
 		opts.RetryInterval = DefaultRetryInterval
 	}
-	if opts.Operation == "" {
-		opts.Operation = "item"
+	if opts.Item == "" {
+		opts.Item = "item"
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
@@ -212,17 +213,35 @@ func (b *Buffer) putBack(ev *core.Event) bool {
 	return true
 }
 
+// call describes the processing of one item, with the messaging conventions
+// of OpenTelemetry: the source is the messaging system, of the kind of the
+// interface, its destination has the name of the interface, and the workload
+// processes a message of it.
+func (b *Buffer) call(ev *core.Event) pipeline.Call {
+	attributes := []attribute.KeyValue{
+		attribute.String("messaging.system", b.opts.Interface),
+		attribute.String("messaging.operation.name", "process"),
+		attribute.String("messaging.operation.type", "process"),
+		attribute.String("messaging.destination.name", b.opts.Name),
+		attribute.String("messaging.message.id", ev.ID),
+		attribute.Int("messaging.message.body.size", len(ev.Body)),
+		attribute.String("dh.media.item", b.opts.Item),
+	}
+	return pipeline.Call{
+		Interface: b.opts.Interface, Name: b.opts.Name,
+		Operation: "process " + b.opts.Name, SpanKind: trace.SpanKindConsumer,
+		Attributes: append(attributes, b.opts.Attributes...),
+	}
+}
+
 func (b *Buffer) lane() {
 	defer b.wg.Done()
-	call := pipeline.Call{
-		Interface: b.opts.Interface, Name: b.opts.Name, Operation: b.opts.Operation, Attributes: b.opts.Attributes,
-	}
 	for {
 		ev, sequence, ok := b.take()
 		if !ok {
 			return
 		}
-		response, err := b.opts.Pipeline.TryInvoke(b.ctx, call, ev)
+		response, err := b.opts.Pipeline.TryInvoke(b.ctx, b.call(ev), ev)
 		switch {
 		case errors.Is(err, core.ErrBusy):
 			// the workload is taken by others: the item waits, unless a newer
@@ -241,12 +260,12 @@ func (b *Buffer) lane() {
 		case err != nil:
 			b.finish(sequence, outcome{})
 			if !errors.Is(err, core.ErrShutdown) && b.ctx.Err() == nil {
-				b.failures.log(b.opts.Logger, slog.LevelWarn, "the workload did not process the "+b.opts.Operation,
+				b.failures.log(b.opts.Logger, slog.LevelWarn, "the workload did not process the "+b.opts.Item,
 					"interface", b.opts.Interface, "name", b.opts.Name, "error", err.Error())
 			}
 		case response.StatusCode >= 400:
 			b.finish(sequence, outcome{})
-			b.failures.log(b.opts.Logger, slog.LevelWarn, "the workload answered the "+b.opts.Operation+" with an error",
+			b.failures.log(b.opts.Logger, slog.LevelWarn, "the workload answered the "+b.opts.Item+" with an error",
 				"interface", b.opts.Interface, "name", b.opts.Name, "status", response.StatusCode)
 		default:
 			b.finish(sequence, outcome{ev: ev, response: response})
@@ -274,7 +293,7 @@ func (b *Buffer) finish(sequence uint64, result outcome) {
 			// a media interface has no use for a streamed answer: let it end
 			for range ready.response.Stream {
 			}
-			b.failures.log(b.opts.Logger, slog.LevelWarn, "the workload answered the "+b.opts.Operation+" with a stream, which is ignored",
+			b.failures.log(b.opts.Logger, slog.LevelWarn, "the workload answered the "+b.opts.Item+" with a stream, which is ignored",
 				"interface", b.opts.Interface, "name", b.opts.Name)
 			continue
 		}
@@ -284,7 +303,7 @@ func (b *Buffer) finish(sequence uint64, result outcome) {
 
 func (b *Buffer) countDropped() {
 	b.dropped.Add(context.Background(), 1, b.labels)
-	b.replaced.log(b.opts.Logger, slog.LevelDebug, "the workload is not keeping up: a "+b.opts.Operation+" was replaced by a newer one",
+	b.replaced.log(b.opts.Logger, slog.LevelDebug, "the workload is not keeping up: a "+b.opts.Item+" was replaced by a newer one",
 		"interface", b.opts.Interface, "name", b.opts.Name)
 }
 

@@ -1,5 +1,5 @@
 # An executable that speaks the worker protocol, started by the gateway.
 version: 1
-workload: {kind: worker, command: ["/app/worker", "--model", "/models/m"], workers: 2, restart: always, initTimeout: 2m, stallTimeout: 0s}
+workload: {kind: worker, command: ["/app/worker", "--model", "/models/m"], workers: 2, restart: always, initTimeout: 2m, stallTimeout: 0s, abandonTimeout: 1m}
 interfaces:
   - {kind: http, port: 8080}

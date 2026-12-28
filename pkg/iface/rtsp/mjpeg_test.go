@@ -105,7 +105,7 @@ func TestMJPEGIsGivenAsTheLatestFrameInAnyBuild(t *testing.T) {
 			t.Errorf("Unexpected fields: %v", ev.Fields)
 		}
 	}
-	if call := recorder.Calls()[0]; call.Operation != "frame" {
+	if call := recorder.Calls()[0]; call.Operation != "process gate" {
 		t.Errorf("Unexpected call: %+v", call)
 	}
 	count := len(recorder.Events())

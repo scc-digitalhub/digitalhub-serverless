@@ -64,15 +64,17 @@ type Workload struct {
 	ModelDir   string `json:"modelDir"`
 	NumThreads int    `json:"numThreads"`
 
-	MaxInFlight  *int       `json:"maxInFlight"`
-	QueueTimeout *Duration  `json:"queueTimeout"`
-	Timeout      *Duration  `json:"timeout"`
-	InitTimeout  *Duration  `json:"initTimeout"`
-	StallTimeout *Duration  `json:"stallTimeout"`
-	Readiness    *Readiness `json:"readiness"`
-	Prepare      *Prepare   `json:"prepare"`
-	Restart      string     `json:"restart"`
-	AllowRemote  bool       `json:"allowRemote"`
+	MaxInFlight  *int      `json:"maxInFlight"`
+	QueueTimeout *Duration `json:"queueTimeout"`
+	Timeout      *Duration `json:"timeout"`
+	InitTimeout  *Duration `json:"initTimeout"`
+	StallTimeout *Duration `json:"stallTimeout"`
+	// AbandonTimeout: zero or absent for never
+	AbandonTimeout *Duration  `json:"abandonTimeout"`
+	Readiness      *Readiness `json:"readiness"`
+	Prepare        *Prepare   `json:"prepare"`
+	Restart        string     `json:"restart"`
+	AllowRemote    bool       `json:"allowRemote"`
 }
 
 // Prepare is the command run once before a managed workload starts.
@@ -147,8 +149,9 @@ func (i Interface) Decode(target any) error {
 
 // HTTPInterface holds the attributes of an http interface.
 type HTTPInterface struct {
-	Port        int   `json:"port"`
-	MaxBodySize *Size `json:"maxBodySize"`
+	Port        int      `json:"port"`
+	MaxBodySize *Size    `json:"maxBodySize"`
+	Routes      []string `json:"routes"`
 }
 
 // OpenAIInterface holds the attributes of an openai interface.

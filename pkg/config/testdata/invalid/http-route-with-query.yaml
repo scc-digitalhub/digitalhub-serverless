@@ -1,0 +1,5 @@
+# A route template is a path.
+version: 1
+workload: {kind: python, handler: "m:f"}
+interfaces:
+  - {kind: http, routes: ["/items?id={id}"]}

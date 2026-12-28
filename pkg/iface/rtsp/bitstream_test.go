@@ -222,7 +222,7 @@ func TestH264IsGivenUndecodedFromTheLatestKeyFrame(t *testing.T) {
 			}
 		}
 	}
-	if call := recorder.Calls()[0]; call.Operation != "segment" {
+	if call := recorder.Calls()[0]; call.Operation != "process door" {
 		t.Errorf("Unexpected call: %+v", call)
 	}
 	last := events[len(events)-1].Body

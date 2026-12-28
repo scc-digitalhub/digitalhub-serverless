@@ -323,7 +323,7 @@ func TestFramesBecomeEventsAndAnswersReachTheSink(t *testing.T) {
 		t.Errorf("The fields are not JSON: %v", err)
 	}
 	call := recorder.Calls()[0]
-	if call.Interface != "mjpeg" || call.Name != "gate" || call.Operation != "frame" {
+	if call.Interface != "mjpeg" || call.Name != "gate" || call.Operation != "process gate" {
 		t.Errorf("Unexpected call: %+v", call)
 	}
 	for _, attribute := range call.Attributes {

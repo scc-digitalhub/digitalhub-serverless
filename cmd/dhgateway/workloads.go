@@ -30,9 +30,10 @@ import (
 // the state of its gates, that it exited and is not started again, and that
 // it does not come back.
 type reporter struct {
-	ctx   context.Context
-	gates *obs.Gates
-	fatal chan<- int
+	ctx     context.Context
+	gates   *obs.Gates
+	metrics *obs.WorkloadMetrics
+	fatal   chan<- int
 }
 
 // gate sets a gate of the workload. Once the gateway is stopping nothing is
@@ -77,9 +78,14 @@ func checkWorkload(cfg *config.Config) error {
 			return fmt.Errorf("invalid configuration:\n  at /workload: %v", err)
 		}
 		checked.Close(context.Background()) // nolint: errcheck
+	case config.KindPython:
+		return checkAbandon(workload)
 	case config.KindWorker:
 		if workload.Address == "" {
-			break
+			return checkAbandon(workload)
+		}
+		if workload.AbandonTimeout.Or(0) > 0 {
+			return errors.New("invalid configuration:\n  at /workload/abandonTimeout: it replaces the process of a worker that still handles a call given up; a worker at workload.address is not the gateway's to replace")
 		}
 		// an external worker: one connection, to an address of the pod
 		if err := worker.CheckAddress(workload.Address, workload.AllowRemote); err != nil {
@@ -91,6 +97,15 @@ func checkWorkload(cfg *config.Config) error {
 		if workload.Restart != "" {
 			return errors.New("invalid configuration:\n  at /workload/restart: it says what happens when a process the gateway started exits; a worker at workload.address is not the gateway's to restart: the gateway connects to it again for as long as it takes")
 		}
+	}
+	return nil
+}
+
+// checkAbandon is the check of abandonTimeout for workers the gateway starts:
+// one that is ended to be replaced must be one that is started again.
+func checkAbandon(workload config.Workload) error {
+	if workload.AbandonTimeout.Or(0) > 0 && workload.Restart == "never" {
+		return errors.New("invalid configuration:\n  at /workload/abandonTimeout: it replaces the process of a worker that still handles a call given up, and with restart: never no process is replaced")
 	}
 	return nil
 }
@@ -161,6 +176,7 @@ func startServer(ctx context.Context, cfg *config.Config, env []string, report r
 		report.gate(names[gate], obs.GateState(state), detail)
 	}
 	options.OnExit = report.exited
+	options.OnRestart = report.metrics.Restarted
 	options.OnRestartsExhausted = func() { report.lost("the server does not come back") }
 	workload, err := server.New(options)
 	if err != nil {
@@ -237,9 +253,12 @@ func startWorkers(ctx context.Context, cfg *config.Config, env []string, report 
 		Env:          env,
 		Workers:      workload.Workers,
 		StallTimeout: stall,
-		InitTimeout:  workload.InitTimeout.Or(0),
-		Restart:      workload.Restart != "never",
-		Logger:       logger,
+		// zero, the default, leaves a call that was given up its place
+		// for as long as the function runs
+		AbandonTimeout: workload.AbandonTimeout.Or(0),
+		InitTimeout:    workload.InitTimeout.Or(0),
+		Restart:        workload.Restart != "never",
+		Logger:         logger,
 		OnStarted: func() {
 			if !external {
 				// for an external worker the gate is the connection,
@@ -272,7 +291,9 @@ func startWorkers(ctx context.Context, cfg *config.Config, env []string, report 
 				report.gate(obs.GateInitialized, obs.GateFailed, "no worker is ready; "+state.Detail)
 			}
 		},
-		OnExit: func(_, exitCode int) { report.exited(exitCode) },
+		OnExit:      func(_, exitCode int) { report.exited(exitCode) },
+		OnRestart:   report.metrics.Restarted,
+		OnAbandoned: report.metrics.Abandoned,
 		OnRestartsExhausted: func(workerID int) {
 			report.lost(fmt.Sprintf("worker %d does not come back", workerID))
 		},

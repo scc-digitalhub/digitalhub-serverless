@@ -201,7 +201,7 @@ func TestWhatAnInterfaceAsksOfTheGateway(t *testing.T) {
 		"http":                      {`{"kind": "http"}`, 10 * time.Second, server.ProtocolHTTP},
 		"openai":                    {`{"kind": "openai"}`, 10 * time.Second, server.ProtocolOpenAI},
 		"openinference":             {`{"kind": "openinference"}`, 60 * time.Second, server.ProtocolOpenInference},
-		"extproc":                   {`{"kind": "extproc"}`, 10 * time.Second, server.ProtocolHTTP},
+		"extproc":                   {`{"kind": "extproc"}`, 10 * time.Second, server.ProtocolExtProc},
 		"openinference, then http":  {`{"kind": "openinference"}, {"kind": "http", "port": 8090}`, 60 * time.Second, server.ProtocolOpenInference},
 		"openai and openinference":  {`{"kind": "openai", "port": 8090}, {"kind": "openinference"}`, 60 * time.Second, server.ProtocolOpenInference},
 		"openinference, and openai": {`{"kind": "openinference"}, {"kind": "openai", "port": 8090}`, 60 * time.Second, server.ProtocolOpenInference},
@@ -252,6 +252,46 @@ func TestTheBodyOfAnEventIsBounded(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		case c.want != "" && (err == nil || !strings.Contains(err.Error(), "invalid configuration:\n  at /interfaces/1/maxBodySize: "+c.want)):
 			t.Errorf("%s: the check says %v", name, err)
+		}
+	}
+}
+
+func TestRouteTemplatesAreChecked(t *testing.T) {
+	for routes, want := range map[string]string{
+		`["/items/{id}", "/items/last", "/files/{path...}", "/{$}"]`: "",
+		`["/items", "/items/{id"]`:                                   `at /interfaces/0/routes/1: "/items/{id" is not a route template that can be used`,
+		`["/{a}/x", "/y/{b}"]`:                                       `at /interfaces/0/routes/1: "/y/{b}" is not a route template that can be used`,
+	} {
+		for _, workload := range []string{config.KindPython, config.KindServer} {
+			cfg, err := config.Parse([]byte(`{"version": 1, "workload": `+leastWorkloads[workload]+`, "interfaces": [{"kind": "http", "routes": `+routes+`}]}`), nil)
+			if err != nil {
+				t.Fatalf("%s: %v", routes, err)
+			}
+			err = checkInterfaces(cfg)
+			if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+				t.Errorf("%s in front of %s: the check says %v", routes, workload, err)
+			}
+		}
+	}
+}
+
+func TestAWorkerIsReplacedOnlyWhenItIsStartedAgain(t *testing.T) {
+	for workload, want := range map[string]string{
+		`{"kind": "python", "handler": "m:f", "abandonTimeout": "10s"}`:                      "",
+		`{"kind": "python", "handler": "m:f", "abandonTimeout": "10s", "restart": "always"}`: "",
+		`{"kind": "python", "handler": "m:f", "abandonTimeout": "0s", "restart": "never"}`:   "",
+		`{"kind": "python", "handler": "m:f", "abandonTimeout": "10s", "restart": "never"}`:  "with restart: never no process is replaced",
+		`{"kind": "worker", "command": ["w"], "abandonTimeout": "10s", "restart": "never"}`:  "with restart: never no process is replaced",
+		`{"kind": "worker", "address": "unix:///run/w.sock", "abandonTimeout": "10s"}`:       "is not the gateway's to replace",
+		`{"kind": "worker", "address": "unix:///run/w.sock", "abandonTimeout": "0s"}`:        "",
+	} {
+		cfg, err := config.Parse([]byte(`{"version": 1, "workload": `+workload+`, "interfaces": [{"kind": "http"}]}`), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", workload, err)
+		}
+		err = supported(cfg)
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), "at /workload/abandonTimeout: ") || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: the check says %v", workload, err)
 		}
 	}
 }

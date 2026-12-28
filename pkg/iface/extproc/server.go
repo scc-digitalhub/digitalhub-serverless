@@ -13,15 +13,20 @@ import (
 	"time"
 
 	epb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc"
 	hpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
+
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/serving"
 )
 
 // Supported gRPC service options in the Serve* helpers.
 type ExtProcServerOptions struct {
 	GracefulShutdownTimeout int
 	MaxConcurrentStreams    uint32
+	// MeterProvider defaults to the global one.
+	MeterProvider metric.MeterProvider
 }
 
 // Default gRPC service options in the Serve* helpers.
@@ -46,7 +51,11 @@ func NewServer(serverOpts ExtProcServerOptions, processor RequestProcessor) (*Se
 	if processor == nil {
 		return nil, errors.New("cannot process request streams without a processor")
 	}
-	server := grpc.NewServer(grpc.MaxConcurrentStreams(serverOpts.MaxConcurrentStreams))
+	options, err := serving.GRPCMetrics(serverOpts.MeterProvider)
+	if err != nil {
+		return nil, err
+	}
+	server := grpc.NewServer(append(options, grpc.MaxConcurrentStreams(serverOpts.MaxConcurrentStreams))...)
 	reflection.Register(server)
 	name := processor.GetName()
 	epb.RegisterExternalProcessorServer(server, &GenericExtProcServer{

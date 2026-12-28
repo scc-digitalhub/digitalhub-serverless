@@ -30,12 +30,13 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/serving"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 )
 
 // StatusClientClosed is the status recorded, and never sent, for a request
 // whose client went away before the answer.
-const StatusClientClosed = 499
+const StatusClientClosed = serving.StatusClientClosed
 
 // HTTPOptions configure an HTTP relay.
 type HTTPOptions struct {
@@ -71,7 +72,11 @@ type HTTPOptions struct {
 // its relay.
 type Exchange struct {
 	// Operation names the span and labels the metrics: a route, not a path.
+	// Without it the operation is the method, with Route when there is one.
 	Operation string
+	// Route is the route template of the request, which goes on the span
+	// and in the metrics as http.route; empty when it is not known.
+	Route string
 	// Attributes are added to the span.
 	Attributes []attribute.KeyValue
 	// Before is called before the request is relayed, for an interface
@@ -133,12 +138,9 @@ type HTTP struct {
 	// and are relayed as bytes, which the server no longer waits for
 	upgraded atomic.Int64
 
-	duration     metric.Float64Histogram
-	wsMessages   metric.Int64Counter
-	wsBytes      metric.Int64Counter
-	active       metric.Int64UpDownCounter
-	requestSize  metric.Int64Histogram
-	responseSize metric.Int64Histogram
+	metrics    *serving.HTTPMetrics
+	wsMessages metric.Int64Counter
+	wsBytes    metric.Int64Counter
 }
 
 // NewHTTP returns a relay that is not listening yet.
@@ -160,20 +162,7 @@ func NewHTTP(opts HTTPOptions) (*HTTP, error) {
 	h.closing, h.cut = context.WithCancel(context.Background())
 	meter := opts.MeterProvider.Meter(pipeline.ScopeName)
 	var err error
-	if h.duration, err = meter.Float64Histogram("http.server.request.duration", metric.WithUnit("s"),
-		metric.WithDescription("Duration of HTTP server requests")); err != nil {
-		return nil, err
-	}
-	if h.active, err = meter.Int64UpDownCounter("http.server.active_requests",
-		metric.WithDescription("Number of active HTTP server requests")); err != nil {
-		return nil, err
-	}
-	if h.requestSize, err = meter.Int64Histogram("http.server.request.body.size", metric.WithUnit("By"),
-		metric.WithDescription("Size of HTTP server request bodies")); err != nil {
-		return nil, err
-	}
-	if h.responseSize, err = meter.Int64Histogram("http.server.response.body.size", metric.WithUnit("By"),
-		metric.WithDescription("Size of HTTP server response bodies")); err != nil {
+	if h.metrics, err = serving.NewHTTPMetrics(opts.MeterProvider); err != nil {
 		return nil, err
 	}
 	if opts.ObserveWebSocket {
@@ -502,18 +491,10 @@ func (r *recorder) Write(p []byte) (int, error) {
 func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 func (h *HTTP) serve(w http.ResponseWriter, r *http.Request) {
-	begin := time.Now()
-	method := attribute.String("http.request.method", r.Method)
-	h.active.Add(r.Context(), 1, metric.WithAttributes(method))
-	status, requestBytes, responseBytes, abort := h.relay(w, r, begin)
-	h.active.Add(r.Context(), -1, metric.WithAttributes(method))
-
-	attributes := metric.WithAttributes(method, attribute.Int("http.response.status_code", status))
-	// the client may be gone: its context must not drop the measurement
-	ctx := context.WithoutCancel(r.Context())
-	h.duration.Record(ctx, time.Since(begin).Seconds(), attributes)
-	h.requestSize.Record(ctx, requestBytes, attributes)
-	h.responseSize.Record(ctx, responseBytes, attributes)
+	served := h.metrics.Begin(r)
+	var abort any
+	served.Status, served.RequestBytes, served.ResponseBytes, abort = h.relay(w, r, served)
+	served.End()
 	if abort != nil {
 		// The answer was cut: the connection is too, so that the client
 		// does not take the part it has for the whole. A defect of the
@@ -526,13 +507,15 @@ func (h *HTTP) serve(w http.ResponseWriter, r *http.Request) {
 // relay passes one request through the pipeline to the workload. abort, when
 // not nil, is the panic with which the reverse proxy ended a response it
 // could not finish.
-func (h *HTTP) relay(w http.ResponseWriter, r *http.Request, begin time.Time) (status int, requestBytes, responseBytes int64, abort any) {
+func (h *HTTP) relay(w http.ResponseWriter, r *http.Request, served *serving.Request) (status int, requestBytes, responseBytes int64, abort any) {
+	begin := time.Now()
 	var exchange Exchange
 	if h.opts.Describe != nil {
 		exchange = h.opts.Describe(r)
 	}
+	served.Route = exchange.Route
 	if exchange.Operation == "" {
-		exchange.Operation = r.Method
+		exchange.Operation = serving.Operation(r.Method, exchange.Route)
 	}
 	// A workload may answer while it still reads the request, as a server
 	// that echoes or transcodes a stream does. Over HTTP/1.1 the server of
@@ -567,15 +550,19 @@ func (h *HTTP) relay(w http.ResponseWriter, r *http.Request, begin time.Time) (s
 		r.Body = &observedBody{ReadCloser: body, observer: exchange.RequestObserver, count: &received, overLimit: &current.overLimit}
 	}
 
+	attributes := []attribute.KeyValue{
+		attribute.String("http.request.method", r.Method),
+		// the path and nothing after it: a query may carry a secret
+		attribute.String("url.path", r.URL.Path),
+	}
+	if exchange.Route != "" {
+		attributes = append(attributes, attribute.String(serving.AttrRoute, exchange.Route))
+	}
 	call := pipeline.Call{
 		Interface: h.opts.Kind, Name: h.opts.Name,
 		Operation:       exchange.Operation,
 		StatusAttribute: "http.response.status_code",
-		Attributes: append([]attribute.KeyValue{
-			attribute.String("http.request.method", r.Method),
-			// the path and nothing after it: a query may carry a secret
-			attribute.String("url.path", r.URL.Path),
-		}, exchange.Attributes...),
+		Attributes:      append(attributes, exchange.Attributes...),
 		// the pipeline writes the context of its span here, and the request
 		// carries it to the workload
 		Carrier:          propagation.HeaderCarrier(r.Header),

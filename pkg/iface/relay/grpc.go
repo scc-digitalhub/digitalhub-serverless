@@ -17,6 +17,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -29,6 +30,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/serving"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 )
 
@@ -57,6 +59,8 @@ type GRPCOptions struct {
 	// client; zero leaves the default of gRPC.
 	MaxConcurrentStreams uint32
 	Logger               *slog.Logger
+	// MeterProvider defaults to the global one.
+	MeterProvider metric.MeterProvider
 }
 
 // GRPCCall is what an interface wants of one call.
@@ -124,13 +128,17 @@ func NewGRPC(opts GRPCOptions) (*GRPC, error) {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
 	g := &GRPC{opts: opts}
-	options := []grpc.ServerOption{
+	options, err := serving.GRPCMetrics(opts.MeterProvider)
+	if err != nil {
+		return nil, err
+	}
+	options = append(options,
 		grpc.UnknownServiceHandler(g.handle),
 		grpc.ForceServerCodecV2(frameCodec{}),
 		// the limits on the size of a message are the workload's to set
 		grpc.MaxRecvMsgSize(math.MaxInt32),
 		grpc.MaxSendMsgSize(math.MaxInt32),
-	}
+	)
 	if opts.MaxConcurrentStreams > 0 {
 		options = append(options, grpc.MaxConcurrentStreams(opts.MaxConcurrentStreams))
 	}

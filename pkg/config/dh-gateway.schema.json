@@ -338,7 +338,7 @@
     },
     "readiness": {
       "type": "object",
-      "description": "Checks of a server, which decide the workload.initialized and workload.warm gates. Other workloads say themselves when they are ready.",
+      "description": "Checks of a server, which decide the workload.initialized and workload.warm gates. Without httpGet and tcp the check is that of the interface: GET /v1/models for openai, the readiness of the protocol for openinference, a gRPC connection for extproc, a connection for the others. Other workloads say themselves when they are ready.",
       "properties": {
         "httpGet": {
           "type": "string",
@@ -347,11 +347,11 @@
         },
         "grpc": {
           "type": "boolean",
-          "description": "Use the gRPC readiness of the protocol."
+          "description": "Ask over gRPC: the readiness of the protocol for openinference, that the gRPC connection is there for the others. Needs workload.grpc; not with openai."
         },
         "tcp": {
           "type": "boolean",
-          "description": "A TCP connection must succeed."
+          "description": "Ask for a connection only, in place of the check of the interface."
         },
         "models": {
           "type": "array",
@@ -360,7 +360,7 @@
             "minLength": 1
           },
           "minItems": 1,
-          "description": "Model names the workload must list."
+          "description": "Models the server must list (openai) or say are ready (openinference)."
         },
         "warmup": {
           "type": "object",
@@ -586,6 +586,10 @@
           "$ref": "#/$defs/duration",
           "description": "How long a worker may take nothing of what the gateway writes to it before it is taken for frozen and given up: restarted, or connected to again. A worker that runs blocking code where it should read, as an async function that blocks its loop does, reads nothing for as long as that code runs. 0 means never. Default 20s."
         },
+        "abandonTimeout": {
+          "$ref": "#/$defs/duration",
+          "description": "How long a worker may go on with a call that nobody waits for any more, because it timed out or its client left. The worker then takes no new call, ends those that are still waited for, and its process is started again. 0 means never: the call keeps its place until the function returns. Default 0. Not with restart: never."
+        },
         "prepare": {
           "$ref": "#/$defs/prepare"
         },
@@ -652,6 +656,10 @@
         "stallTimeout": {
           "$ref": "#/$defs/duration",
           "description": "How long a worker may take nothing of what the gateway writes to it before it is taken for frozen and given up: restarted, or connected to again. A worker that runs blocking code where it should read, as an async function that blocks its loop does, reads nothing for as long as that code runs. 0 means never. Default 20s."
+        },
+        "abandonTimeout": {
+          "$ref": "#/$defs/duration",
+          "description": "How long a worker may go on with a call that nobody waits for any more, because it timed out or its client left. The worker then takes no new call, ends those that are still waited for, and its process is started again. 0 means never: the call keeps its place until the function returns. Default 0. Not with restart: never, nor with address."
         },
         "prepare": {
           "$ref": "#/$defs/prepare"
@@ -1019,6 +1027,16 @@
         "maxBodySize": {
           "$ref": "#/$defs/size",
           "description": "Largest request body. Default 4Mi for events; unlimited for pass-through. With a python or worker workload a body becomes one event: the value must be between 1 and 63Mi."
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^/[^\\s?#]*$"
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "Route templates, such as /items/{id}, /files/{path...} for the rest of a path, or /{$} for the root alone. A request that matches one is named after it in traces and metrics (http.route); the most specific wins. They do not route: a request that matches none is served all the same, and is named by its method."
         }
       },
       "required": [

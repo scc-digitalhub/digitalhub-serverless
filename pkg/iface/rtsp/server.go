@@ -118,15 +118,15 @@ func New(opts Options) (*Server, error) {
 	if s.output, err = media.NewOutput(configuration.Sink, opts.Logger); err != nil {
 		return nil, fmt.Errorf("rtsp interface %q: %w", configuration.Name, err)
 	}
-	operation := "window"
+	item := "window"
 	if configuration.MediaType == MediaVideo {
-		operation = "frame"
+		item = "frame"
 		if configuration.VideoOutput == VideoH264 {
-			operation = "segment"
+			item = "segment"
 		}
 	}
 	if s.buffer, err = media.NewBuffer(media.Options{
-		Interface: Kind, Name: configuration.Name, Operation: operation,
+		Interface: Kind, Name: configuration.Name, Item: item,
 		Attributes: []attribute.KeyValue{attribute.String("url.full", s.stream), attribute.String("dh.media.type", configuration.MediaType)},
 		Pipeline:   opts.Pipeline, Lanes: opts.Lanes, Deliver: s.output.Deliver,
 		Logger: opts.Logger, MeterProvider: opts.MeterProvider,

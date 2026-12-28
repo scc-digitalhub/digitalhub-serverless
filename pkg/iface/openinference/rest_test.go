@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
@@ -175,4 +177,30 @@ func TestRESTJSONSerialization(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, "output", decoded.Name)
 	})
+}
+
+func TestTheRESTSideIsMeasured(t *testing.T) {
+	config, err := NewConfiguration(func(target any) error { return json.Unmarshal([]byte(testConfiguration), target) })
+	assert.NoError(t, err)
+	reader := sdkmetric.NewManualReader()
+	oi, err := New(Options{Configuration: config, Pipeline: directPipeline{}, MeterProvider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))})
+	assert.NoError(t, err)
+	handler := oi.newRESTServer().Handler
+	for _, path := range []string{"/v2/models/any-name", "/nowhere/7"} {
+		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", path, nil))
+	}
+	var collected metricdata.ResourceMetrics
+	assert.NoError(t, reader.Collect(context.Background(), &collected))
+	routes := map[string]bool{}
+	for _, scope := range collected.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if data, is := m.Data.(metricdata.Histogram[float64]); is && m.Name == "http.server.request.duration" {
+				for _, point := range data.DataPoints {
+					route, _ := point.Attributes.Value("http.route")
+					routes[route.AsString()] = true
+				}
+			}
+		}
+	}
+	assert.Equal(t, map[string]bool{"/v2/models/{model}": true, "": true}, routes)
 }

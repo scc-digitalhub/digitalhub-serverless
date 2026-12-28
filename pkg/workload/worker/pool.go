@@ -60,6 +60,13 @@ type Options struct {
 	// before the worker is given up. Zero means DefaultStallTimeout, and
 	// NoStallTimeout that a worker is never given up for it.
 	StallTimeout time.Duration
+	// AbandonTimeout is how long a worker may go on with a call that nobody
+	// waits for any more. After it the worker is replaced: it is given no
+	// new call, those that are still waited for end, and its process is
+	// then ended and started again. Zero means never: the call keeps its
+	// place until the worker answers it. It needs Restart, and does not
+	// apply to an external worker.
+	AbandonTimeout time.Duration
 	// StreamBacklog is how many bytes of a streamed answer may wait to be
 	// read by its caller, on a worker that takes several events at a time:
 	// a stream that passes it is ended with ErrSlowReader. Default
@@ -91,6 +98,12 @@ type Options struct {
 	OnStarted func()
 	// OnExit is called when a worker exits and is not restarted.
 	OnExit func(workerID, exitCode int)
+	// OnRestart is called each time the process of a worker is started
+	// again.
+	OnRestart func()
+	// OnAbandoned is called for each call that is given up while a worker
+	// still handles it.
+	OnAbandoned func()
 	// OnRestartsExhausted is called when a worker failed to come back
 	// maxFailedRestarts times in a row.
 	OnRestartsExhausted func(workerID int)
@@ -636,6 +649,10 @@ type proc struct {
 	initErr  *InitError
 	initDone chan struct{} // closed when the worker is ready or failed to become so
 	backoff  supervisor.Backoff
+	// retiring: the worker is given no new call, and is replaced once none
+	// of its calls is waited for; ending: it is being ended for that
+	retiring bool
+	ending   bool
 }
 
 // waitingFor says what an external worker that is not ready is at, and how
@@ -667,6 +684,8 @@ type call struct {
 	abandoned bool
 	streaming bool
 	streamErr error
+	// overdue runs when the worker was left with the call for too long
+	overdue *time.Timer
 }
 
 // leave says that nobody reads the answer of the call any more, whatever has
@@ -1108,6 +1127,7 @@ func (p *Pool) attach(worker *proc, conn net.Conn, other peer, readDone chan str
 	worker.process, worker.link = other, connection
 	worker.state, worker.stage = procStarting, "starting"
 	worker.concurrency, worker.inflight = 1, 0
+	worker.retiring, worker.ending = false, false
 	worker.pending = map[string]*call{}
 	worker.initErr = nil
 	if !p.external() {
@@ -1286,9 +1306,10 @@ func (p *Pool) answer(worker *proc, frame *inFrame, body []byte) {
 	}
 	terminal := frame.T != frameChunk
 	if terminal {
-		delete(worker.pending, frame.ID)
-		worker.inflight--
-		p.signalChanged()
+		p.release(worker, frame.ID)
+		if pending.overdue != nil {
+			pending.overdue.Stop()
+		}
 	}
 	abandoned, streaming := pending.abandoned, pending.streaming
 	if frame.T == frameChunk {
@@ -1345,7 +1366,7 @@ func (p *Pool) answer(worker *proc, frame *inFrame, body []byte) {
 			// kept waiting for the reader of this one. What it has not
 			// read waits in a queue of its own, up to a bound.
 			if !pending.queue.push(body) {
-				p.overflow(frame.ID, pending)
+				p.overflow(worker, frame.ID, pending)
 			}
 		default:
 			// the call has the connection to itself: the worker writes as
@@ -1458,6 +1479,9 @@ func (p *Pool) watch(worker *proc, conn net.Conn, process peer, initDone, readDo
 		time.Sleep(delay)
 		// launch checks, under the lock, that the pool was not closed meanwhile
 		err := p.launch(worker)
+		if err == nil && p.opts.OnRestart != nil {
+			p.opts.OnRestart()
+		}
 		if err == nil || errors.Is(err, errClosed) {
 			return
 		}
@@ -1493,13 +1517,13 @@ func (p *Pool) failCall(pending *call) {
 // overflow ends a stream whose reader is too far behind, and tells the worker
 // to stop producing it. The event keeps its place until the worker sends its
 // last frame, as an abandoned one does.
-func (p *Pool) overflow(id string, pending *call) {
+func (p *Pool) overflow(worker *proc, id string, pending *call) {
 	p.mu.Lock()
 	if pending.abandoned {
 		p.mu.Unlock()
 		return
 	}
-	pending.abandoned = true
+	p.giveUp(worker, id, pending)
 	pending.streamErr = fmt.Errorf("%w: more than %d bytes wait for a reader, on a worker that serves other calls on the same connection",
 		ErrSlowReader, p.opts.StreamBacklog)
 	p.mu.Unlock()
@@ -1621,6 +1645,9 @@ func (p *Pool) acquire(ctx context.Context) (*proc, *link, error) {
 				continue
 			}
 			ready++
+			if worker.retiring {
+				continue
+			}
 			if worker.inflight < worker.concurrency && (best == nil || worker.inflight < best.inflight) {
 				best = worker
 			}
@@ -1683,6 +1710,7 @@ func (p *Pool) Invoke(ctx context.Context, ev *core.Event) (*core.Response, erro
 	if _, duplicate := worker.pending[ev.ID]; duplicate {
 		worker.inflight--
 		p.signalChanged()
+		p.retire(worker)
 		p.mu.Unlock()
 		return nil, fmt.Errorf("event id %q is already in flight", ev.ID)
 	}
@@ -1724,7 +1752,7 @@ func (p *Pool) Invoke(ctx context.Context, ev *core.Event) (*core.Response, erro
 			// until the worker has answered, as an abandoned one does.
 			p.mu.Lock()
 			if current, still := worker.pending[ev.ID]; still && current == pending {
-				pending.abandoned = true
+				p.giveUp(worker, ev.ID, pending)
 			}
 			closed := p.closed
 			p.mu.Unlock()
@@ -1733,9 +1761,7 @@ func (p *Pool) Invoke(ctx context.Context, ev *core.Event) (*core.Response, erro
 		}
 		p.mu.Lock()
 		if current, still := worker.pending[ev.ID]; still && current == pending {
-			delete(worker.pending, ev.ID)
-			worker.inflight--
-			p.signalChanged()
+			p.release(worker, ev.ID)
 		}
 		closed := p.closed
 		p.mu.Unlock()
@@ -1771,7 +1797,7 @@ func (p *Pool) Invoke(ctx context.Context, ev *core.Event) (*core.Response, erro
 // reads the stream of the call must stop on its own when its context ends:
 // the stream is closed only when the worker sends the last frame. The slot
 // stays taken until the worker sends the last frame for it, because a
-// handler that cannot be interrupted is still running.
+// handler that cannot be interrupted is still running: see giveUp.
 func (p *Pool) abandon(worker *proc, id string, pending *call) {
 	// Whatever has become of the call, nobody reads its answer from here
 	// on: also when the worker has answered already, or when the gateway
@@ -1783,12 +1809,71 @@ func (p *Pool) abandon(worker *proc, id string, pending *call) {
 		p.mu.Unlock()
 		return
 	}
-	pending.abandoned = true
+	p.giveUp(worker, id, pending)
 	if pending.streaming {
 		pending.streamErr = fmt.Errorf("the caller stopped reading the stream: %w", context.Canceled)
 	}
 	p.mu.Unlock()
 	p.cancel(pending, id)
+}
+
+// release ends a call: its place is free. The caller holds mu.
+func (p *Pool) release(worker *proc, id string) {
+	delete(worker.pending, id)
+	worker.inflight--
+	p.signalChanged()
+	p.retire(worker)
+}
+
+// giveUp marks a call that a worker handles as one that nobody waits for.
+// It keeps its place until the worker answers it or, with AbandonTimeout,
+// until the worker is replaced for not doing so. The caller holds mu.
+func (p *Pool) giveUp(worker *proc, id string, pending *call) {
+	pending.abandoned = true
+	if p.opts.OnAbandoned != nil {
+		p.opts.OnAbandoned()
+	}
+	if p.opts.AbandonTimeout > 0 && !p.external() {
+		pending.overdue = time.AfterFunc(p.opts.AbandonTimeout, func() { p.overdue(worker, id, pending) })
+	}
+	p.retire(worker) // it may have been the last one waited for
+}
+
+// overdue replaces a worker that still handles a call AbandonTimeout after
+// it was given up.
+func (p *Pool) overdue(worker *proc, id string, pending *call) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// The worker may have answered, or have been replaced meanwhile: its
+	// calls are then not this one.
+	if p.closed || worker.pending[id] != pending || worker.retiring {
+		return
+	}
+	worker.retiring = true
+	p.opts.Logger.Warn("a worker is replaced: it still handles a call that was given up",
+		"worker_id", worker.id, "event_id", id, "after", p.opts.AbandonTimeout.String())
+	p.retire(worker)
+}
+
+// retire ends a worker that is to be replaced, once none of its calls is
+// waited for: watch then starts it again. The caller holds mu.
+func (p *Pool) retire(worker *proc) {
+	if !worker.retiring || worker.ending || p.closed || worker.state != procReady {
+		return
+	}
+	// a call that has its place and is not yet among the pending ones is
+	// waited for
+	waited := worker.inflight
+	for _, pending := range worker.pending {
+		if pending.abandoned {
+			waited--
+		}
+	}
+	if waited > 0 {
+		return
+	}
+	worker.ending = true
+	go worker.process.Stop(p.opts.StopGrace)
 }
 
 // Ready returns nil when at least one worker can take events.

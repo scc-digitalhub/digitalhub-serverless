@@ -535,6 +535,8 @@ func TestAManagedServerIsRestartedInPlace(t *testing.T) {
 	options.Restart = true
 	exhausted := make(chan struct{}, 1)
 	options.OnExit = func(int) { t.Error("A server that is restarted does not end the gateway") }
+	var restarts atomic.Int32
+	options.OnRestart = func() { restarts.Add(1) }
 	options.OnRestartsExhausted = func() { exhausted <- struct{}{} }
 	server, recorded := newServer(t, options)
 	if err := server.Start(context.Background()); err != nil {
@@ -551,6 +553,9 @@ func TestAManagedServerIsRestartedInPlace(t *testing.T) {
 	}
 	if got := get(t, server, "/life"); got != "2" {
 		t.Errorf("After the restart the server answers %q", got)
+	}
+	if restarts.Load() != 1 {
+		t.Errorf("%d restarts were reported", restarts.Load())
 	}
 	if got := recorded.history(); got != "started=passed initialized=pending initialized=passed started=failed initialized=failed started=passed initialized=passed" &&
 		got != "started=passed initialized=passed started=failed initialized=failed started=passed initialized=passed" {
@@ -955,5 +960,81 @@ func TestAnAddressOutsideThePodMustBeAllowed(t *testing.T) {
 	}
 	if err := CheckAddresses("ftp://x", "", true); err == nil {
 		t.Error("An address that is not HTTP was accepted")
+	}
+}
+
+// The check of a server follows from its interface when the configuration
+// names none.
+func TestTheDefaultCheckIsThatOfTheInterface(t *testing.T) {
+	names := func(opts Options) string {
+		server, err := New(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close(context.Background()) // nolint: errcheck
+		var checks []string
+		for _, current := range server.checks {
+			checks = append(checks, current.name)
+		}
+		return strings.Join(checks, ", ")
+	}
+	const overHTTP, overGRPC = "http://127.0.0.1:9000", "127.0.0.1:9001"
+	for name, c := range map[string]struct {
+		opts Options
+		want string
+	}{
+		"http":             {Options{HTTP: overHTTP, Protocol: ProtocolHTTP}, "connection"},
+		"openai":           {Options{HTTP: overHTTP, Protocol: ProtocolOpenAI}, "GET /v1/models"},
+		"openai, a path":   {Options{HTTP: overHTTP, Protocol: ProtocolOpenAI, Readiness: Readiness{HTTPGet: "/health"}}, "GET /health"},
+		"openai, tcp":      {Options{HTTP: overHTTP, Protocol: ProtocolOpenAI, Readiness: Readiness{TCP: true}}, "connection"},
+		"openai, both":     {Options{HTTP: overHTTP, Protocol: ProtocolOpenAI, Readiness: Readiness{HTTPGet: "/health", Models: []string{"m"}}}, "GET /health, GET /v1/models"},
+		"extproc":          {Options{GRPC: overGRPC, Protocol: ProtocolExtProc}, "gRPC connection"},
+		"extproc and HTTP": {Options{HTTP: overHTTP, GRPC: overGRPC, Protocol: ProtocolExtProc}, "gRPC connection"},
+		"extproc, a path":  {Options{HTTP: overHTTP, GRPC: overGRPC, Protocol: ProtocolExtProc, Readiness: Readiness{HTTPGet: "/health"}}, "GET /health"},
+		"extproc, tcp":     {Options{GRPC: overGRPC, Protocol: ProtocolExtProc, Readiness: Readiness{TCP: true}}, "connection"},
+	} {
+		if got := names(c.opts); got != c.want {
+			t.Errorf("%s: held to %q, expected %q", name, got, c.want)
+		}
+	}
+}
+
+func TestAnOpenAIServerIsAskedForItsModels(t *testing.T) {
+	var ready atomic.Bool
+	address := freeAddress(t)
+	serveHTTP(t, address, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" || !ready.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	server, recorded := newServer(t, Options{HTTP: "http://" + address, Protocol: ProtocolOpenAI})
+	started := startInBackground(server)
+	eventually(t, "the models are asked for", func() bool {
+		_, detail := recorded.get(GateInitialized)
+		return detail == "GET /v1/models: answered 503"
+	})
+	ready.Store(true)
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAnOpenPortIsNotAProcessor(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// open, and nothing serves on it yet
+	server, recorded := newServer(t, Options{GRPC: listener.Addr().String(), Protocol: ProtocolExtProc})
+	started := startInBackground(server)
+	eventually(t, "the gRPC connection is waited for", func() bool {
+		_, detail := recorded.get(GateInitialized)
+		return strings.HasPrefix(detail, "gRPC connection: ")
+	})
+	backend := grpc.NewServer()
+	go backend.Serve(listener) // nolint: errcheck
+	t.Cleanup(backend.Stop)
+	if err := <-started; err != nil {
+		t.Fatal(err)
 	}
 }

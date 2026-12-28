@@ -100,7 +100,7 @@ func New(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("mjpeg interface %q: %w", configuration.Name, err)
 	}
 	if s.buffer, err = media.NewBuffer(media.Options{
-		Interface: Kind, Name: configuration.Name, Operation: "frame",
+		Interface: Kind, Name: configuration.Name, Item: "frame",
 		Attributes: []attribute.KeyValue{attribute.String("url.full", s.source)},
 		Pipeline:   opts.Pipeline, Lanes: opts.Lanes, Deliver: s.output.Deliver,
 		Logger: opts.Logger, MeterProvider: opts.MeterProvider,

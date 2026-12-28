@@ -333,7 +333,7 @@ func (s *Server) newClient(conn *websocket.Conn) (*client, error) {
 		connected.input = &latestMessage{}
 	}
 	buffer, err := media.NewBuffer(media.Options{
-		Interface: Kind, Name: configuration.Name, Operation: "message",
+		Interface: Kind, Name: configuration.Name, Item: "message",
 		// one at a time for each client: its answers come in the order of
 		// what it sent
 		Pipeline: s.opts.Pipeline, Lanes: 1, Deliver: connected.reply,

@@ -19,7 +19,7 @@ design, and are in section 6 here.
 | Implemented | Phases 0 to 8. The gateway has replaced the Nuclio-based processor in this repository, relays to servers that already speak a protocol (`http`, `openai`, `openinference`, `extproc`, `websocket`), runs workers that are not Python or not its own, and can fork the workers of a Python function from one process that loaded it. |
 | Not done | Nothing has been run under Core. The boxes left open in section 4 say what is missing, phase by phase. |
 | Elsewhere | Core's runners, launcher script and handler templates have to follow the new contract: section 3.1 here, and [core-adoption.md](core-adoption.md) for containers and model servers. |
-| Known gaps | Section 7: what was planned and is not in the code. |
+| Known gaps | None. What section 7.2 listed as planned and missing is implemented. |
 
 ## 2. The processor that was replaced
 
@@ -441,8 +441,8 @@ wait for the first message of a gRPC call is under the `timeout`, the event path
 `openinference` is serialised as before, and an answer that `translate` cannot read is
 `INTERNAL`.
 
-What is left of the design of this phase, and not done: a route template for the `http`
-interface. `gen_ai.provider.name` and content capture were added after the phase, as
+A route template for the `http` interface was left out of this phase, and added later
+(section 7.2). `gen_ai.provider.name` and content capture were added after the phase, as
 sections 6.5 and 6.7.1 describe. The count of messages of `/realtime`, and the `extproc`
 and `websocket` interfaces in front of a server, came with phase 6.
 
@@ -473,8 +473,8 @@ Validated, besides the unit and end-to-end tests:
 
 Not done:
 
-- `rpc.server.duration` of section 6.10 is not recorded, on either path: the duration
-  of a gRPC call is on its span and in `dh.gateway.upstream.duration`.
+- `rpc.server.duration` of section 6.10 was not recorded in this phase; it was added
+  later (section 7.2).
 - An external worker was run next to the gateway as a process, not in two containers:
   the sidecar test of phase 5 has a server in that place, not a worker.
 - No benchmark of the two new stream paths at this phase; phase 7 has them. The reader
@@ -703,8 +703,8 @@ Against the acceptance of section 8:
 Not done in this phase:
 
 - The opt-in `abandonTimeout` of weak point W18, which would recycle a process whose
-  plain handler ignores a cancellation: it is not in the plan of this phase and is not
-  implemented. A call that is given up keeps its place until the handler returns.
+  plain handler ignores a cancellation: it was not in the plan of this phase. It was
+  added later (section 7.2).
 - `preload` was not run with a real model, nor on a GPU: the test function holds a
   buffer. What frameworks do across a fork is theirs to say.
 - The proposal for Core is a proposal: nothing of it was run under Core, and vLLM was
@@ -922,18 +922,18 @@ job and subtask, `tvm+serve`.
 - **D8**, in-process TVM as the default: the comparison with the Rust runtime behind
   pass-through has not been measured, on any target.
 
-### 7.2 Planned, and not in the code
+### 7.2 Planned parts that were missing
 
-Found when the design was compared with the code on 2026-12-28. The design no longer
-states them.
+Found when the design was compared with the code on 2026-12-28, and implemented the same
+day. The design states them.
 
-| Planned | In the code |
+| Planned | How it was done |
 |---|---|
-| Metrics `rpc.server.duration`, `dh.workload.restarts`, `dh.workload.ready`, `dh.workload.startup.duration` | not recorded. Restarts and gates are in the log and in the health answer only |
-| `http.server.*` metrics for every HTTP call | recorded by the `http` interface and the HTTP relays; not by the REST side of `openinference` in front of a function or a TVM model |
-| `extproc` servers held to a gRPC connection, `openai` servers to `GET /v1/models`, by default | without `readiness`, both are held to a plain connection. `readiness.grpc` and `readiness.models` ask for the rest |
-| `abandonTimeout`, and a metric of abandoned calls (W18) | neither exists. A plain handler whose caller gave up keeps its place until it returns |
-| A configured route template for the spans of `http` | not implemented. The span is named by the method, and has the path as `url.path` |
-| `GOMEMLIMIT` set by the gateway (W7) | not set. The variable works, as in any Go program |
-| Messaging conventions on the spans of media interfaces | own names: `frame`, `window`, `segment`, `message` |
-| Unix sockets created with mode 0600 (W14) | the socket of `preload` is in a private directory (0700) and has the mode the umask gives |
+| Metrics `rpc.server.duration`, `dh.workload.restarts`, `dh.workload.ready`, `dh.workload.startup.duration` | as named. `rpc.server.duration` is in milliseconds, as its convention has it |
+| `http.server.*` metrics for every HTTP call | also on the REST side of `openinference` in front of a function or a TVM model. The three places that record them share `pkg/iface/serving` |
+| `extproc` servers held to a gRPC connection, `openai` servers to `GET /v1/models`, by default | done. **This changes what an existing configuration does**: an `openai` server without `/v1/models` and without `readiness` was ready and is not any more. It sets `httpGet` or `tcp` |
+| `abandonTimeout`, and a metric of abandoned calls (W18) | `workload.abandonTimeout`, off by default, and `dh.workload.abandoned`. The calls of the worker that are still waited for are not cut |
+| A configured route template for the spans of `http` | `routes` of the `http` interface, with `http.route` on spans and metrics |
+| `GOMEMLIMIT` set by the gateway (W7) | a soft limit set from the memory limit of the container; the variable overrides it |
+| Messaging conventions on the spans of media interfaces | done. **The spans have new names**: `process <interface>` in place of `frame`, `window`, `segment` and `message`, which are now in `dh.media.item` |
+| Unix sockets created with mode 0600 (W14) | the socket of `preload` |

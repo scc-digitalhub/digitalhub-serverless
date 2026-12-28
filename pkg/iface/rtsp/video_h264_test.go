@@ -102,7 +102,7 @@ func TestVideoBecomesTheLatestFrameAsAJPEG(t *testing.T) {
 			t.Errorf("Unexpected fields: %v", ev.Fields)
 		}
 	}
-	if call := recorder.Calls()[0]; call.Operation != "frame" {
+	if call := recorder.Calls()[0]; call.Operation != "process door" {
 		t.Errorf("Unexpected call: %+v", call)
 	}
 	// no new frame: no new event

@@ -262,6 +262,7 @@ change the version.
 | Connection closed while events are unanswered | those calls fail as "workload unreachable" (HTTP 502) | exits |
 | Worker exits | restarts it according to the workload's `restart` setting | – |
 | The worker takes nothing of a frame for the stall timeout: 20 seconds, unless the gateway is configured otherwise (`workload.stallTimeout`, where 0 is never) | gives the worker up, as when its connection closed: a managed worker is ended and restarted, an external one is connected to again | – |
+| The worker has not sent the last frame of an event a set time after its `cancel` was due (`workload.abandonTimeout`; by default the gateway waits for as long as it takes) | sends the worker no new event, waits for the answers that are still wanted, then ends and restarts it; only for a worker it manages | – |
 
 A worker that is slow to read is not one that takes nothing: while a frame makes any
 progress it is waited for. Calls that wait to write behind that frame stop waiting at

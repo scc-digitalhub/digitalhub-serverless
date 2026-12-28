@@ -21,10 +21,12 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"google.golang.org/grpc"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
+	"github.com/scc-digitalhub/digitalhub-serverless/pkg/iface/serving"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
 )
 
@@ -42,6 +44,8 @@ type Options struct {
 	// of the workload.
 	Platform string
 	Logger   *slog.Logger
+	// MeterProvider defaults to the global one.
+	MeterProvider metric.MeterProvider
 }
 
 // Server is a running openinference interface.
@@ -53,6 +57,8 @@ type openInference struct {
 	workload      core.Workload
 	pipeline      pipeline.Pipeline
 	platform      string
+	metrics       *serving.HTTPMetrics
+	grpcOptions   []grpc.ServerOption // the metrics of the gRPC calls
 
 	// Server instances
 	restServer   *http.Server
@@ -83,8 +89,18 @@ func New(opts Options) (*Server, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
+	metrics, err := serving.NewHTTPMetrics(opts.MeterProvider)
+	if err != nil {
+		return nil, err
+	}
+	grpcOptions, err := serving.GRPCMetrics(opts.MeterProvider)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	oi := &openInference{
+		metrics:       metrics,
+		grpcOptions:   grpcOptions,
 		configuration: opts.Configuration,
 		logger:        opts.Logger,
 		workload:      opts.Workload,
@@ -227,7 +243,10 @@ func (oi *openInference) newRESTServer() *http.Server {
 	oi.registerRESTHandlers(mux)
 
 	return &http.Server{
-		Handler: mux,
+		Handler: oi.metrics.Handler(mux, func(r *http.Request) string {
+			template, _, _ := route(r.URL.EscapedPath())
+			return template
+		}),
 		// Guard against slow-header clients holding sockets open; body reads are
 		// bounded per-handler with http.MaxBytesReader instead (big tensors are fine).
 		ReadHeaderTimeout: 10 * time.Second,
@@ -238,9 +257,7 @@ func (oi *openInference) newGRPCServer() *grpc.Server {
 	// Raise the receive limit well above the 4MB grpc-go default: v2 inference
 	// tensors easily exceed it (a single 1x3x640x640 FP32 input is ~4.9MB); 512MB
 	// matches the rust serve backend. Send is left at the grpc-go default (~2GB).
-	server := grpc.NewServer(
-		grpc.MaxRecvMsgSize(512 * 1024 * 1024),
-	)
+	server := grpc.NewServer(append([]grpc.ServerOption{grpc.MaxRecvMsgSize(512 * 1024 * 1024)}, oi.grpcOptions...)...)
 	oi.registerGRPCHandlers(server)
 	return server
 }

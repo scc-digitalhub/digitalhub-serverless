@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 func passAll(g *Gates) {
@@ -111,5 +114,66 @@ func TestHealthEndpoints(t *testing.T) {
 	}
 	if code, _ := get("/startup"); code != http.StatusOK {
 		t.Errorf("/startup stays passed: %d", code)
+	}
+}
+
+func TestTheLifeOfTheWorkloadIsMeasured(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	gates := NewGates(nil)
+	now := time.Now()
+	gates.now = func() time.Time { return now }
+	metrics, err := NewWorkloadMetrics("python", gates, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func() map[string]float64 {
+		var collected metricdata.ResourceMetrics
+		if err := reader.Collect(context.Background(), &collected); err != nil {
+			t.Fatal(err)
+		}
+		values := map[string]float64{}
+		for _, scope := range collected.ScopeMetrics {
+			for _, m := range scope.Metrics {
+				switch data := m.Data.(type) {
+				case metricdata.Gauge[int64]:
+					values[m.Name] = float64(data.DataPoints[0].Value)
+				case metricdata.Sum[int64]:
+					values[m.Name] = float64(data.DataPoints[0].Value)
+				case metricdata.Histogram[float64]:
+					for _, point := range data.DataPoints {
+						gate, _ := point.Attributes.Value("dh.gate")
+						values[m.Name+" "+gate.AsString()] = point.Sum
+						if point.Count != 1 {
+							t.Errorf("%s: %d values", gate.AsString(), point.Count)
+						}
+					}
+				}
+			}
+		}
+		return values
+	}
+	if values := read(); values["dh.workload.ready"] != 0 {
+		t.Errorf("Ready before any gate passed: %v", values)
+	}
+	gates.Set(GateInitialized, GatePending, "")
+	now = now.Add(3 * time.Second)
+	passAll(gates)
+	metrics.Restarted()
+	metrics.Abandoned()
+	// lost and back again: that is no start
+	gates.Set(GateInitialized, GatePending, "")
+	now = now.Add(time.Second)
+	gates.Set(GateInitialized, GatePassed, "")
+	values := read()
+	if values["dh.workload.ready"] != 1 || values["dh.workload.restarts"] != 1 || values["dh.workload.abandoned"] != 1 ||
+		values["dh.workload.startup.duration "+GateInitialized] != 3 {
+		t.Errorf("Unexpected metrics: %v", values)
+	}
+	if _, skipped := values["dh.workload.startup.duration "+GateWarm]; skipped {
+		t.Error("A gate that was skipped took no time")
+	}
+	gates.Drain()
+	if values := read(); values["dh.workload.ready"] != 0 {
+		t.Errorf("Ready while draining: %v", values)
 	}
 }

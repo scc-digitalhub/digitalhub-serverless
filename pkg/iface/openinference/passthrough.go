@@ -18,6 +18,7 @@ import (
 	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -63,6 +64,8 @@ type PassThroughOptions struct {
 	GRPC     core.GRPCUpstream
 	Pipeline pipeline.Pipeline
 	Logger   *slog.Logger
+	// MeterProvider defaults to the global one.
+	MeterProvider metric.MeterProvider
 }
 
 // NewPassThrough returns an interface that is not listening yet.
@@ -87,7 +90,7 @@ func NewPassThrough(opts PassThroughOptions) (*PassThrough, error) {
 		p.rest, err = relay.NewHTTP(relay.HTTPOptions{
 			Kind: Kind, Name: configuration.Name, Address: fmt.Sprintf(":%d", configuration.RESTPort),
 			Upstream: httpUpstream, Pipeline: opts.Pipeline,
-			Describe: p.describeREST, WriteError: writeGatewayError, Logger: opts.Logger,
+			Describe: p.describeREST, WriteError: writeGatewayError, Logger: opts.Logger, MeterProvider: opts.MeterProvider,
 		})
 		if err != nil {
 			return nil, err
@@ -99,7 +102,10 @@ func NewPassThrough(opts PassThroughOptions) (*PassThrough, error) {
 		if !servesHTTP {
 			return nil, errors.New("invalid openinference interface: translate turns gRPC calls into REST requests to the workload, which has no workload.http")
 		}
-		p.translated = newTranslator(configuration, httpUpstream, opts.Pipeline, opts.Logger)
+		var err error
+		if p.translated, err = newTranslator(configuration, httpUpstream, opts.Pipeline, opts.MeterProvider, opts.Logger); err != nil {
+			return nil, err
+		}
 	default:
 		if !servesGRPC {
 			return nil, errors.New("invalid openinference interface: the gRPC port is relayed to the workload, which has no workload.grpc: set it, set enable_grpc to false, or set translate to true to serve gRPC in front of the REST API of the workload")
@@ -107,7 +113,7 @@ func NewPassThrough(opts PassThroughOptions) (*PassThrough, error) {
 		var err error
 		p.grpc, err = relay.NewGRPC(relay.GRPCOptions{
 			Kind: Kind, Name: configuration.Name, Address: fmt.Sprintf(":%d", configuration.GRPCPort),
-			Upstream: grpcUpstream, Pipeline: opts.Pipeline, Describe: p.describeGRPC, Logger: opts.Logger,
+			Upstream: grpcUpstream, Pipeline: opts.Pipeline, Describe: p.describeGRPC, Logger: opts.Logger, MeterProvider: opts.MeterProvider,
 		})
 		if err != nil {
 			return nil, err
@@ -278,10 +284,7 @@ func modelAttributes(model, version string) []attribute.KeyValue {
 // describeREST says what the gateway knows of a REST request.
 func (p *PassThrough) describeREST(request *http.Request) relay.Exchange {
 	template, model, version := route(request.URL.EscapedPath())
-	exchange := relay.Exchange{Attributes: modelAttributes(model, version)}
-	if template != "" {
-		exchange.Operation = request.Method + " " + template
-	}
+	exchange := relay.Exchange{Route: template, Attributes: modelAttributes(model, version)}
 	if p.configuration.Validate && request.Method == http.MethodPost && strings.HasSuffix(template, "/infer") {
 		exchange.Before = checkREST
 	}

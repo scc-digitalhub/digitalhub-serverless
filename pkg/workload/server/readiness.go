@@ -101,6 +101,11 @@ func (s *Server) newChecks() ([]check, error) {
 			if s.http == nil {
 				return nil, errors.New("readiness.models asks GET /v1/models: it needs workload.http")
 			}
+		}
+		// The protocol has one route that says the server is there, which
+		// lists its models. A server without it is held to a path of its
+		// own, or to a connection.
+		if len(readiness.Models) > 0 || (s.http != nil && readiness.HTTPGet == "" && !readiness.TCP) {
 			checks = append(checks, check{name: "GET /v1/models", run: s.modelsListed})
 		}
 		if len(checks) == 0 || readiness.TCP {
@@ -111,7 +116,9 @@ func (s *Server) newChecks() ([]check, error) {
 		if len(readiness.Models) > 0 {
 			return nil, errors.New("readiness.models needs an openai or an openinference interface, which define how a server lists its models")
 		}
-		if readiness.GRPC {
+		// the port of a processor may be open before its gRPC server serves
+		processor := s.opts.Protocol == ProtocolExtProc && s.grpc != nil && readiness.HTTPGet == "" && !readiness.TCP
+		if readiness.GRPC || processor {
 			checks = append(checks, check{name: "gRPC connection", run: s.grpcConnected})
 		}
 		if len(checks) == 0 || readiness.TCP {
@@ -176,7 +183,7 @@ func (s *Server) httpGet(path string) check {
 }
 
 // modelsListed is the check of an OpenAI server: GET /v1/models answers 200
-// and lists every model of the configuration.
+// and lists every model of the configuration, which may name none.
 func (s *Server) modelsListed(ctx context.Context) error {
 	response, err := s.get(ctx, "/v1/models")
 	if err != nil {
@@ -186,6 +193,10 @@ func (s *Server) modelsListed(ctx context.Context) error {
 	if response.StatusCode != http.StatusOK {
 		io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10)) // nolint: errcheck
 		return fmt.Errorf("answered %d", response.StatusCode)
+	}
+	if len(s.opts.Readiness.Models) == 0 {
+		io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10)) // nolint: errcheck
+		return nil
 	}
 	var list struct {
 		Data []struct {

@@ -16,6 +16,7 @@ import (
 
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/core"
 	"github.com/scc-digitalhub/digitalhub-serverless/pkg/pipeline"
@@ -105,7 +106,7 @@ func TestItemsReachTheWorkloadAndTheirAnswersTheConsumer(t *testing.T) {
 	var calls []pipeline.Call
 	var mu sync.Mutex
 	buffer := start(t, Options{
-		Interface: "mjpeg", Name: "camera", Operation: "frame",
+		Interface: "mjpeg", Name: "camera", Item: "frame",
 		Pipeline: pipelinetest.Func(func(ctx context.Context, call pipeline.Call, ev *core.Event) (*core.Response, error) {
 			mu.Lock()
 			calls = append(calls, call)
@@ -124,8 +125,21 @@ func TestItemsReachTheWorkloadAndTheirAnswersTheConsumer(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if call := calls[0]; call.Interface != "mjpeg" || call.Name != "camera" || call.Operation != "frame" {
+	call := calls[0]
+	if call.Interface != "mjpeg" || call.Name != "camera" || call.Operation != "process camera" || call.SpanKind != trace.SpanKindConsumer {
 		t.Errorf("Unexpected call: %+v", call)
+	}
+	attributes := map[string]string{}
+	for _, kv := range call.Attributes {
+		attributes[string(kv.Key)] = kv.Value.Emit()
+	}
+	for name, want := range map[string]string{
+		"messaging.system": "mjpeg", "messaging.operation.name": "process", "messaging.operation.type": "process",
+		"messaging.destination.name": "camera", "messaging.message.body.size": "1", "dh.media.item": "frame",
+	} {
+		if attributes[name] != want {
+			t.Errorf("%s is %q, expected %q", name, attributes[name], want)
+		}
 	}
 }
 
@@ -135,7 +149,7 @@ func TestANewerItemReplacesTheOneThatWaits(t *testing.T) {
 	started := make(chan string, 16)
 	var out delivered
 	buffer := start(t, Options{
-		Interface: "mjpeg", Name: "camera", Operation: "frame",
+		Interface: "mjpeg", Name: "camera", Item: "frame",
 		Pipeline: pipelinetest.Func(func(ctx context.Context, call pipeline.Call, ev *core.Event) (*core.Response, error) {
 			started <- string(ev.Body)
 			<-release
@@ -276,7 +290,7 @@ func TestFailuresAndErrorAnswersAreNotDelivered(t *testing.T) {
 	var out delivered
 	done := make(chan struct{}, 8)
 	buffer := start(t, Options{
-		Interface: "rtsp", Name: "microphone", Operation: "window",
+		Interface: "rtsp", Name: "microphone", Item: "window",
 		Logger: slog.New(slog.NewTextHandler(log, nil)),
 		Pipeline: pipelinetest.Func(func(ctx context.Context, call pipeline.Call, ev *core.Event) (*core.Response, error) {
 			defer func() { done <- struct{}{} }()
