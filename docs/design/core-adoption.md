@@ -89,7 +89,9 @@ here, except for MLServer; section 7 says what was.
 ## 3. Two ways to place it
 
 The gateway is one static binary. It can be the main process of the workload's container
-(T1), or a container of its own in the same pod (T2).
+(T1), or a container of its own in the same pod (T2). Either way the layer is the default
+one, `digitalhub-serverless`, which has no wheels of the DigitalHub SDK: these runtimes do
+not use it. The layer with the SDK, `digitalhub-serverless-sdk`, is for Python functions.
 
 ### T1: the gateway starts the engine
 

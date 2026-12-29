@@ -98,13 +98,19 @@ The layer image is `FROM scratch` and is mounted as an image volume. It is
 **relocatable**: the gateway finds the other files relative to its own executable, so the
 mount path is Core's choice. `/opt/dh` is used in this document.
 
-| Path under the layer root | Content |
-|---|---|
-| `bin/dhgateway` | the gateway (static binary) |
-| `bin/uv`, `bin/uvx` | the installer that Core's launcher script uses |
-| `python/dhserverless/` | the Python worker, as source, standard library only |
-| `whl/` | wheels for the DigitalHub SDK and runtimes |
-| `requirements/common.txt` | DigitalHub SDK and runtime requirements |
+There are two layer images. The default one, `digitalhub-serverless`, is for the runtimes
+that do not need the DigitalHub SDK. It is the same for every Python version, and its tag
+is the release. `digitalhub-serverless-sdk` adds the wheels of the SDK and runtimes, which
+are built for one Python version: its tag is `<python>-<release>`, and Core mounts the one
+of the Python of the function's image.
+
+| Path under the layer root | Content | Layer |
+|---|---|---|
+| `bin/dhgateway` | the gateway (static binary) | both |
+| `bin/uv`, `bin/uvx` | the installer that Core's launcher script uses | both |
+| `python/dhserverless/` | the Python worker, as source, standard library only | both |
+| `whl/` | wheels for the DigitalHub SDK and runtimes | with the SDK |
+| `requirements/common.txt` | DigitalHub SDK and runtime requirements | with the SDK |
 
 There is no requirements file for the worker: it has nothing to install. The gateway adds
 `<root>/python` to `PYTHONPATH` of the Python processes it starts.
@@ -1742,9 +1748,9 @@ The four `dh.workload.*` metrics have the attribute `dh.workload.kind`.
 
 Images:
 
-- The layer (`Dockerfile.layer`) has the layout of section 4.1. The full image
-  (`Dockerfile.handler`) places the same tree at the same path, so one config works for
-  both.
+- The two layers (`Dockerfile.layer`, targets `layer` and `layer-sdk`) have the layout
+  of section 4.1. The full image (`Dockerfile.handler`) places the same tree at the same
+  path, with the SDK installed in place of its wheels, so one config works for all three.
 - `HEALTHCHECK CMD <root>/bin/dhgateway healthcheck`.
 - The images run as user 8877.
 
@@ -1755,16 +1761,16 @@ because what a camera sends is known only in a session (section 6.7.4):
 
 | Build tag | What it adds | Which image has it |
 |---|---|---|
-| none | – | the layer (`Dockerfile.layer`), whose gateway is mounted into images of any base and so stays a static binary; the full image (`Dockerfile.handler`) as it is published |
+| none | – | the two layers (`Dockerfile.layer`), whose gateway is mounted into images of any base and so stays a static binary; the full image (`Dockerfile.handler`) as it is published |
 | `openh264` | H.264 given as JPEG frames by `rtsp` (`video_output: jpeg`), with libopenh264 | no published image. The full image built with `--build-arg WITH_OPENH264=true`: it owns its base, and build stage and image share one Debian release |
 | `tvm`, and `cuda` with it | the `tvm` workload, with the TVM runtime | the TVM images (`images/tvm`), which hold nothing else |
 
 The H.264 decoder is opt-in at build time because of the patents on the
 codec and not because of the code: an image with a distribution's OpenH264 distributes a
 decoder that Cisco's licence for its own binaries does not cover
-([docs/openh264.md](../openh264.md)). So one configuration works for the layer and the
-full image. Both read MJPEG over RTSP, and H.264 undecoded with `video_output: h264`;
-neither gives H.264 as JPEG frames unless the full image was built for it.
+([docs/openh264.md](../openh264.md)). So one configuration works for the layers and the
+full image. All read MJPEG over RTSP, and H.264 undecoded with `video_output: h264`;
+none gives H.264 as JPEG frames unless the full image was built for it.
 
 `Dockerfile.cgo` is the image these builds are tested in: the Go toolchain, the
 TVM runtime compiled from the pinned release, compiled test models and OpenH264

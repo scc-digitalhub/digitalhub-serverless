@@ -96,16 +96,26 @@ bench:
 # Images
 #
 
-SERVERLESS_LAYER_IMAGE ?= $(SERVERLESS_DOCKER_REPO)/digitalhub-serverless:$(PYTHON_VERSION)-$(SERVERLESS_LABEL)
+# The layer is the same for every Python version; the layer with the SDK and
+# the full image are built for one.
+SERVERLESS_LAYER_IMAGE ?= $(SERVERLESS_DOCKER_REPO)/digitalhub-serverless:$(SERVERLESS_LABEL)
+SERVERLESS_SDK_LAYER_IMAGE ?= $(SERVERLESS_DOCKER_REPO)/digitalhub-serverless-sdk:$(PYTHON_VERSION)-$(SERVERLESS_LABEL)
 SERVERLESS_HANDLER_IMAGE ?= $(SERVERLESS_DOCKER_REPO)/python-runtime:$(PYTHON_VERSION)-$(SERVERLESS_LABEL)
 
-# the layer: /opt/dh with the gateway, uv, the Python worker and the wheels of the SDK
+# the layer: /opt/dh with the gateway, uv and the Python worker
 .PHONY: layer-image
 layer-image:
-	$(CONTAINER_TOOL) build -f Dockerfile.layer \
-		--build-arg PYTHON_VERSION=$(PYTHON_VERSION) \
+	$(CONTAINER_TOOL) build -f Dockerfile.layer --target layer \
 		--build-arg GIT_TAG=$(SERVERLESS_LABEL) \
 		-t $(SERVERLESS_LAYER_IMAGE) .
+
+# the layer with the SDK: the same, and the wheels of the DigitalHub SDK and runtimes
+.PHONY: layer-sdk-image
+layer-sdk-image:
+	$(CONTAINER_TOOL) build -f Dockerfile.layer --target layer-sdk \
+		--build-arg PYTHON_VERSION=$(PYTHON_VERSION) \
+		--build-arg GIT_TAG=$(SERVERLESS_LABEL) \
+		-t $(SERVERLESS_SDK_LAYER_IMAGE) .
 
 # The full image: Python, the SDK and the same /opt/dh. WITH_OPENH264=true
 # adds H.264 video for the rtsp interface; read docs/openh264.md before
@@ -121,7 +131,7 @@ handler-image:
 		-t $(SERVERLESS_HANDLER_IMAGE) .
 
 .PHONY: docker-images
-docker-images: layer-image handler-image
+docker-images: layer-image layer-sdk-image handler-image
 	@echo Done.
 
 #

@@ -40,7 +40,7 @@ jobs:
           push: true
           file: ./Dockerfile.handler
           platforms: linux/amd64,linux/arm64
-          tags: ghcr.io/${{ github.repository }}/python-runtime:${{ matrix.python_version }}-${{ github.event.release.tag_name }},ghcr.io/${{ github.repository }}/python-runtime:${{ matrix.python_version }}-latest
+          tags: ghcr.io/${{ github.repository }}/python-runtime:${{ matrix.python_version }}-${{ github.event.release.tag_name }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             GIT_TAG=${{ github.event.release.tag_name }}

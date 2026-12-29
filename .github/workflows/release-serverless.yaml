@@ -1,4 +1,4 @@
-name: Build and publish digitalhub-serverless layer
+name: Build and publish digitalhub-serverless layers
 
 on:
   release:
@@ -7,14 +7,14 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ghcr.io/${{ github.repository }}/digitalhub-serverless
+  SDK_IMAGE_NAME: ghcr.io/${{ github.repository }}/digitalhub-serverless-sdk
 
 jobs:
+  # The default layer: the gateway, uv and the Python worker, without the
+  # wheels of the DigitalHub SDK. It is the same for every Python version, so
+  # there is one image for a release.
   build-and-push-serverless-layer:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python_version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     permissions:
       contents: read
@@ -49,11 +49,61 @@ jobs:
           context: ./
           push: true
           file: ./Dockerfile.layer
+          target: layer
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            GIT_TAG=${{ github.event.release.tag_name }}
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ github.event.release.tag_name }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  # The layer with the wheels of the DigitalHub SDK and runtimes, which are
+  # built for one Python version.
+  build-and-push-serverless-sdk-layer:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python_version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.SDK_IMAGE_NAME }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./
+          push: true
+          file: ./Dockerfile.layer
+          target: layer-sdk
           platforms: linux/amd64,linux/arm64
           build-args: |
             GIT_TAG=${{ github.event.release.tag_name }}
             PYTHON_VERSION=${{ matrix.python_version }}
           tags: |
-            ${{ env.IMAGE_NAME }}:${{ matrix.python_version }}-${{ github.event.release.tag_name }}
-            ${{ env.IMAGE_NAME }}:${{ matrix.python_version }}-latest
+            ${{ env.SDK_IMAGE_NAME }}:${{ matrix.python_version }}-${{ github.event.release.tag_name }}
           labels: ${{ steps.meta.outputs.labels }}

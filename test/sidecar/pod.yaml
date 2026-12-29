@@ -14,7 +14,8 @@ spec:
     # when the pod stops. As an ordinary container under `containers` it
     # works too; only the order of start and stop is then not guaranteed.
     - name: gateway
-      image: ghcr.io/scc-digitalhub/digitalhub-serverless/python-layer:3.12-latest
+      # the default layer, without the SDK; RELEASE is the release to run
+      image: ghcr.io/scc-digitalhub/digitalhub-serverless/digitalhub-serverless:RELEASE
       restartPolicy: Always
       command: ["/opt/dh/bin/dhgateway", "run", "--config", "/etc/dh/dh-gateway.yaml"]
       ports:

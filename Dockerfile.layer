@@ -2,15 +2,27 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Layer image of the serverless gateway: the content of /opt/dh, to be
-# mounted as an image volume into any image that has Python.
+# Layer images of the serverless gateway: the content of /opt/dh, to be
+# mounted as an image volume into another image.
 # See docs/design/serverless-gateway.md, section 4.1.
 #
-#   bin/dhgateway            the gateway, a static binary
-#   bin/uv, bin/uvx          as in the current layer
-#   python/dhserverless/     the Python worker: standard library only, nothing to install
-#   whl/                     wheels of the DigitalHub SDK and runtimes
-#   requirements/common.txt  what those wheels are for
+# The file builds two layers, each a target:
+#
+#   layer (the default), for the runtimes that do not need the DigitalHub SDK.
+#   It is the same for every Python version.
+#
+#     bin/dhgateway            the gateway, a static binary
+#     bin/uv, bin/uvx          the installer
+#     python/dhserverless/     the Python worker: standard library only, nothing to install
+#
+#   layer-sdk, the same with the DigitalHub SDK and runtimes, for one Python
+#   version (PYTHON_VERSION):
+#
+#     whl/                     wheels of the DigitalHub SDK and runtimes
+#     requirements/common.txt  what those wheels are for
+#
+#   docker build -f Dockerfile.layer .
+#   docker build -f Dockerfile.layer --target layer-sdk --build-arg PYTHON_VERSION=3.12 .
 ARG PYTHON_VERSION=3.12
 
 ARG UV_IMAGE_TAG=latest
@@ -39,7 +51,7 @@ RUN CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${GIT_TAG}" -o /out/d
 # --- uv ---
 FROM ghcr.io/astral-sh/uv:${UV_IMAGE_TAG} AS uv
 
-# --- wheels ---
+# --- wheels, for the layer with the SDK only ---
 FROM python:${PYTHON_VERSION}-slim AS python-wheels
 ARG DH_SDK_VERSION
 ARG DH_PYTHON_VERSION
@@ -69,10 +81,16 @@ RUN mkdir /requirements && printf '%s\n' \
 RUN python -m pip install wheel && python -m pip wheel -w /whl --requirement /requirements/common.txt
 
 # --- the layer ---
-FROM scratch
+FROM scratch AS layer
 LABEL org.opencontainers.image.source=https://github.com/scc-digitalhub/digitalhub-serverless
 COPY --from=go-builder /out/dhgateway /opt/dh/bin/dhgateway
 COPY --from=uv /uv /uvx /opt/dh/bin/
 COPY py/dhserverless /opt/dh/python/dhserverless
+
+# --- the layer with the SDK ---
+FROM layer AS layer-sdk
 COPY --from=python-wheels /whl /opt/dh/whl/
 COPY --from=python-wheels /requirements/common.txt /opt/dh/requirements/common.txt
+
+# --- what a build without a target gives: the layer, and no wheels are built ---
+FROM layer

@@ -1026,29 +1026,41 @@ interfaces:
 
 | Image | Built from | Content |
 |---|---|---|
-| `digitalhub-serverless` (layer) | [Dockerfile.layer](Dockerfile.layer) | `/opt/dh`: the gateway as a static binary, `uv`, the Python worker and the wheels of the DigitalHub SDK. `FROM scratch`: it is mounted as a volume into an image that has Python |
+| `digitalhub-serverless` (layer) | [Dockerfile.layer](Dockerfile.layer), target `layer` (the default) | `/opt/dh`: the gateway as a static binary, `uv` and the Python worker. `FROM scratch`: it is mounted as a volume into another image, or run as a sidecar. For the runtimes that do not need the DigitalHub SDK |
+| `digitalhub-serverless-sdk` (layer with the SDK) | [Dockerfile.layer](Dockerfile.layer), target `layer-sdk` | the same `/opt/dh`, with the wheels of the DigitalHub SDK and runtimes. It is mounted into an image that has Python of the same version |
 | `python-runtime` (full) | [Dockerfile.handler](Dockerfile.handler) | Python, the DigitalHub SDK and runtimes installed, and the same `/opt/dh` |
 | `tvm-runtime-go` | [images/tvm](images/tvm/RELEASE.md) | the gateway with the TVM runtime, for compiled models; see the [TVM runtime guide](pkg/workload/tvm/README.md) |
 
 ```bash
-make layer-image handler-image PYTHON_VERSION=3.12 SERVERLESS_LABEL=dev
+make layer-image layer-sdk-image handler-image PYTHON_VERSION=3.12 SERVERLESS_LABEL=dev
 ```
 
-Both images are built for one Python version (`--build-arg PYTHON_VERSION`, 3.10 to 3.14 in
-the release workflows). The full image takes `--build-arg WITH_OPENH264=true` for H.264
+The layer is the same for every Python version. The layer with the SDK and the full image
+are built for one (`--build-arg PYTHON_VERSION`, 3.10 to 3.14 in the release workflows).
+
+A published release, pre-releases included, pushes each image under the tag of that release
+alone. There is no `latest` tag: name the release.
+
+| Image | Tag |
+|---|---|
+| `digitalhub-serverless` | `<release>` |
+| `digitalhub-serverless-sdk` | `<python>-<release>` |
+| `python-runtime` | `<python>-<release>` |
+
+The full image takes `--build-arg WITH_OPENH264=true` for H.264
 video over RTSP given as JPEG frames; it is off in the published images, which give
 MJPEG over RTSP, and H.264 undecoded with `video_output: h264`, without it, and
 [docs/openh264.md](docs/openh264.md) says why and what to check before publishing an image
 built with it.
 
 To run the full image, mount the function into the home directory, where the workers
-start, and its configuration:
+start, and its configuration (`RELEASE` is the release to run):
 
 ```bash
 docker run --rm -p 8080:8080 -p 8082:8082 \
   -v "$PWD/handler.py:/home/nonroot/handler.py:ro" \
   -v "$PWD/dh-gateway.yaml:/etc/dh/dh-gateway.yaml:ro" \
-  ghcr.io/scc-digitalhub/digitalhub-serverless/python-runtime:3.12-latest
+  ghcr.io/scc-digitalhub/digitalhub-serverless/python-runtime:3.12-$RELEASE
 ```
 
 ## Development
